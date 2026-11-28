@@ -2596,6 +2596,8 @@ mod window_tests_evaluate_prefill;
 #[cfg(test)]
 mod window_tests_file_new_menu;
 #[cfg(test)]
+mod window_tests_optimize_imports;
+#[cfg(test)]
 mod window_tests_project_sync_ui;
 #[cfg(test)]
 mod window_tests_real_extract_method;

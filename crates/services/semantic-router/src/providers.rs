@@ -518,6 +518,32 @@ async fn resolve_action(
     }
 }
 
+/// The actions of an organize-imports answer with their edits. The server may send the
+/// action without its edit and give the edit on resolve, while an entry is applied only with
+/// its edits.
+async fn organize_edits(
+    router: &Router,
+    place: &Place,
+    response: Option<lsp::CodeActionResponse>,
+) -> Result<Option<lsp::CodeActionResponse>, RouteError> {
+    let Some(response) = response else {
+        return Ok(None);
+    };
+    let mut actions = Vec::with_capacity(response.len());
+    for action in response {
+        match action {
+            lsp::CodeActionOrCommand::CodeAction(lazy)
+                if lazy.edit.is_none() && lazy.disabled.is_none() =>
+            {
+                let resolved = router.code_action_resolve(place.clone(), lazy).await?;
+                actions.push(lsp::CodeActionOrCommand::CodeAction(resolved));
+            }
+            action => actions.push(action),
+        }
+    }
+    Ok(Some(actions))
+}
+
 async fn action_entries(
     router: &Router,
     response: Option<lsp::CodeActionResponse>,
@@ -1740,6 +1766,13 @@ impl Provider<ActionQuery, Vec<ActionEntry>> for LspProviders {
             let actions = router
                 .code_actions(place.clone(), range, &published, only)
                 .await;
+            // An organize-imports answer comes with the edits the server gives on resolve.
+            let actions = match actions {
+                Ok(actions) if query.only == Some(ActionKind::OrganizeImports) => {
+                    organize_edits(&router, &place, actions).await
+                }
+                actions => actions,
+            };
             let mut entries = match actions {
                 Ok(actions) => {
                     action_entries(

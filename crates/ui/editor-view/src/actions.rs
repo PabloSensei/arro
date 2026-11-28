@@ -388,6 +388,14 @@ const IMPORTING_ACTIONS: &str = "More actions after the project is imported";
 /// Fix all found no fix it could apply to every place of the check.
 const NO_FIX_ALL: &str = "The language gave no fix for every place of the check";
 
+/// Ctrl+Alt+O when the server offers no import action for the file.
+const NO_IMPORTS: &str = "No import changes offered for this file";
+/// Ctrl+Alt+O when the imports are organized already, so the answer changes nothing.
+const ALREADY_ORGANIZED: &str = "Imports are already optimized";
+/// Ctrl+Alt+O when the text changed while the server organized the imports.
+const CHANGED_WHILE_ORGANIZING: &str =
+    "The text changed while the imports were organized, nothing was changed";
+
 /// The byte range a span of the text covers.
 fn expression_range(store: &RopeStore, span: TextSpan) -> Range<usize> {
     let start = offset_at(store, span.start);
@@ -818,18 +826,69 @@ impl EditorView {
         }))
     }
 
-    /// Ctrl+Alt+O.
+    /// Ctrl+Alt+O: the organize action of the whole file. Whatever keeps the answer from
+    /// changing the text says why at the caret.
     pub(crate) fn optimize_imports(&mut self, cx: &mut Context<Self>) {
         let Some(span) = self.state.as_ref().map(|state| whole(&state.store())) else {
             return;
         };
-        let only = Some(ActionKind::OrganizeImports);
-        self.ask_actions(span, only, cx, |this, version, _, entries, cx| {
-            if let Some(entry) = entries.into_iter().next() {
-                cx.emit(EditorEvent::BeforeOptimizeImports);
-                this.apply_entry(version, entry, cx);
-            }
-        });
+        let Some((uri, version, caret)) = self.asked_version() else {
+            return;
+        };
+        let Some(provider) = self.lsp.as_ref().and_then(|lsp| lsp.support.actions()) else {
+            self.show_transient_note(caret, NO_IMPORTS, cx);
+            return;
+        };
+        let replies = ask(
+            provider,
+            ActionQuery {
+                uri,
+                version,
+                span,
+                only: Some(ActionKind::OrganizeImports),
+            },
+        );
+        cx.spawn(async move |this, cx| {
+            let answer = first(replies).await;
+            this.update(cx, |this, cx| match answer {
+                Some((entries, confidence)) if confidence != Confidence::Unknown => {
+                    this.organize_answered(version, caret, entries, cx);
+                }
+                // The question was refused or the server failed: the note says so.
+                _ => this.show_unanswered(caret, false, cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Applies the answer of Ctrl+Alt+O as one undo step, or says why the text stays.
+    fn organize_answered(
+        &mut self,
+        version: i32,
+        caret: usize,
+        entries: Vec<ActionEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = entries.into_iter().next() else {
+            self.show_transient_note(caret, NO_IMPORTS, cx);
+            return;
+        };
+        if entry.edits.iter().all(|source| source.edits.is_empty()) && entry.renames.is_empty() {
+            self.show_transient_note(caret, ALREADY_ORGANIZED, cx);
+            return;
+        }
+        self.catch_up(cx);
+        if self
+            .state
+            .as_ref()
+            .is_none_or(|state| state.version() as i32 != version)
+        {
+            self.show_note(caret, CHANGED_WHILE_ORGANIZING, cx);
+            return;
+        }
+        cx.emit(EditorEvent::BeforeOptimizeImports);
+        self.apply_entry(version, entry, cx);
     }
 
     /// The selection, or the caret, as a span.
