@@ -20,6 +20,9 @@ pub struct RunState {
     pub build_tool: Option<SharedString>,
     /// Whether the project can generate its sources.
     pub generates_sources: bool,
+    /// The line of a project sync that runs now, such as `Syncing <tool> project…`. The
+    /// status bar shows it while the project model is read again.
+    pub syncing: Option<SharedString>,
 }
 
 impl RunState {

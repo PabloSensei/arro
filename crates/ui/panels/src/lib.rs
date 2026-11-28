@@ -745,6 +745,8 @@ mod bookmarks;
 mod window_tests_build_profiles;
 #[cfg(test)]
 mod window_tests_gradle_wrapper;
+#[cfg(all(test, windows))]
+mod window_tests_run_build_reason;
 #[cfg(test)]
 mod window_tests_scratch_languages;
 
@@ -866,6 +868,7 @@ pub fn run(
         |_| None,
         mock_agents,
         script,
+        None,
     )
 }
 
@@ -888,6 +891,7 @@ pub fn run_with_setup(
     code_style_language: fn(&std::path::Path) -> Option<&'static str>,
     mock_agents: bool,
     script: Option<String>,
+    near: Option<(f32, f32)>,
 ) {
     let agents = AgentOptions {
         state_dir: launch.state_dir.clone(),
@@ -900,7 +904,7 @@ pub fn run_with_setup(
         std::env::var_os(claude_bridge::CONFIG_VARIABLE).map(std::path::PathBuf::from),
         ::base::program::home_dir(),
     );
-    workspace::run(launch, requests, move |workspace, window, cx| {
+    workspace::run(launch, near, requests, move |workspace, window, cx| {
         cx.set_global(trust);
         cx.set_global(claude);
         cx.set_global(languages);
@@ -910,8 +914,10 @@ pub fn run_with_setup(
         cx.set_global(templates.initial());
         install(workspace, search, project, agents, window, cx);
         settings_templates::load(workspace, cx);
-        if let Some(server) = server {
-            connect(workspace, server, cx);
+        match server {
+            Some(server) => connect(workspace, server, cx),
+            // Without a language the command still reads the project, as `connect` makes it.
+            None => register_reload(workspace),
         }
         if let Some(setup) = setup {
             apply_setup(workspace, setup, cx);
@@ -922,7 +928,13 @@ pub fn run_with_setup(
     });
 }
 
+/// The command that reads the project again, see [`register_reload`].
+pub(crate) const RELOAD_PROJECT: &str = "language.reimport_project";
+
 fn connect(workspace: &mut Workspace, server: LanguageServer, cx: &mut Context<Workspace>) {
+    // Reading the project again needs no language: the Build menu and the notification of a
+    // failed sync offer it in every window.
+    register_reload(workspace);
     match server.support {
         Some(support) => connect_server(
             workspace,
@@ -986,8 +998,16 @@ pub fn connect_server(
             workspace.notify_user("Language Server", text, cx);
         },
     );
+    connect_project_problems(workspace, support, cx);
+    watch_status(workspace, status, cx);
+}
+
+/// The command that reads the project again: the language server imports it and the build
+/// tool syncs its model. Both run in the background, and a sync that runs is not started a
+/// second time.
+fn register_reload(workspace: &mut Workspace) {
     workspace.register_command(
-        "language.reimport_project",
+        RELOAD_PROJECT,
         "Reload Project",
         |_workspace, _window, cx| {
             if let Some(semantic) = cx.try_global::<Semantic>()
@@ -1001,8 +1021,6 @@ pub fn connect_server(
             }
         },
     );
-    connect_project_problems(workspace, support, cx);
-    watch_status(workspace, status, cx);
 }
 
 /// Adds the buttons of a missing tool to the balloon behind the status line and the
@@ -1238,11 +1256,7 @@ fn notify_project_problem(
     };
     let buttons = vec![
         ("settings", "Open Settings".into(), settings),
-        (
-            "reload",
-            "Reload Project".into(),
-            "language.reimport_project",
-        ),
+        ("reload", "Reload Project".into(), RELOAD_PROJECT),
     ];
     match &problem.log {
         Some(log) => workspace.notify_error_with_action_and_commands(
@@ -1355,7 +1369,8 @@ fn install(
     );
     project::bind_actions(panel.clone(), weak.clone(), window.window_handle(), cx);
     select_in::bind_actions(weak.clone(), window.window_handle(), cx);
-    cx.set_global(project::ActiveProjectPanel(panel));
+    cx.set_global(project::ActiveProjectPanel(panel.clone()));
+    project::bind_commands(workspace, panel, cx);
     let root = workspace.root().to_path_buf();
     let draft = commit::CommitDraft::create(&root, workspace.store(), cx);
     let commit = commit::CommitPanel::create(
@@ -2325,6 +2340,8 @@ mod window_tests_file_structure_signatures;
 mod window_tests_find_window;
 #[cfg(test)]
 mod window_tests_new_project_form;
+#[cfg(test)]
+mod window_tests_new_project_wizard;
 
 #[cfg(test)]
 mod window_tests_keymap_tree;
@@ -2575,6 +2592,20 @@ mod window_tests_git_safety;
 mod window_tests_cut_paste;
 
 #[cfg(test)]
+mod window_tests_evaluate_prefill;
+#[cfg(test)]
+mod window_tests_file_new_menu;
+#[cfg(test)]
+mod window_tests_optimize_imports;
+#[cfg(test)]
+mod window_tests_project_sync_ui;
+#[cfg(test)]
+mod window_tests_real_extract_method;
+#[cfg(test)]
 mod window_tests_run_config_look;
 #[cfg(test)]
 mod window_tests_run_list;
+#[cfg(test)]
+mod window_tests_test_tree_status;
+#[cfg(test)]
+mod window_tests_tree_run_tests;

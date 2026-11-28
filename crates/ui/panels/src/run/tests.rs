@@ -6,10 +6,11 @@ use std::ops::Range;
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
-use editor_view::Spot;
+use editor_view::{Semantic, Spot};
 use runner::{TestEvent, TestRequest, TestRun, TestState, TestTree, TreeNode};
 
 use super::*;
+use crate::console_links;
 use crate::navigation;
 
 /// How long the events of a test process may still arrive after it exited when its
@@ -88,6 +89,11 @@ impl TestView {
         self.run.is_some() && self.exited.is_none()
     }
 
+    /// The run goes on, so a container that has not reported its end yet is running.
+    fn live(&self) -> bool {
+        !self.finished
+    }
+
     /// Starts over for a request, the process comes later.
     pub fn begin(&mut self, request: TestRequest) {
         *self = Self {
@@ -161,9 +167,13 @@ impl TestView {
         named.collect()
     }
 
-    /// Whether the last run has a failed test, so the window offers to run it again.
+    /// Whether the last run has a failed test or a class that failed, so the window offers
+    /// to run it again.
     pub fn has_failures(&self) -> bool {
-        self.tree.cases().any(is_failed)
+        let live = self.live();
+        self.tree
+            .roots()
+            .any(|root| verdict(&self.tree, root, live) == Verdict::Failed)
     }
 
     pub fn select(&mut self, id: &str, files: &[PathBuf]) {
@@ -261,7 +271,8 @@ impl TestView {
     }
 
     fn push_rows(&self, node: &TreeNode, depth: usize, rows: &mut Vec<Row>) {
-        if self.only_failed && !failed_within(&self.tree, node) {
+        let live = self.live();
+        if self.only_failed && verdict(&self.tree, node, live) != Verdict::Failed {
             return;
         }
         let has_children = !node.children.is_empty();
@@ -270,7 +281,7 @@ impl TestView {
             id: node.node.id.clone(),
             depth,
             name: node.node.name.clone(),
-            state: node.state.clone(),
+            state: shown_state(&self.tree, node, live),
             duration_ms: node.duration_ms,
             open: has_children.then_some(open),
         });
@@ -308,8 +319,67 @@ fn is_failed(node: &TreeNode) -> bool {
     matches!(node.state, TestState::Failed { .. })
 }
 
-fn failed_within(tree: &TestTree, node: &TreeNode) -> bool {
-    is_failed(node) || tree.children(node).any(|child| failed_within(tree, child))
+/// What a row says about its tests, as the icon and the filters read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Verdict {
+    Running,
+    Passed,
+    Failed,
+    /// Skipped, or aborted by a failed assumption: neither passed nor failed.
+    Skipped,
+}
+
+/// The verdict of a node. A container takes the verdict of its tests: it failed when one of
+/// them failed, runs while one runs, is skipped when none passed, and passed otherwise. Its
+/// own outcome counts when it failed itself, as a class does when its setup fails, and while
+/// the run goes on and it has not reported its end yet.
+fn verdict(tree: &TestTree, node: &TreeNode, live: bool) -> Verdict {
+    if node.children.is_empty() {
+        return match node.state {
+            TestState::Running => Verdict::Running,
+            TestState::Passed => Verdict::Passed,
+            TestState::Failed { .. } => Verdict::Failed,
+            TestState::Aborted { .. } | TestState::Skipped { .. } => Verdict::Skipped,
+        };
+    }
+    if is_failed(node) {
+        return Verdict::Failed;
+    }
+    let mut running = live && matches!(node.state, TestState::Running);
+    let mut passed = false;
+    for child in tree.children(node) {
+        match verdict(tree, child, live) {
+            Verdict::Failed => return Verdict::Failed,
+            Verdict::Running => running = true,
+            Verdict::Passed => passed = true,
+            Verdict::Skipped => {}
+        }
+    }
+    if running {
+        Verdict::Running
+    } else if passed {
+        Verdict::Passed
+    } else {
+        Verdict::Skipped
+    }
+}
+
+/// The state a row of the tree shows: a test as it ended, a container as its verdict.
+fn shown_state(tree: &TestTree, node: &TreeNode, live: bool) -> TestState {
+    if node.children.is_empty() {
+        return node.state.clone();
+    }
+    match verdict(tree, node, live) {
+        // A container that failed itself keeps the message of its own failure.
+        Verdict::Failed if is_failed(node) => node.state.clone(),
+        Verdict::Failed => TestState::Failed {
+            message: None,
+            trace: None,
+        },
+        Verdict::Running => TestState::Running,
+        Verdict::Passed => TestState::Passed,
+        Verdict::Skipped => TestState::Skipped { reason: None },
+    }
 }
 
 /// The message and the stack of a failed test, one entry per line.
@@ -358,6 +428,13 @@ fn frame_target(line: &str, files: &[PathBuf]) -> Option<(PathBuf, u32)> {
     tail.push(file);
     let found = files.iter().find(|path| path.ends_with(&tail))?;
     Some((found.clone(), number))
+}
+
+/// Whether the language can open the source of a frame of a library: it answers the stack
+/// traces, as the console asks it. Without that the frame is only text.
+fn library_frames_open(cx: &App) -> bool {
+    cx.try_global::<Semantic>()
+        .is_some_and(|semantic| semantic.0.stack_traces().is_some())
 }
 
 fn state_icon(state: &TestState, finished: bool) -> &'static str {
@@ -449,9 +526,10 @@ impl RunPanel {
             Some(case) => self.tests.tree.case(suite, case),
             None => self.tests.tree.suite(suite),
         }?;
-        match node.state {
+        let state = shown_state(&self.tests.tree, node, self.tests.live());
+        match state {
             TestState::Running if self.tests.finished => None,
-            _ => Some(node.state.clone()),
+            _ => Some(state),
         }
     }
 
@@ -712,16 +790,19 @@ impl RunPanel {
         }
     }
 
-    /// Runs the failed tests of the last run again.
+    /// Runs the failed tests of the last run again. A class that failed before its tests ran
+    /// names no test, so the last run runs again then.
     pub fn rerun_failed(&mut self, cx: &mut Context<Self>) {
-        let cases = self.tests.failed_cases();
-        if cases.is_empty() {
+        if !self.tests.has_failures() {
             self.tell("Nothing to rerun", "No test failed in the last run", cx);
             return;
         }
-        let request = TestRequest {
-            cases,
-            ..self.tests.request.clone().unwrap_or_default()
+        let last = self.tests.request.clone().unwrap_or_default();
+        let cases = self.tests.failed_cases();
+        let request = if cases.is_empty() {
+            last
+        } else {
+            TestRequest { cases, ..last }
         };
         self.run_tests(request, cx);
     }
@@ -931,6 +1012,17 @@ impl RunPanel {
         self.open_selected_test(window, cx);
     }
 
+    /// A double click on a row selects it and opens its source as F4 does. A row with no
+    /// class, such as the engine, has no source and opens nothing.
+    fn open_test_row(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.file_list(cx);
+        self.tests.select(id, &files);
+        if self.tests.selected_test().is_some() {
+            self.open_selected_test(window, cx);
+        }
+        cx.notify();
+    }
+
     /// Opens the source of the test selected in the tree, as F4 does in IDEA.
     pub fn open_selected_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((suite, case)) = self.tests.selected_test() else {
@@ -1027,9 +1119,23 @@ impl RunPanel {
         }
     }
 
-    /// Opens the source behind a line of the failure.
+    /// Opens the source behind a line of the failure: a frame of the project at its line, a
+    /// frame of a library through the language, as the console does.
     pub fn open_frame(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((path, line)) = self.tests.detail.get(index).and_then(|f| f.at.clone()) else {
+        let Some(frame) = self.tests.detail.get(index) else {
+            return;
+        };
+        let (at, text) = (frame.at.clone(), frame.text.clone());
+        let Some((path, line)) = at else {
+            if let Some(site) = console_links::frame_site(&text) {
+                console_links::open_frame(
+                    &text,
+                    site.extension(),
+                    self.workspace.clone(),
+                    window,
+                    cx,
+                );
+            }
             return;
         };
         let workspace = self.workspace.clone();
@@ -1269,7 +1375,14 @@ impl RunPanel {
         let menu_id = id.clone();
         tree_row(shown, theme)
             .debug_selector(move || format!("test-row-{row_id}"))
-            .on_click(cx.listener(move |this, _, _, cx| this.click_test(&id, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                // The first click of a double click selects the row, the second opens it.
+                if event.click_count() >= 2 {
+                    this.open_test_row(&id, window, cx);
+                } else {
+                    this.click_test(&id, cx);
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
@@ -1280,6 +1393,10 @@ impl RunPanel {
 
     fn detail_line(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let frame = &self.tests.detail[index];
+        // A frame of the project opens its line; a frame of a library is a link only when the
+        // language can open its source, and plain text otherwise.
+        let linked = frame.at.is_some()
+            || (console_links::frame_site(&frame.text).is_some() && library_frames_open(cx));
         let line = div()
             .id(("test-frame", index))
             .debug_selector(move || format!("test-frame-{index}"))
@@ -1287,16 +1404,17 @@ impl RunPanel {
             .px(px(LINE_PAD))
             .whitespace_nowrap()
             .child(frame.text.clone());
-        match &frame.at {
-            Some(_) => line
-                .text_color(theme.link)
+        if linked {
+            line.text_color(theme.link)
                 .cursor_pointer()
                 .hover(|style| style.underline())
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.open_frame(index, window, cx)),
-                ),
-            None if index == 0 => line.text_color(theme.text),
-            None => line,
+                )
+        } else if index == 0 {
+            line.text_color(theme.text)
+        } else {
+            line
         }
     }
 }

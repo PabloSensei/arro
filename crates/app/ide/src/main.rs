@@ -1,14 +1,15 @@
 //! The Arro binary: `arro [--state-dir DIR] [--script STEPS] [--script-file PATH]
-//! [--mock-agents] [--new-instance] [--after-update PID] [PATH]`. `PATH` is a project
-//! folder, or a file, which opens in the folder that holds it. A start without
+//! [--mock-agents] [--new-instance] [--after-update PID] [--near X,Y] [PATH]`. `PATH` is
+//! a project folder, or a file, which opens in the folder that holds it. A start without
 //! `--new-instance` hands its path to the program that already runs in the same state
 //! folder and leaves. `--mock-agents` runs harnesses in an empty home against a local
 //! model API, in builds with the `mock-agents` feature only. `--after-update` is set by
 //! a restart and waits for the old process before the project opens. `--take-over` is
 //! set by the start screen, which closes after a project opens: the project listens for
-//! the next start once the start screen lets the state folder go.
-//! `--script-file` reads the steps of `--script` from a file, one step per line or
-//! separated by `;`.
+//! the next start once the start screen lets the state folder go. `--near` is the middle
+//! of the window that opened this start: a project without a saved place opens on that
+//! display. `--script-file` reads the steps of `--script` from a file, one step per line
+//! or separated by `;`.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -137,6 +138,9 @@ struct Args {
     /// Waits for the state folder to be free and listens there: the start screen closes
     /// after it opens a project, and the project becomes the program of the next start.
     take_over: bool,
+    /// The middle of the window that opened this start, in screen coordinates. The
+    /// window opens on that display while the project has no saved place.
+    near: Option<(f32, f32)>,
     /// The process this one replaces, set by a restart after an update.
     after_update: Option<u32>,
 }
@@ -150,6 +154,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--state-dir" => parsed.state_dir = Some(value("--state-dir")?.into()),
             "--script" => parsed.script = Some(value("--script")?),
             "--script-file" => parsed.script_file = Some(value("--script-file")?.into()),
+            "--near" => parsed.near = parse_near(&value("--near")?),
             "--after-update" => {
                 let text = value("--after-update")?;
                 parsed.after_update = Some(
@@ -165,6 +170,19 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         }
     }
     Ok(parsed)
+}
+
+/// The screen point `--near` names: the middle of the window that opened this start. A
+/// value that is not two finite numbers is ignored, so a broken start still opens.
+fn parse_near(text: &str) -> Option<(f32, f32)> {
+    let (x, y) = text.split_once(',')?;
+    let number = |text: &str| {
+        text.trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|value| value.is_finite())
+    };
+    Some((number(x)?, number(y)?))
 }
 
 /// Windows gives canonical paths the `\\?\` prefix, which must not reach the UI.
@@ -543,6 +561,7 @@ fn start_screen(args: &Args, requests: OpenRequests) {
         generators,
         false,
         requests,
+        args.near,
     );
 }
 
@@ -823,6 +842,7 @@ fn main() -> ExitCode {
                 code_style_language,
                 args.mock_agents,
                 args.script,
+                args.near,
             );
             ExitCode::SUCCESS
         }
@@ -864,6 +884,27 @@ mod tests {
         assert!(args.take_over);
         assert!(!args.new_instance);
         assert_eq!(args.path, Some(PathBuf::from("project")));
+    }
+
+    #[test]
+    fn reads_the_point_of_the_window_that_opened_this_start() {
+        let args = parse(&["--near", "120.5,-40", "project"]).unwrap();
+        assert_eq!(args.near, Some((120.5, -40.0)));
+        assert_eq!(args.path, Some(PathBuf::from("project")));
+    }
+
+    /// A point that is not two finite numbers leaves the place of the window to the
+    /// platform: a broken start still opens, and the path after the flag stays the path.
+    #[test]
+    fn a_broken_point_is_ignored() {
+        for text in [
+            "", "nowhere", "120", "120,", ",40", "120;40", "120,40,5", "NaN,4",
+        ] {
+            let args = parse(&["--near", text, "project"]).unwrap();
+            assert_eq!(args.near, None, "{text:?}");
+            assert_eq!(args.path, Some(PathBuf::from("project")), "{text:?}");
+        }
+        assert!(parse(&["--near"]).is_err(), "--near needs a value");
     }
 
     #[test]

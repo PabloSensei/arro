@@ -5,11 +5,11 @@ use templates::FileTemplateDefinition;
 
 use crate::package_of;
 
-const CLASS: &str = "package ${PACKAGE_NAME};\n\npublic class ${NAME} {\n}\n";
-const INTERFACE: &str = "package ${PACKAGE_NAME};\n\npublic interface ${NAME} {\n}\n";
-const ENUM: &str = "package ${PACKAGE_NAME};\n\npublic enum ${NAME} {\n}\n";
-const RECORD: &str = "package ${PACKAGE_NAME};\n\npublic record ${NAME}() {\n}\n";
-const ANNOTATION: &str = "package ${PACKAGE_NAME};\n\npublic @interface ${NAME} {\n}\n";
+const CLASS: &str = "package ${PACKAGE_NAME};\n\npublic class ${NAME} {\n    \n}\n";
+const INTERFACE: &str = "package ${PACKAGE_NAME};\n\npublic interface ${NAME} {\n    \n}\n";
+const ENUM: &str = "package ${PACKAGE_NAME};\n\npublic enum ${NAME} {\n    \n}\n";
+const RECORD: &str = "package ${PACKAGE_NAME};\n\npublic record ${NAME}() {\n    \n}\n";
+const ANNOTATION: &str = "package ${PACKAGE_NAME};\n\npublic @interface ${NAME} {\n    \n}\n";
 const PACKAGE_INFO: &str = "package ${PACKAGE_NAME};\n";
 
 /// The text of a new source file before the user changes it.
@@ -69,11 +69,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             class.render(root, &folder, "Order"),
-            "package com.shop;\n\npublic class Order {\n}\n"
+            "package com.shop;\n\npublic class Order {\n    \n}\n"
         );
         assert_eq!(
             class.render(root, root, "Order"),
-            "public class Order {\n}\n"
+            "public class Order {\n    \n}\n"
         );
     }
 }

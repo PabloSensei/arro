@@ -517,8 +517,12 @@ pub fn register(
     workspace.register_command(
         "file.new_project",
         "New Project...",
-        |workspace, _window, cx| {
-            crate::start::open_window(workspace.state_dir().to_path_buf(), cx);
+        |workspace, window, cx| {
+            crate::start::open_window(
+                workspace.state_dir().to_path_buf(),
+                Some(workspace::window_center(window, cx)),
+                cx,
+            );
         },
     );
     workspace.register_command(
@@ -1005,7 +1009,7 @@ fn goto_test(
         }
         return;
     }
-    if found.len() == 1 && spot.is_none() {
+    if found.len() == 1 {
         workspace.open_file(found.remove(0), window, cx);
         return;
     }
@@ -1470,7 +1474,7 @@ fn open_paths(_workspace: &mut Workspace, window: &mut Window, cx: &mut Context<
         workspace
             .update_in(cx, |workspace, window, cx| {
                 if path.is_dir() {
-                    workspace.open_project(path, cx);
+                    workspace.open_project(path, window, cx);
                 } else {
                     let heap = crate::heap_dump::open_file(workspace, path.clone(), window, cx);
                     if !heap {

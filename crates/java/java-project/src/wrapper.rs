@@ -1,6 +1,7 @@
 //! The wrapper of a build tool: the scripts and the properties a new project needs to
-//! build without the tool installed. Only the tool on this machine writes them, as IDEA
-//! does, because the wrapper jar and the distribution cannot be made up locally.
+//! build without the tool installed. Maven Wrapper writes its own scripts, so a project
+//! gets them with no Maven on the machine ([`crate::maven_wrapper`]); a Gradle wrapper
+//! carries a jar, so only Gradle itself writes that one, as IDEA does.
 
 use std::path::{Path, PathBuf};
 

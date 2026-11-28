@@ -17,6 +17,7 @@ const WIDTH: f32 = 560.;
 
 const NO_ANSWER: &str = "The language server did not answer";
 const NO_SUPPORT: &str = "This language has no refactorings with values";
+const NO_FORM: &str = "The language server has no form for this refactoring";
 
 /// A row of the form the keys move between: a member to tick, a value to type or a
 /// place to choose.
@@ -46,6 +47,8 @@ pub struct RefactorFormDialog {
     error: Option<String>,
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
+    /// The window the form opened in, which the form leaves when it cannot open.
+    window_handle: AnyWindowHandle,
     /// The editor the refactoring started in, whose Ctrl+Z takes the whole change back.
     origin: Option<Entity<editor_view::EditorView>>,
 }
@@ -59,6 +62,7 @@ impl RefactorFormDialog {
         cx: &mut Context<Workspace>,
     ) {
         let weak = cx.weak_entity();
+        let window_handle = window.window_handle();
         let view = cx.new(|cx| Self {
             handle,
             title: "Refactor".to_owned(),
@@ -76,6 +80,7 @@ impl RefactorFormDialog {
             error: None,
             focus: cx.focus_handle(),
             workspace: weak,
+            window_handle,
             origin,
         });
         let focus = view.read(cx).focus.clone();
@@ -90,9 +95,7 @@ impl RefactorFormDialog {
             .try_global::<editor_view::Semantic>()
             .and_then(|semantic| semantic.0.action_parameters())
         else {
-            self.loading = false;
-            self.error = Some(NO_SUPPORT.to_owned());
-            cx.notify();
+            self.failed(NO_SUPPORT, cx);
             return;
         };
         let mut replies = ask(provider, ActionParametersQuery(self.handle.clone()));
@@ -102,19 +105,43 @@ impl RefactorFormDialog {
                 this.loading = false;
                 match answer {
                     Some(answer) if answer.confidence == Confidence::Unknown => {
-                        this.error = Some(NO_ANSWER.to_owned());
+                        this.failed(NO_ANSWER, cx);
                     }
                     Some(answer) => match answer.value {
                         Some(form) => this.form_arrived(form, cx),
-                        None => this.error = Some("Nothing to choose here".to_owned()),
+                        None => this.failed(NO_FORM, cx),
                     },
-                    None => this.error = Some(NO_ANSWER.to_owned()),
+                    None => this.failed(NO_ANSWER, cx),
                 }
                 cx.notify();
             })
             .ok();
         })
         .detach();
+    }
+
+    /// The form did not open. The window leaves, and the editor the refactoring started in
+    /// says at its caret why; without that editor the reason stays in the window.
+    fn failed(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        let Some(origin) = self.origin.clone() else {
+            self.loading = false;
+            self.error = Some(message.to_owned());
+            cx.notify();
+            return;
+        };
+        let workspace = self.workspace.clone();
+        let handle = self.window_handle;
+        // The window leaves after this update of the form, which is still borrowed here.
+        cx.defer(move |cx| {
+            origin.update(cx, |view, cx| view.note_at_caret(message, cx));
+            handle
+                .update(cx, |_, window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| workspace.dismiss(window, cx))
+                        .ok();
+                })
+                .ok();
+        });
     }
 
     fn form_arrived(&mut self, form: ActionParameters, cx: &mut Context<Self>) {

@@ -244,6 +244,13 @@ pub trait Generator: Send + Sync {
     ) -> Result<Option<String>, String> {
         Ok(None)
     }
+
+    /// The file the window shows first once the project is written, with the place of its
+    /// caret: the file, the line counted from zero and the column. A generator that
+    /// knows no such place answers `None`, and the window opens without a tab.
+    fn opening(&self, _folder: &Path) -> Option<(PathBuf, usize, usize)> {
+        None
+    }
 }
 
 /// The largest project an archive may unpack to.

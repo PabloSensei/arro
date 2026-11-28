@@ -116,11 +116,26 @@ impl BuildToolSettings {
 }
 
 /// The settings of both build tools, in the order their Settings pages are shown.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BuildTools {
     pub first: BuildToolSettings,
     pub second: BuildToolSettings,
+    /// The builds the IDE starts for itself leave the code checks of the project out: a
+    /// style, license or static analysis failure must not stop a run, a test or a build
+    /// the user asked for in the IDE. The tasks and goals the user types run as written.
+    #[serde(default = "default_true")]
+    pub skip_code_checks: bool,
+}
+
+impl Default for BuildTools {
+    fn default() -> Self {
+        Self {
+            first: BuildToolSettings::default(),
+            second: BuildToolSettings::default(),
+            skip_code_checks: true,
+        }
+    }
 }
 
 impl BuildTools {
@@ -199,6 +214,18 @@ mod tests {
             ToolHome::Bundled,
             "a named kind does not depend on the old folder"
         );
+    }
+
+    #[test]
+    fn the_code_checks_of_the_project_are_skipped_by_default() {
+        assert!(BuildTools::default().skip_code_checks);
+        let tools: BuildTools = serde_json::from_str(r#"{"first":{}}"#).unwrap();
+        assert!(
+            tools.skip_code_checks,
+            "a file written before the switch existed reads it as on"
+        );
+        let off: BuildTools = serde_json::from_str(r#"{"skip_code_checks":false}"#).unwrap();
+        assert!(!off.skip_code_checks);
     }
 
     #[test]

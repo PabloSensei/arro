@@ -634,7 +634,7 @@ fn the_project_tree_menu_creates_renames_deletes_and_copies(cx: &mut TestAppCont
         "the new file is in the tree"
     );
     right_click(cx, window, "tree-row-menu-made.txt");
-    click(cx, window, "menu-3");
+    crate::window_tests_menus::click_menu_row(cx, window, "Rename...");
     draw(cx, window);
     press(
         cx,
@@ -656,7 +656,7 @@ fn the_project_tree_menu_creates_renames_deletes_and_copies(cx: &mut TestAppCont
     });
     show_project(cx, window);
     right_click(cx, window, "tree-row-menu-renamed.txt");
-    click(cx, window, "menu-8");
+    crate::window_tests_menus::click_menu_row(cx, window, "Copy Path");
     assert_eq!(
         clipboard(cx).map(PathBuf::from),
         Some(renamed.clone()),
@@ -666,13 +666,13 @@ fn the_project_tree_menu_creates_renames_deletes_and_copies(cx: &mut TestAppCont
     // Reveal in Explorer goes through the platform of the toolkit; the test platform
     // records the call and starts nothing.
     ui_kit::clear_revealed_paths();
-    click(cx, window, "menu-9");
+    crate::window_tests_menus::click_menu_row(cx, window, "Reveal in Explorer");
     draw(cx, window);
     assert_eq!(ui_kit::revealed_paths(), vec![renamed.clone()]);
 
     // Delete asks once and then takes the file away without the Recycle Bin.
     right_click(cx, window, "tree-row-menu-renamed.txt");
-    click(cx, window, "menu-4");
+    crate::window_tests_menus::click_menu_row(cx, window, "Delete...");
     draw(cx, window);
     press(cx, window, "enter");
     cx.run_until_parked();

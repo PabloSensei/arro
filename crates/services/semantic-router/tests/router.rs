@@ -519,6 +519,65 @@ async fn an_introduce_parameter_action_brings_its_edits_and_code() {
 }
 
 #[tokio::test]
+async fn organize_imports_gets_its_edit_on_resolve_before_the_answer() {
+    let (router, _sender, _client, mut server) = live();
+    tokio::task::yield_now().await;
+    router.open(uri("A"), "text", 1, "import a;\nclass A {}\n".into());
+    opened(&mut server).await;
+    let providers = providers_for(&router);
+
+    let actions: &ActionProvider = &providers;
+    let mut replies = ask(
+        actions,
+        ActionQuery {
+            uri: uri("A").as_str().to_owned(),
+            version: 1,
+            span: lang_api::TextSpan::default(),
+            only: Some(ActionKind::OrganizeImports),
+        },
+    );
+    let request = server.read().await;
+    assert_eq!(request["method"], "textDocument/codeAction");
+    // A server may send the organize action without its edit: the edit comes on resolve.
+    server
+        .reply(
+            &request,
+            json!([{
+                "title": "Organize imports",
+                "kind": "source.organizeImports",
+                "data": {"id": 7},
+            }]),
+        )
+        .await;
+    let request = server.read().await;
+    assert_eq!(request["method"], "codeAction/resolve");
+    assert_eq!(request["params"]["data"]["id"], 7);
+    server
+        .reply(
+            &request,
+            json!({
+                "title": "Organize imports",
+                "kind": "source.organizeImports",
+                "data": {"id": 7},
+                "edit": {"changes": {uri("A").as_str(): [{
+                    "range": {
+                        "start": {"line": 0, "character": 0},
+                        "end": {"line": 1, "character": 0},
+                    },
+                    "newText": "",
+                }]}},
+            }),
+        )
+        .await;
+    let answer = timeout(LIMIT, replies.next()).await.unwrap().unwrap();
+    let entry = &answer.value[0];
+    assert_eq!(entry.kind, Some(ActionKind::OrganizeImports));
+    assert!(entry.resolve.is_none());
+    assert_eq!(entry.edits[0].edits.len(), 1);
+    assert_eq!(entry.edits[0].edits[0].text, "");
+}
+
+#[tokio::test]
 async fn a_failed_search_answers_unknown_and_a_stale_question_stays_silent() {
     let (_sender, receiver) = watch::channel(status(None, 0));
     let router = Router::new(receiver);

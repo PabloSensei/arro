@@ -7,6 +7,7 @@ mod database;
 mod dependencies;
 mod env;
 mod environment;
+mod failure;
 mod fingerprint;
 mod frameworks;
 mod gradle;
@@ -19,6 +20,7 @@ mod level;
 mod lombok;
 mod maven;
 mod maven_download;
+mod maven_wrapper;
 mod migrations;
 mod pom;
 pub mod profile;
@@ -56,6 +58,9 @@ pub use lombok::{
 pub use maven::{
     Maven, MavenHome, MavenOrigin, MissingMaven, bundled_home, find_maven, find_maven_home,
 };
+pub use maven_wrapper::{
+    distribution_version as maven_wrapper_version, files as maven_wrapper_files,
+};
 pub use migrations::{
     Action, ActionKind, CHANGED_MIGRATION, ChangeSet, Changelog, DUPLICATE_CHANGESET,
     DUPLICATE_VERSION, File, History, HistoryRows, INVALID_NAME, Include, Issue, Kind,
@@ -70,4 +75,7 @@ pub use sources::{
 pub use test_runs::{TEST_LISTENER, TestHook, TestSelection};
 pub use tool_download::download_agent;
 pub use updates::{BuildFile, Metadata, Slot, Updates, Version, VersionSource, kind_of, slot_at};
-pub use wrapper::{Wrapper, generate as generate_wrapper, generate_with as generate_wrapper_with};
+pub use wrapper::{
+    Wrapper, generate as generate_wrapper, generate_with as generate_wrapper_with,
+    prepare as prepare_wrapper,
+};

@@ -131,6 +131,12 @@ pub(crate) struct NewProject {
     git: bool,
     active: Active,
     error: Option<(Where, SharedString)>,
+    /// Whether the user changed the name or pressed Create: only then an empty name is
+    /// an error, and the form shows a grey hint before that.
+    name_touched: bool,
+    /// Whether the name and the folder let the project be written. The form hides the
+    /// error of an empty name until it is touched, so this is not `error.is_none()`.
+    valid: bool,
     /// What the server answered, shown under a field without keeping the project back.
     notice: Option<(Where, SharedString)>,
     /// The answer of the server is on its way.
@@ -151,6 +157,8 @@ impl NewProject {
             git: false,
             active: Active::Name,
             error: None,
+            name_touched: false,
+            valid: false,
             notice: None,
             loading: false,
             generation: 0,
@@ -170,10 +178,6 @@ impl NewProject {
             .into_iter()
             .map(Row::new)
             .collect()
-    }
-
-    pub fn has_generators(&self) -> bool {
-        !self.generators.is_empty()
     }
 
     /// Whether the choices of the generator come from outside and can be asked again.
@@ -217,30 +221,64 @@ impl NewProject {
 
     /// Fills the message the form shows under a field, and answers whether the project
     /// can be written: a name of its own in a folder that is empty or does not exist.
+    /// The message of an empty name waits until the user touched the name or pressed
+    /// Create, so an opened form shows a grey hint rather than a red error.
     fn validate(&mut self) {
         self.error = None;
+        self.valid = false;
         if self.generators.is_empty() {
             self.error = Some((Where::Create, "No project generators are registered".into()));
             return;
         }
         let name = self.name.text.trim();
         if let Err(error) = check_name(name) {
-            self.error = Some((Where::Name, error.into()));
+            if self.name_touched {
+                self.error = Some((Where::Name, error.into()));
+            }
             return;
         }
         if let Some(problem) = scaffold::folder_problem(&self.folder()) {
             self.error = Some((Where::Location, problem.into()));
+            return;
         }
+        self.valid = true;
     }
 
     pub fn can_create(&self) -> bool {
-        self.error.is_none() && self.has_generators()
+        self.valid
+    }
+
+    /// The grey line under the name of an opened form: before the user touches the name,
+    /// an empty one is a hint rather than an error.
+    fn name_hint(&self, width: f32, theme: &Theme) -> Option<Div> {
+        (!self.name_touched && self.message_at(Where::Name).is_none()).then(|| {
+            form_hint(width, "The name of the project and its folder", theme)
+                .debug_selector(|| "new-project-name-hint".to_owned())
+        })
     }
 
     /// The message under the Create button or a field, for a test without pixels.
     #[cfg(test)]
     pub fn error_text(&self) -> Option<String> {
         self.error.as_ref().map(|(_, text)| text.to_string())
+    }
+
+    /// The text of the Name field, for a test without pixels.
+    #[cfg(test)]
+    pub fn name_text(&self) -> &str {
+        &self.name.text
+    }
+
+    /// The text of the Location field, for a test without pixels.
+    #[cfg(test)]
+    pub fn location_text(&self) -> &str {
+        &self.location.text
+    }
+
+    /// The hint under a choice field, by the index of the field, for a test without pixels.
+    #[cfg(test)]
+    pub fn hint_of(&self, index: usize) -> Option<String> {
+        self.choice_hint(index)
     }
 
     /// What the server answered, for a test without pixels.
@@ -411,6 +449,7 @@ impl NewProject {
             }
             "enter" => {
                 taken = true;
+                self.name_touched = true;
                 self.validate();
                 if self.can_create() {
                     return Step::Create(self.plan());
@@ -424,6 +463,9 @@ impl NewProject {
                 }
                 if let Some(field) = self.active_field() {
                     taken = field.key_with_clipboard(event, false, cx);
+                }
+                if taken && self.active == Active::Name {
+                    self.name_touched = true;
                 }
                 if taken
                     && let Active::Row(index) = self.active
@@ -461,8 +503,10 @@ impl NewProject {
         }
     }
 
-    /// The Create button pressed by its key or by the test of the window.
+    /// The Create button pressed by its key or by the test of the window. A press marks
+    /// the name as touched, so the reason the form cannot write the project shows at once.
     pub fn create_step(&mut self) -> Step {
+        self.name_touched = true;
         self.validate();
         if self.can_create() {
             Step::Create(self.plan())
@@ -548,6 +592,17 @@ impl NewProject {
             .map(|(_, text)| text.clone())
     }
 
+    /// What the chosen value of a choice field says about itself, as the hint under the
+    /// field shows it: the build system says what the wrapper and the first build do.
+    fn choice_hint(&self, index: usize) -> Option<String> {
+        let row = self.rows.get(index)?;
+        row.field
+            .choices
+            .iter()
+            .find(|choice| choice.value == row.selected)
+            .and_then(|choice| choice.hint.clone())
+    }
+
     fn notice_at(&self, at: Where) -> Option<SharedString> {
         self.notice
             .as_ref()
@@ -627,7 +682,8 @@ impl NewProject {
                 width,
                 "Name",
                 text_box(
-                    FieldMouse::new(cx, |this| Some(&mut this.name)),
+                    FieldMouse::new(cx, |this| Some(&mut this.name))
+                        .starting(cx, activate(Active::Name)),
                     "new-project-name",
                     &self.name,
                     active == Active::Name,
@@ -640,11 +696,13 @@ impl NewProject {
                 &theme,
             ))
             .children(message_under(width, self.message_at(Where::Name), &theme))
+            .children(self.name_hint(width, &theme))
             .child(form_row(
                 width,
                 "Location",
                 text_box(
-                    FieldMouse::new(cx, |this| Some(&mut this.location)),
+                    FieldMouse::new(cx, |this| Some(&mut this.location))
+                        .starting(cx, activate(Active::Location)),
                     "new-project-location",
                     &self.location,
                     active == Active::Location,
@@ -706,7 +764,8 @@ impl NewProject {
                         text_box(
                             FieldMouse::new(cx, move |this| {
                                 this.wizard.rows.get_mut(index).map(|row| &mut row.text)
-                            }),
+                            })
+                            .starting(cx, activate(Active::Row(index))),
                             &format!("new-project-field-{key}"),
                             &text,
                             active,
@@ -722,12 +781,26 @@ impl NewProject {
                     ));
                 }
                 Kind::Choice => {
+                    // The hint of the chosen value stands under the field when the field
+                    // itself has none: the build system says what its wrapper and first
+                    // build do.
+                    let choice_hint = if hint.is_none() {
+                        self.choice_hint(index)
+                    } else {
+                        None
+                    };
                     content = content.child(form_row(
                         width,
                         &label,
                         self.choice_row(index, &theme, cx),
                         &theme,
                     ));
+                    if let Some(hint) = choice_hint {
+                        content = content.child(form_hint(width, &hint, &theme).debug_selector({
+                            let key = key.clone();
+                            move || format!("new-project-hint-{key}")
+                        }));
+                    }
                 }
                 // A toggle is a checkbox with its own label, so it takes the field column
                 // without a label of its own.
@@ -760,7 +833,8 @@ impl NewProject {
                             this.child(text_box(
                                 FieldMouse::new(cx, move |this| {
                                     this.wizard.rows.get_mut(index).map(|row| &mut row.text)
-                                }),
+                                })
+                                .starting(cx, activate(Active::Row(index))),
                                 &format!("new-project-search-{key}-field"),
                                 &text,
                                 active,
@@ -784,19 +858,19 @@ impl NewProject {
             content = content.children(message_under(width, error, &theme));
         }
 
-        let enabled = self.can_create();
         let loading = self.loading;
         // Create is the primary button of the form; Reload stands at the left edge, as the
-        // extra buttons of the other dialogs do.
+        // extra buttons of the other dialogs do. A press of Create says why the project
+        // cannot be written, so the button listens even while the form is incomplete.
         let create = dialog_button(
             "new-project-create",
             "new-project-create".to_owned(),
             if loading { "Loading..." } else { "Create" },
             true,
-            enabled,
+            true,
             &theme,
         )
-        .when(enabled, |this| {
+        .when(!loading, |this| {
             this.on_click(cx.listener(|this, _, window, cx| {
                 let step = this.wizard.create_step();
                 this.run_wizard_step(step, window, cx);
@@ -1106,6 +1180,16 @@ impl NewProject {
                 }))
             })
             .children(rows)
+    }
+}
+
+/// The press of a field moves the input there, before any click event: a double or a
+/// triple press may lose its click, but the press itself always reaches the field.
+fn activate(at: Active) -> impl Fn(&mut StartScreen, &mut Context<StartScreen>) -> bool + 'static {
+    move |this, _| {
+        let changed = this.wizard.active != at;
+        this.wizard.active = at;
+        changed
     }
 }
 

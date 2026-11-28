@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::BuildEnv;
 use crate::dependencies::{ReportTrees, exclude_in_pom};
-use crate::env::{fresh_directory, run_tool};
+use crate::env::{run_tool, sync_directory};
 use crate::fingerprint::{BuildStamp, has_classes};
 use crate::maven_download;
 use crate::pom::scan_poms;
@@ -35,6 +35,26 @@ const ASSEMBLE_PHASE: &str = "process-classes";
 /// The lifecycle phases people run by hand.
 const PHASES: &[&str] = &[
     "clean", "validate", "compile", "test", "package", "verify", "install",
+];
+
+/// The user properties that leave the code checks a project binds to its lifecycle out
+/// of the build. The IDE starts these builds for itself, so a style, license or static
+/// analysis failure must not stop a run, a test or a build. The tasks and goals the user
+/// types are not changed: they run as written.
+const SKIP_CODE_CHECKS: &[&str] = &[
+    "-Dcheckstyle.skip=true",
+    "-Dspring-javaformat.skip=true",
+    "-Dpmd.skip=true",
+    "-Dcpd.skip=true",
+    "-Dspotbugs.skip=true",
+    "-Dspotless.check.skip=true",
+    "-Dlicense.skip=true",
+    "-Drat.skip=true",
+    "-Dmaven.javadoc.skip=true",
+    "-Denforcer.skip=true",
+    "-Djapicmp.skip=true",
+    "-Dformatter.skip=true",
+    "-Dsortpom.skip=true",
 ];
 
 /// The folder of the downloaded copies under the data folder of the IDE.
@@ -169,6 +189,17 @@ impl Maven {
     fn stamp_file(&self, root: &Path) -> PathBuf {
         cache_file(&self.env.cache_root(), root).with_file_name("build-stamp")
     }
+
+    /// The flags that leave the code checks of the project out of this command, when the
+    /// switch of the Build Tools page is on. Every command the IDE starts for itself goes
+    /// through here: a build before a launch, a test, Build Project, Recompile.
+    pub(crate) fn skipping_checks(&self, spec: ProcessSpec) -> ProcessSpec {
+        if self.env.build_tools.skip_code_checks {
+            spec.args(SKIP_CODE_CHECKS)
+        } else {
+            spec
+        }
+    }
 }
 
 impl BuildSystem for Maven {
@@ -193,15 +224,17 @@ impl BuildSystem for Maven {
         if !extension.is_file() {
             return Err(format!("no helper at {}", extension.display()).into());
         }
-        let report = cache_file(&self.env.cache_root(), root).with_file_name("sync");
-        let report = fresh_directory(&report)?.join("maven.json");
+        let directory = cache_file(&self.env.cache_root(), root).with_file_name("sync");
+        let directory = sync_directory(&directory)?;
+        let report = directory.join("maven.json");
         let spec = self
             .command(root)?
             .arg(format!("-Dmaven.ext.class.path={}", extension.display()))
             .arg(format!("-Dide.model.out={}", report.display()))
             .arg(MODEL_PHASE);
-        run_tool(&spec, cancel)?;
-        let mut model = parse_report(&fs::read(&report)?, root)?;
+        let read = run_tool(&spec, cancel).and_then(|_| Ok(fs::read(&report)?));
+        fs::remove_dir_all(&directory).ok();
+        let mut model = parse_report(&read?, root)?;
         model.profiles = crate::pom::module_profiles(&model.modules);
         Ok(model)
     }
@@ -249,7 +282,9 @@ impl BuildSystem for Maven {
     }
 
     fn assemble(&self, root: &Path) -> Result<ProcessSpec> {
-        Ok(self.command(root)?.arg(ASSEMBLE_PHASE))
+        Ok(self
+            .skipping_checks(self.command(root)?)
+            .arg(ASSEMBLE_PHASE))
     }
 
     fn assemble_if_needed(&self, root: &Path) -> Result<Option<ProcessSpec>> {
@@ -266,7 +301,7 @@ impl BuildSystem for Maven {
     }
 
     fn build(&self, root: &Path, tests: bool) -> Result<ProcessSpec> {
-        let spec = self.command(root)?.arg("compile");
+        let spec = self.skipping_checks(self.command(root)?).arg("compile");
         Ok(if tests {
             spec.arg("test-compile")
         } else {
@@ -275,7 +310,7 @@ impl BuildSystem for Maven {
     }
 
     fn compile(&self, root: &Path, module: Option<&Module>) -> Result<ProcessSpec> {
-        let spec = self.command(root)?;
+        let spec = self.skipping_checks(self.command(root)?);
         let directory = module
             .map(|module| module.dir.strip_prefix(root).unwrap_or(&module.dir))
             .filter(|directory| !directory.as_os_str().is_empty());
@@ -287,7 +322,10 @@ impl BuildSystem for Maven {
     }
 
     fn rebuild(&self, root: &Path, tests: bool) -> Result<ProcessSpec> {
-        let spec = self.command(root)?.arg("clean").arg("compile");
+        let spec = self
+            .skipping_checks(self.command(root)?)
+            .arg("clean")
+            .arg("compile");
         Ok(if tests {
             spec.arg("test-compile")
         } else {
@@ -300,7 +338,10 @@ impl BuildSystem for Maven {
     }
 
     fn generate_sources(&self, root: &Path) -> Result<Option<ProcessSpec>> {
-        Ok(Some(self.command(root)?.arg("generate-sources")))
+        Ok(Some(
+            self.skipping_checks(self.command(root)?)
+                .arg("generate-sources"),
+        ))
     }
 
     fn tasks(&self, _model: &ProjectModel) -> Vec<String> {
@@ -477,6 +518,10 @@ impl BuildSystem for Maven {
         text: &str,
     ) -> Result<Option<FileEdit>> {
         Ok(exclude_in_pom(text, request, build_file))
+    }
+
+    fn failure_reason(&self, output: &str) -> Option<String> {
+        crate::failure::reason(output)
     }
 }
 
@@ -1117,6 +1162,118 @@ mod tests {
         );
         let mode = platform::mode(&script).unwrap();
         assert_eq!(mode & 0o111, 0o111);
+    }
+
+    /// A Maven of a project at a scratch root, with a program of this test binary and a
+    /// JDK record, so a command can be planned without the machine's tools.
+    fn checks_tool(name: &str, skip: bool) -> (PathBuf, Maven) {
+        let root = test_support::scratch(&format!("maven-checks-{name}"));
+        let home = root.join("maven");
+        write_program(&home);
+        let mut env = BuildEnv {
+            jdk: Some(crate::Jdk {
+                home: root.join("jdk"),
+                version: "21.0.2".to_owned(),
+                feature: 21,
+            }),
+            build_tools: project_model::BuildTools {
+                skip_code_checks: skip,
+                ..project_model::BuildTools::default()
+            },
+            ..BuildEnv::default()
+        };
+        env.build_tools.first.home_kind = ToolHome::Custom;
+        env.build_tools.first.home = home.display().to_string();
+        (root, Maven::new(env))
+    }
+
+    fn arguments(spec: &ProcessSpec) -> Vec<String> {
+        spec.arguments()
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_builds_of_the_ide_skip_the_code_checks_of_the_project() {
+        let (root, tool) = checks_tool("skip", true);
+
+        let specs = [
+            tool.assemble_if_needed(&root)
+                .unwrap()
+                .expect("the classes are not there"),
+            tool.build(&root, true).unwrap(),
+            tool.compile(&root, None).unwrap(),
+            tool.rebuild(&root, false).unwrap(),
+            tool.generate_sources(&root).unwrap().unwrap(),
+        ];
+        for spec in specs {
+            let args = arguments(&spec);
+            for flag in [
+                "-Dcheckstyle.skip=true",
+                "-Dspring-javaformat.skip=true",
+                "-Dspotbugs.skip=true",
+                "-Dlicense.skip=true",
+            ] {
+                assert!(args.iter().any(|arg| arg == flag), "{flag} in {args:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_or_a_goal_of_the_user_runs_as_written() {
+        let (root, tool) = checks_tool("explicit", true);
+
+        let task = tool
+            .task_in(&root, None, "verify", project_model::TaskOptions::default())
+            .unwrap();
+        let goal = tool
+            .goal(&root, "clean verify", project_model::TaskOptions::default())
+            .unwrap();
+
+        for spec in [task, goal] {
+            assert!(
+                arguments(&spec)
+                    .iter()
+                    .all(|argument| !argument.starts_with("-D") || !argument.contains("skip")),
+                "the flags of the IDE are not in {:?}",
+                arguments(&spec)
+            );
+        }
+    }
+
+    #[test]
+    fn the_switch_off_keeps_the_flags_of_the_builds_out() {
+        let (root, tool) = checks_tool("off", false);
+
+        let args = arguments(&tool.build(&root, false).unwrap());
+
+        assert!(
+            args.iter()
+                .all(|arg| !arg.starts_with("-Dcheckstyle")
+                    && !arg.starts_with("-Dspring-javaformat")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_failed_maven_build_names_the_goal_that_broke() {
+        let (_, tool) = checks_tool("reason", true);
+        let output = "\
+[INFO] BUILD FAILURE
+[ERROR] Failed to execute goal io.spring.javaformat:spring-javaformat-maven-plugin:0.0.47:validate \
+(default) on project petclinic: Formatting violations found
+[ERROR] Re-run Maven using the -X switch
+";
+
+        assert_eq!(
+            BuildSystem::failure_reason(&tool, output).as_deref(),
+            Some(
+                "[ERROR] Failed to execute goal io.spring.javaformat:\
+                 spring-javaformat-maven-plugin:0.0.47:validate (default) on project petclinic: \
+                 Formatting violations found"
+            )
+        );
     }
 
     #[test]

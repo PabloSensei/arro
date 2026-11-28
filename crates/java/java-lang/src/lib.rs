@@ -14,6 +14,7 @@ mod environment;
 mod expression_type;
 mod file_templates;
 mod hover_place;
+mod import_order;
 mod inspections;
 mod jshell;
 mod language;
@@ -342,9 +343,12 @@ mod tests {
         let root = Path::new("C:/shop");
         let folder = root.join("src/main/java/com/shop");
         let class = new_source("class", root, &folder, "Order");
-        assert_eq!(class, "package com.shop;\n\npublic class Order {\n}\n");
+        assert_eq!(
+            class,
+            "package com.shop;\n\npublic class Order {\n    \n}\n"
+        );
         let record = new_source("record", root, &root.join("src/main/java"), "Point");
-        assert_eq!(record, "public record Point() {\n}\n");
+        assert_eq!(record, "public record Point() {\n    \n}\n");
     }
 
     #[test]

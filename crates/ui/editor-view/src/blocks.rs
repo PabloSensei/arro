@@ -45,9 +45,57 @@ pub(crate) fn line_of(lines: &[Line], offset: usize) -> usize {
 /// Offsets of the matched `{}` pairs, outermost first. Braces in strings, character
 /// literals and comments are not block braces.
 pub(crate) fn brace_pairs(text: &str) -> Vec<(usize, usize)> {
-    let bytes = text.as_bytes();
     let mut pairs = Vec::new();
     let mut open = Vec::new();
+    for (at, byte) in code_braces(text) {
+        if byte == b'{' {
+            open.push(at);
+        } else if let Some(start) = open.pop() {
+            pairs.push((start, at));
+        }
+    }
+    pairs.sort_by_key(|(start, _)| *start);
+    pairs
+}
+
+/// Whether Enter at `caret` opens a block that no closing brace answers: the caret stands right
+/// after a brace of the code, only spaces follow it on its line, and the braces of the code
+/// leave exactly one `{` open at the end of the text. Braces in strings, character literals and
+/// comments do not count.
+pub(crate) fn opens_unclosed_block(text: &str, caret: usize) -> bool {
+    let Some(brace) = caret.checked_sub(1) else {
+        return false;
+    };
+    let braces = code_braces(text);
+    if !braces.contains(&(brace, b'{')) {
+        return false;
+    }
+    let rest = text.get(caret..).unwrap_or_default();
+    if !rest
+        .split('\n')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .is_empty()
+    {
+        return false;
+    }
+    let mut open = 0usize;
+    for (_, byte) in braces {
+        if byte == b'{' {
+            open += 1;
+        } else {
+            open = open.saturating_sub(1);
+        }
+    }
+    open == 1
+}
+
+/// The braces of the code of `text` with their byte offsets, in the order of the text.
+/// Braces in strings, character literals and comments are left out.
+fn code_braces(text: &str) -> Vec<(usize, u8)> {
+    let bytes = text.as_bytes();
+    let mut braces = Vec::new();
     let mut quote: Option<u8> = None;
     let mut line_comment = false;
     let mut block_comment = false;
@@ -95,21 +143,14 @@ pub(crate) fn brace_pairs(text: &str) -> Vec<(usize, usize)> {
                 block_comment = true;
                 at += 2;
             }
-            b'{' => {
-                open.push(at);
-                at += 1;
-            }
-            b'}' => {
-                if let Some(start) = open.pop() {
-                    pairs.push((start, at));
-                }
+            b'{' | b'}' => {
+                braces.push((at, byte));
                 at += 1;
             }
             _ => at += 1,
         }
     }
-    pairs.sort_by_key(|(start, _)| *start);
-    pairs
+    braces
 }
 
 /// How many blocks contain `offset`.

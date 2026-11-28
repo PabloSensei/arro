@@ -146,7 +146,7 @@ impl Maven {
     ) -> Result<(ProcessSpec, Option<String>)> {
         let listener = self.env.test_listener()?;
         let mut spec = self
-            .command(root)?
+            .skipping_checks(self.command(root)?)
             .env("IDE_TEST_PORT", hook.port.to_string())
             .env("IDE_TEST_TOKEN", &hook.token)
             .arg(format!(
@@ -377,6 +377,85 @@ impl Gradle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base::program::cmd_script;
+    use project_model::{BuildSystem, ToolHome};
+
+    /// A Maven of a scratch project with a program, a listener and a JDK record, so a
+    /// test command is planned without the machine's tools.
+    fn maven_tool(name: &str, skip: bool) -> (PathBuf, Maven) {
+        let root = test_support::scratch(&format!("test-checks-{name}"));
+        let home = root.join("maven");
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::write(home.join("bin").join(cmd_script("mvn")), b"@echo off\n").unwrap();
+        let helpers = root.join("helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        fs::write(helpers.join(TEST_LISTENER), b"jar").unwrap();
+        let mut env = BuildEnv {
+            jdk: Some(crate::Jdk {
+                home: root.join("jdk"),
+                version: "21.0.2".to_owned(),
+                feature: 21,
+            }),
+            helpers: Some(helpers),
+            ..BuildEnv::default()
+        };
+        env.build_tools.first.home_kind = ToolHome::Custom;
+        env.build_tools.first.home = home.display().to_string();
+        env.build_tools.skip_code_checks = skip;
+        (root, Maven::new(env))
+    }
+
+    fn arguments(spec: &ProcessSpec) -> Vec<String> {
+        spec.arguments()
+            .iter()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn has_skip_flags(args: &[String]) -> bool {
+        ["-Dcheckstyle.skip=true", "-Dspring-javaformat.skip=true"]
+            .iter()
+            .all(|flag| args.iter().any(|arg| arg == flag))
+    }
+
+    #[test]
+    fn a_test_run_and_the_build_before_it_skip_the_code_checks() {
+        let (root, tool) = maven_tool("skip", true);
+        let selection = TestSelection {
+            class: Some("demo.VetTests".into()),
+            ..TestSelection::default()
+        };
+        let hook = TestHook {
+            port: 1,
+            token: "token".into(),
+        };
+
+        let test = tool.test_command(&root, &selection, &hook).unwrap();
+        let step = tool
+            .assemble_if_needed(&root)
+            .unwrap()
+            .expect("the classes are not there");
+
+        assert!(has_skip_flags(&arguments(&test)), "{:?}", arguments(&test));
+        assert!(has_skip_flags(&arguments(&step)), "{:?}", arguments(&step));
+    }
+
+    #[test]
+    fn the_switch_off_keeps_the_skip_flags_out_of_a_test_run() {
+        let (root, tool) = maven_tool("off", false);
+        let selection = TestSelection {
+            class: Some("demo.VetTests".into()),
+            ..TestSelection::default()
+        };
+        let hook = TestHook {
+            port: 1,
+            token: "token".into(),
+        };
+
+        let args = arguments(&tool.test_command(&root, &selection, &hook).unwrap());
+
+        assert!(!has_skip_flags(&args), "{args:?}");
+    }
 
     #[test]
     fn a_maven_module_is_selected_without_its_version() {

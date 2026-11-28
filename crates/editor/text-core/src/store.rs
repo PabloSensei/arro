@@ -93,12 +93,17 @@ impl TextStore for RopeStore {
         self.0.len_lines(LineType::LF)
     }
 
+    // A line or an offset past the end comes from a mark that the text outran, such as a
+    // build error on a line of a file that got shorter on disk: it means the end of the
+    // text, not a reason to take the whole application down.
     fn line_to_offset(&self, line: usize) -> usize {
-        self.0.line_to_byte_idx(line, LineType::LF)
+        self.0
+            .line_to_byte_idx(line.min(self.line_count()), LineType::LF)
     }
 
     fn offset_to_line(&self, offset: usize) -> usize {
-        self.0.byte_to_line_idx(offset, LineType::LF)
+        self.0
+            .byte_to_line_idx(offset.min(self.len()), LineType::LF)
     }
 
     fn is_char_boundary(&self, offset: usize) -> bool {

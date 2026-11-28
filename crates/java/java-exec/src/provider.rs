@@ -360,7 +360,7 @@ impl RunConfigProvider for JavaProvider {
 
     fn plan(&self, config: &RunConfig, model: &ProjectModel) -> Result<RunPlan> {
         if !model.resolved {
-            return Err("the project model has no dependencies yet, sync first".into());
+            return Err("The project is not synced yet".into());
         }
         let target: JavaTarget = config.settings.clone().try_into()?;
         if target.remote {
@@ -382,7 +382,7 @@ impl RunConfigProvider for JavaProvider {
 
     fn debug_plan(&self, config: &RunConfig, model: &ProjectModel) -> Result<RunPlan> {
         if !model.resolved {
-            return Err("the project model has no dependencies yet, sync first".into());
+            return Err("The project is not synced yet".into());
         }
         let target: JavaTarget = config.settings.clone().try_into()?;
         if target.remote {
@@ -428,7 +428,7 @@ impl RunConfigProvider for JavaProvider {
     /// of the project.
     fn coverage_plan(&self, config: &RunConfig, model: &ProjectModel) -> Result<CoveragePlan> {
         if !model.resolved {
-            return Err("the project model has no dependencies yet, sync first".into());
+            return Err("The project is not synced yet".into());
         }
         let target: JavaTarget = config.settings.clone().try_into()?;
         let jdk = self.jdk_of(model, &target)?;
@@ -469,7 +469,7 @@ impl RunConfigProvider for JavaProvider {
     /// The same program with its samples recorded to a file of the cache of the project.
     fn profile_plan(&self, config: &RunConfig, model: &ProjectModel) -> Result<ProfilePlan> {
         if !model.resolved {
-            return Err("the project model has no dependencies yet, sync first".into());
+            return Err("The project is not synced yet".into());
         }
         let target: JavaTarget = config.settings.clone().try_into()?;
         let jdk = self.jdk_of(model, &target)?;

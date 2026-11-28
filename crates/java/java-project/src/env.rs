@@ -119,6 +119,15 @@ pub(crate) fn run_tool(spec: &ProcessSpec, cancel: &Cancel) -> Result {
 }
 
 /// Where a tool writes its report, cleaned of the previous run.
+/// A folder of one sync of its own under `base`: two syncs of one project at once, as the
+/// sync of the opening and the one after Trust Project, never write into each other's report.
+/// The caller removes it when the report is read.
+pub(crate) fn sync_directory(base: &Path) -> Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let unique = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    fresh_directory(&base.join(format!("{}-{unique}", std::process::id())))
+}
+
 pub(crate) fn fresh_directory(directory: &Path) -> Result<PathBuf> {
     match fs::remove_dir_all(directory) {
         Ok(()) => {}
@@ -132,6 +141,16 @@ pub(crate) fn fresh_directory(directory: &Path) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_syncs_get_separate_folders() {
+        let base = test_support::TempDir::new("sync-directory");
+        let first = sync_directory(base.path()).unwrap();
+        let second = sync_directory(base.path()).unwrap();
+        assert_ne!(first, second);
+        assert!(first.is_dir());
+        assert!(second.is_dir());
+    }
 
     #[test]
     fn the_helpers_of_a_bundle_are_in_its_resources() {
