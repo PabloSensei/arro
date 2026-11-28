@@ -369,6 +369,9 @@ pub enum SettingField {
     MemoryLowPercent,
     /// The most heap of the language server in megabytes; empty lets it choose.
     LanguageMaxHeap,
+    /// Whether the builds the IDE starts for itself leave the code checks of the
+    /// project out.
+    BuildToolsSkipCodeChecks,
 }
 
 /// The value of a build tool field inside [`workspace::Settings`].
@@ -1249,6 +1252,14 @@ pub const SETTINGS: &[Setting] = &[
         field: SettingField::BuildToolFirstHome,
         keywords: "local installation folder path distribution wrapper build tools",
     },
+    Setting {
+        id: "build_tools_skip_code_checks",
+        title: "Skip code checks (checkstyle, formatting, license) when running from the IDE",
+        page: SettingsPage::BuildToolsFirst,
+        kind: SettingKind::Toggle,
+        field: SettingField::BuildToolsSkipCodeChecks,
+        keywords: "skip code checks checkstyle formatting license spotbugs build tools tests runs",
+    },
 ];
 
 /// Every setting the window and the search know.
@@ -1505,6 +1516,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         SettingField::BuildToolSecondWrapperDownload => {
             Some(settings.build_tools.second.download_wrapper)
         }
+        SettingField::BuildToolsSkipCodeChecks => Some(settings.build_tools.skip_code_checks),
         SettingField::SqlScriptStopOnError => Some(settings.sql_script_stop_on_error),
         SettingField::DownloadSourcesAutomatically => Some(settings.download_sources_automatically),
         SettingField::CheckDependencyUpdates => Some(settings.check_dependency_updates),
@@ -1693,6 +1705,9 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
         Some(SettingField::BuildToolSecondWrapperDownload) => {
             settings.build_tools.second.download_wrapper =
                 !settings.build_tools.second.download_wrapper;
+        }
+        Some(SettingField::BuildToolsSkipCodeChecks) => {
+            settings.build_tools.skip_code_checks = !settings.build_tools.skip_code_checks;
         }
         Some(SettingField::DownloadSourcesAutomatically) => {
             settings.download_sources_automatically = !settings.download_sources_automatically;

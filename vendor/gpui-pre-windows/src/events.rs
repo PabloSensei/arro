@@ -497,26 +497,29 @@ impl WindowsWindowInner {
         if is_shortcut_char(swallow, &current_modifier_flags()) {
             return Some(0);
         }
+        // Fields that are not platform input handlers (the palette, finders and other
+        // one-line edits) learn what was typed from `KeyDown.key_char` only. A plain key has
+        // already sent one before `WM_CHAR`, and a key the window took sends no text; a
+        // Unicode packet gets the same order here, so a field that takes the character
+        // keeps it from the editor behind it.
+        if from_packet && self.dispatch_unicode_key_down(&input) {
+            return Some(0);
+        }
         self.with_input_handler(|input_handler| {
             input_handler.replace_text_in_range(None, &input);
         });
-        if from_packet {
-            // Fields that are not platform input handlers (the palette, finders and other
-            // one-line edits) learn what was typed from `KeyDown.key_char` only. A plain key
-            // has already sent one before `WM_CHAR`; a Unicode packet has not.
-            self.dispatch_unicode_key_down(&input);
-        }
 
         Some(0)
     }
 
-    /// Sends a `VK_PACKET` character as a key event whose `key_char` is `text`.
-    fn dispatch_unicode_key_down(&self, text: &str) {
+    /// Sends a `VK_PACKET` character as a key event whose `key_char` is `text`. True when
+    /// the window took the key.
+    fn dispatch_unicode_key_down(&self, text: &str) -> bool {
         let Some(mut func) = self.state.callbacks.input.take() else {
-            return;
+            return false;
         };
         let key = text.to_lowercase();
-        func(PlatformInput::KeyDown(KeyDownEvent {
+        let result = func(PlatformInput::KeyDown(KeyDownEvent {
             keystroke: Keystroke {
                 modifiers: current_modifiers(),
                 key,
@@ -526,6 +529,7 @@ impl WindowsWindowInner {
             prefer_character_input: true,
         }));
         self.state.callbacks.input.set(Some(func));
+        !result.propagate
     }
 
     fn handle_mouse_down_msg(

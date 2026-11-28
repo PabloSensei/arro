@@ -68,6 +68,35 @@ pub struct Creation {
     pub path: PathBuf,
     /// `None` for a folder.
     pub content: Option<String>,
+    /// Where the caret goes in a new file, as a line and a column from zero: the empty
+    /// line of the first body the text declares. `None` when the text has no such line.
+    pub caret: Option<(usize, usize)>,
+}
+
+/// The place in a new file where the caret goes: the empty line between the braces of the
+/// first declaration. A line of spaces keeps its indentation for the caret.
+fn body_caret(text: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    for (index, line) in lines.iter().enumerate() {
+        if !line.trim_end().ends_with('{') {
+            continue;
+        }
+        let Some(empty) = lines.get(index + 1) else {
+            continue;
+        };
+        if !empty.trim().is_empty() {
+            continue;
+        }
+        let closes = lines[index + 2..]
+            .iter()
+            .find(|line| !line.trim().is_empty())
+            .is_some_and(|line| line.trim_start().starts_with('}'));
+        if closes {
+            let column = empty.chars().take_while(|c| c.is_whitespace()).count();
+            return Some((index + 1, column));
+        }
+    }
+    None
 }
 
 const FORBIDDEN: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
@@ -131,7 +160,8 @@ pub fn plan_creation_with_template(
             };
             Ok(Creation {
                 path: folder.join(name),
-                content: Some(text),
+                content: Some(text.clone()),
+                caret: body_caret(&text),
             })
         }
         Creates::Folder { dotted } => {
@@ -151,6 +181,7 @@ pub fn plan_creation_with_template(
             Ok(Creation {
                 path,
                 content: None,
+                caret: None,
             })
         }
     }

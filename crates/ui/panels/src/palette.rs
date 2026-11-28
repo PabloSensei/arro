@@ -369,7 +369,7 @@ fn row_order(left: (&str, &str), right: (&str, &str)) -> std::cmp::Ordering {
 
 /// The test source folders of the project model. Empty when the model has no test unit,
 /// and then the `test` segment of a path tells a test file.
-fn test_source_roots(cx: &App) -> Vec<PathBuf> {
+pub(crate) fn test_source_roots(cx: &App) -> Vec<PathBuf> {
     cx.try_global::<ProjectEnvironmentGlobal>()
         .and_then(|found| found.0.as_ref())
         .and_then(|environment| environment.model())

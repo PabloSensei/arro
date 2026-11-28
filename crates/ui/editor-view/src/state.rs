@@ -17,7 +17,9 @@ use text_core::{
 };
 
 use crate::annotate::BlameNote;
-use crate::blocks::{brace_pairs, containing_block, element_list_at, enclosing_block, units_in};
+use crate::blocks::{
+    brace_pairs, containing_block, element_list_at, enclosing_block, opens_unclosed_block, units_in,
+};
 use crate::semantic::{TokenSpan, normalize_tokens, shift_tokens};
 
 /// Above this size the file opens without highlighting. The parse runs on its own thread,
@@ -1829,7 +1831,49 @@ impl EditorState {
         self.finish(change)
     }
 
+    /// Whether the language has C-like braces: `//` and `/* */` comments. Enter keeps its plain
+    /// meaning in every other language.
+    fn closes_braces(&self) -> bool {
+        self.language.as_ref().is_some_and(|language| {
+            language.line_comment == Some("//") && language.block_comment.is_some()
+        })
+    }
+
+    /// Enter right after a `{` that no closing brace answers: the closing brace goes on the line
+    /// below the caret, and the caret lands on the empty line between the two, one step deeper.
+    /// `None` when the caret stands anywhere else, so the plain Enter runs.
+    pub(crate) fn newline_closing_block(&mut self) -> Option<Change> {
+        let store = self.buffer.snapshot();
+        let selections = self.buffer.selections();
+        if selections.len() != 1 || !selections.primary().is_empty() {
+            return None;
+        }
+        let caret = selections.primary().head;
+        // Only a brace before the caret can open a block: the text is read after that test.
+        if caret == 0 || store.char_at(store.prev_boundary(caret)) != Some('{') {
+            return None;
+        }
+        let text = store.slice(0..store.len());
+        if !opens_unclosed_block(&text, caret) {
+            return None;
+        }
+        let end = store.line_end(store.offset_to_line(caret));
+        let outer = editing::line_indent_of(&store, caret);
+        let inner = format!("{outer}{}", self.indent.unit);
+        let inserted = format!("\n{inner}\n{outer}}}");
+        let after = SelectionSet::from_vec(vec![Selection::caret(caret + 1 + inner.len())]);
+        let edit = Edit::new(caret..end, inserted.as_str());
+        self.edit(|buffer| {
+            buffer.apply(vec![edit], Some(after), EditSource::User, EditKind::Command)
+        })
+    }
+
     fn newline(&mut self) -> Option<Change> {
+        if self.closes_braces()
+            && let Some(change) = self.newline_closing_block()
+        {
+            return Some(change);
+        }
         let (parsed, unit) = self.take_parsed();
         let change = commands::newline(
             &mut self.buffer,

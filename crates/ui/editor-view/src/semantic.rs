@@ -3076,6 +3076,16 @@ impl EditorView {
         }
     }
 
+    /// A message at the caret of the document, for a refactoring that ends in another window
+    /// and says at the place it started why nothing opened.
+    pub fn note_at_caret(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let at = state.selections().primary().head;
+        self.show_note(at, text, cx);
+    }
+
     /// A message at a place of the document, for a window that found nothing to offer
     /// there.
     pub fn note_at(

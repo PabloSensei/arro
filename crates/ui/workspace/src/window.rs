@@ -50,6 +50,22 @@ pub const CHECK_LANGUAGE_SETUP: &str = "language.check_setup";
 /// register it; the status bar and the Build window show it as a link.
 pub const TRUST_PROJECT_COMMAND: &str = "trust.project";
 
+/// The commands of File > New after Project...: the panels answer them with the rows of
+/// the New menu of the project tree, in the folder of the active file.
+pub const NEW_CLASS_COMMAND: &str = "project.new_class";
+pub const NEW_FILE_COMMAND: &str = "project.new_file";
+pub const NEW_SCRATCH_COMMAND: &str = "project.new_scratch";
+pub const NEW_DIRECTORY_COMMAND: &str = "project.new_directory";
+pub const NEW_PACKAGE_COMMAND: &str = "project.new_package";
+/// The order File > New lists the commands above.
+pub const FILE_NEW_COMMANDS: [&str; 5] = [
+    NEW_CLASS_COMMAND,
+    NEW_FILE_COMMAND,
+    NEW_SCRATCH_COMMAND,
+    NEW_DIRECTORY_COMMAND,
+    NEW_PACKAGE_COMMAND,
+];
+
 /// A long task the status bar shows while it runs: what it does and, when it can stop,
 /// the callback of its Cancel button.
 #[derive(Clone)]
@@ -4468,7 +4484,8 @@ impl Workspace {
     }
 
     /// File > Open Folder: asks for a folder and opens it in a window of its own.
-    pub fn choose_project(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn choose_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let near = Some(crate::launch::window_center(window, cx));
         let paths = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -4478,24 +4495,29 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let chosen = paths.await.ok().and_then(Result::ok).flatten();
             if let Some(folder) = chosen.and_then(|paths| paths.into_iter().next()) {
-                this.update(cx, |this, cx| this.open_project(folder, cx))
-                    .ok();
+                this.update(cx, |this, cx| {
+                    this.open_project_path(folder, None, near, cx)
+                })
+                .ok();
             }
         })
         .detach();
     }
 
-    /// Opens a project in a new window: a program of its own, as the IDE does it.
-    pub fn open_project(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.open_project_path(folder, None, cx);
+    /// Opens a project in a new window: a program of its own, as the IDE does it. The
+    /// window opens on the display of this one while the project has no saved place.
+    pub fn open_project(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let near = Some(crate::launch::window_center(window, cx));
+        self.open_project_path(folder, None, near, cx);
     }
 
     /// Opens a project in a program of its own and, when the system handed a file over,
-    /// that file on top of it.
+    /// that file on top of it. `near` is the middle of the window that asks for it.
     fn open_project_path(
         &mut self,
         folder: PathBuf,
         file: Option<PathBuf>,
+        near: Option<(f32, f32)>,
         cx: &mut Context<Self>,
     ) {
         if let Some(opener) = self.project_opener.clone() {
@@ -4506,7 +4528,7 @@ impl Workspace {
         let path = file.unwrap_or(folder);
         let start = cx
             .background_executor()
-            .spawn(async move { crate::launch::spawn_path(&state_dir, &path) });
+            .spawn(async move { crate::launch::spawn_path(&state_dir, &path, near) });
         cx.spawn(async move |this, cx| {
             if let Err(error) = start.await {
                 let text = error.to_string();
@@ -4550,7 +4572,12 @@ impl Workspace {
             }
             OpenTarget::Project { folder, file } => {
                 cx.activate(true);
-                self.open_project_path(folder, file, cx);
+                self.open_project_path(
+                    folder,
+                    file,
+                    Some(crate::launch::window_center(window, cx)),
+                    cx,
+                );
             }
         }
     }
@@ -5670,7 +5697,8 @@ impl Workspace {
 
     /// Double Shift and Double Ctrl: the keymap says what they run. Alt alone, pressed
     /// and released without another key, picks the first section of the menu bar.
-    pub(crate) fn modifiers_changed(
+    /// Window scripts call it to press modifiers the way the platform reports them.
+    pub fn modifiers_changed(
         &mut self,
         modifiers: Modifiers,
         window: &mut Window,
@@ -6067,6 +6095,23 @@ impl Workspace {
     pub fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.tabs_may_close(cx) {
             return;
+        }
+        self.save_now(window, cx);
+        window.remove_window();
+    }
+
+    /// File > Close Project: the welcome screen takes the place of the last project window.
+    /// While another project window of the same state folder is open, the window only
+    /// closes.
+    pub fn close_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.tabs_may_close(cx) {
+            return;
+        }
+        let near = Some(crate::launch::window_center(window, cx));
+        if !crate::open_windows::others_open(&self.state_dir)
+            && let Err(error) = crate::launch::spawn_start_screen(&self.state_dir, near)
+        {
+            eprintln!("the start screen is not started: {error}");
         }
         self.save_now(window, cx);
         window.remove_window();

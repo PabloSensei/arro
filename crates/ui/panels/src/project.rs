@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use editor_view::{EditorEvent, EditorView, FolderMove, Semantic};
 use futures_util::StreamExt;
 use lang_api::MigrationModel;
+use runner::TestRequest;
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -341,6 +342,20 @@ fn window_hint(action: &str) -> Option<String> {
     window_key(action, platform).map(|keys| keymap::shortcut_label(keys, platform))
 }
 
+/// The package of a folder of tests, from the test root it lies under. The root itself is
+/// the default package, written as an empty name.
+fn test_package(roots: &[PathBuf], folder: &Path) -> Option<String> {
+    roots.iter().find_map(|root| {
+        folder.strip_prefix(root).ok().map(|relative| {
+            relative
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+    })
+}
+
 /// A button of the toolbar of the tree: an icon button with its name as a debug selector.
 fn tool_button(
     id: &'static str,
@@ -356,6 +371,66 @@ fn tool_button(
 pub struct ActiveProjectPanel(pub Entity<ProjectPanel>);
 
 impl Global for ActiveProjectPanel {}
+
+/// One row of File > New that the project tree answers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FileNew {
+    Class,
+    File,
+    Scratch,
+    Directory,
+    Package,
+}
+
+/// The commands of File > New. Each one creates in the folder of the active file, else
+/// in the selected folder of the tree, else in the project folder.
+pub fn bind_commands(workspace: &mut Workspace, panel: Entity<ProjectPanel>, cx: &mut App) {
+    let class_title = panel
+        .read(cx)
+        .primary_source()
+        .map(|template| template.label.to_owned());
+    let mut rows = Vec::new();
+    if let Some(title) = class_title {
+        rows.push((workspace::NEW_CLASS_COMMAND, title, FileNew::Class));
+    }
+    rows.extend([
+        (
+            workspace::NEW_FILE_COMMAND,
+            "File".to_owned(),
+            FileNew::File,
+        ),
+        (
+            workspace::NEW_SCRATCH_COMMAND,
+            "Scratch File".to_owned(),
+            FileNew::Scratch,
+        ),
+        (
+            workspace::NEW_DIRECTORY_COMMAND,
+            "Directory".to_owned(),
+            FileNew::Directory,
+        ),
+        (
+            workspace::NEW_PACKAGE_COMMAND,
+            "Package".to_owned(),
+            FileNew::Package,
+        ),
+    ]);
+    for (id, title, what) in rows {
+        let panel = panel.clone();
+        workspace.register_hidden_command(id, title, move |_workspace, window, cx| {
+            let panel = panel.clone();
+            let handle = window.window_handle();
+            // The command runs while the window is being updated, and the new item asks
+            // the window for a name: the rest waits until that update is over.
+            cx.defer(move |cx| {
+                let run = move |_: AnyView, window: &mut Window, cx: &mut App| {
+                    panel.update(cx, |panel, cx| panel.file_new(what, window, cx));
+                };
+                handle.update(cx, run).ok();
+            });
+        });
+    }
+}
 
 pub struct ProjectPanel {
     tree: FileTree,
@@ -1827,6 +1902,57 @@ impl ProjectPanel {
         }
     }
 
+    /// File > New: the row of the New list of the tree, in the folder of the active file,
+    /// else of the selected row, else of the project root.
+    pub(crate) fn file_new(&mut self, what: FileNew, window: &mut Window, cx: &mut Context<Self>) {
+        if what == FileNew::Scratch {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    crate::window_popups::show_scratch_languages(workspace, window, cx)
+                })
+                .ok();
+            return;
+        }
+        let template = match what {
+            FileNew::Class => self.primary_source(),
+            FileNew::File => self.template_named("File"),
+            FileNew::Directory => self.template_named("Directory"),
+            FileNew::Package => self.template_named("Package"),
+            FileNew::Scratch => None,
+        };
+        let Some(template) = template else {
+            return;
+        };
+        let folder = self.file_new_folder(cx);
+        self.ask_new(template, folder, window, cx);
+    }
+
+    fn template_named(&self, label: &str) -> Option<FileTemplate> {
+        self.templates
+            .iter()
+            .find(|template| template.label == label)
+            .cloned()
+    }
+
+    /// The folder File > New creates in: the folder of the active file, else the folder
+    /// of the selected row, else the project folder.
+    fn file_new_folder(&self, cx: &mut Context<Self>) -> PathBuf {
+        let active = self
+            .workspace
+            .update(cx, |workspace, _| workspace.active_path())
+            .ok()
+            .flatten();
+        if let Some(parent) = active.as_deref().and_then(Path::parent) {
+            return parent.to_path_buf();
+        }
+        match self.selected_row_path() {
+            Some((path, folder)) => {
+                target_folder(&self.root_path(), Some((path.as_path(), folder)))
+            }
+            None => self.root_path(),
+        }
+    }
+
     /// The folder a new item of Find Action goes into: the one of the active file, or the
     /// first source root of the project when no file is open.
     fn new_item_folder(&self, cx: &mut Context<Self>) -> PathBuf {
@@ -1940,7 +2066,19 @@ impl ProjectPanel {
         self.select_path(&made.path, cx);
         self.reload(cx);
         if made.content.is_some() {
+            let caret = made.caret;
             self.open_file(made.path, window, cx);
+            if let Some((line, column)) = caret {
+                let view = self
+                    .workspace
+                    .update(cx, |workspace, _| workspace.active_editor())
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, view)| view.downcast::<EditorView>().ok());
+                if let Some(view) = view {
+                    view.update(cx, |view, cx| view.restore_caret(line, column, cx));
+                }
+            }
         }
     }
 
@@ -2768,6 +2906,80 @@ impl ProjectPanel {
             .map(|keys| keymap::shortcut_label(keys, platform))
     }
 
+    /// The tests of a folder or a file of tests, as the provider names them, and the name
+    /// the menu shows. `None` outside the test roots, and for a file without a test class.
+    fn test_request_for(
+        &self,
+        path: &Path,
+        is_folder: bool,
+        cx: &App,
+    ) -> Option<(TestRequest, String)> {
+        let panel = cx.try_global::<crate::script::ActiveRunPanel>()?.0.clone();
+        let panel = panel.read(cx);
+        if !panel.can_test() {
+            return None;
+        }
+        let roots = crate::palette::test_source_roots(cx);
+        if is_folder {
+            let package = test_package(&roots, path)?;
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            return Some((
+                TestRequest {
+                    package: (!package.is_empty()).then_some(package),
+                    ..TestRequest::default()
+                },
+                name,
+            ));
+        }
+        if !roots.iter().any(|root| path.starts_with(root)) {
+            return None;
+        }
+        let text = std::fs::read_to_string(path).ok()?;
+        let sites = (panel.test_sites())(&text, path);
+        let suite = sites
+            .iter()
+            .find(|site| site.case.is_none())
+            .map(|site| site.suite.clone())?;
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        Some((
+            TestRequest {
+                suite: Some(suite),
+                ..TestRequest::default()
+            },
+            name,
+        ))
+    }
+
+    /// `Run 'Tests in <name>'` and `Debug 'Tests in <name>'` for a folder or a file of
+    /// tests. Empty outside the test roots.
+    fn test_entries(&self, path: &Path, is_folder: bool, cx: &App) -> Vec<MenuEntry> {
+        let Some((request, name)) = self.test_request_for(path, is_folder, cx) else {
+            return Vec::new();
+        };
+        let workspace = self.workspace.clone();
+        let run_workspace = workspace.clone();
+        let run_request = request.clone();
+        let run = MenuEntry::new(format!("Run 'Tests in {name}'"), move |window, cx| {
+            let request = run_request.clone();
+            run_workspace
+                .update(cx, |workspace, cx| {
+                    crate::marks::run_request(request, workspace, window, cx)
+                })
+                .ok();
+        })
+        .icon("run/run");
+        let debug = MenuEntry::new(format!("Debug 'Tests in {name}'"), move |window, cx| {
+            let request = request.clone();
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::marks::debug_request(request, workspace, window, cx)
+                })
+                .ok();
+        })
+        .icon("run/debug");
+        vec![run, debug]
+    }
+
     fn menu_entries(
         &mut self,
         index: usize,
@@ -2792,6 +3004,7 @@ impl ProjectPanel {
         let panel = cx.weak_entity();
         let folder = target_folder(&self.root_path(), Some((path.as_path(), is_folder)));
         let mut entries = self.new_entries(folder, cx);
+        entries.extend(self.test_entries(&path, is_folder, cx));
         entries.push(MenuEntry::separator());
         if !is_folder {
             let (panel, path) = (panel.clone(), path.clone());
@@ -2807,6 +3020,49 @@ impl ProjectPanel {
             }
             entries.push(open);
         }
+        let mut cut = MenuEntry::new("Cut", {
+            let panel = panel.clone();
+            move |window, cx| {
+                let next = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    this.copy_rows(true, cx)
+                };
+                Self::later(window, panel.clone(), cx, next);
+            }
+        })
+        .icon("general/cut");
+        if let Some(hint) = Self::key_hint("project_panel::CutRows") {
+            cut = cut.shortcut(hint);
+        }
+        entries.push(cut);
+        let mut copy = MenuEntry::new("Copy", {
+            let panel = panel.clone();
+            move |window, cx| {
+                let next = |this: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                    this.copy_rows(false, cx)
+                };
+                Self::later(window, panel.clone(), cx, next);
+            }
+        })
+        .icon("general/copy");
+        if let Some(hint) = Self::key_hint("project_panel::CopyRows") {
+            copy = copy.shortcut(hint);
+        }
+        entries.push(copy);
+        let mut paste = MenuEntry::new("Paste", {
+            let panel = panel.clone();
+            move |window, cx| {
+                let next = |this: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    this.paste_rows(window, cx)
+                };
+                Self::later(window, panel.clone(), cx, next);
+            }
+        })
+        .icon("general/paste");
+        if let Some(hint) = Self::key_hint("project_panel::PasteRows") {
+            paste = paste.shortcut(hint);
+        }
+        entries.push(paste);
+        entries.push(MenuEntry::separator());
         if is_folder {
             let (compare_panel, compare_left) = (panel.clone(), path.clone());
             let mut compare = MenuEntry::new("Compare With...", move |window, cx| {

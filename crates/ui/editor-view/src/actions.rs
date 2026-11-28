@@ -317,6 +317,41 @@ pub(crate) struct ActionPreview {
     pub lines: Vec<String>,
 }
 
+/// The lines of one edit in the preview: the lines it takes out and puts in, with one line of
+/// the text kept before and after them as context. The lines the edit keeps at the start and at
+/// the end are left out, so a server that rewrites a whole file header to add one import shows
+/// that import alone. The caps apply to the changed lines, after the kept ones are left out.
+pub(crate) fn change_lines(before: &str, after: &str) -> Vec<String> {
+    let before: Vec<&str> = before.lines().collect();
+    let after: Vec<&str> = after.lines().collect();
+    let kept_start = before
+        .iter()
+        .zip(&after)
+        .take_while(|(old, new)| old == new)
+        .count();
+    let kept_end = before[kept_start..]
+        .iter()
+        .rev()
+        .zip(after[kept_start..].iter().rev())
+        .take_while(|(old, new)| old == new)
+        .count();
+    let removed = &before[kept_start..before.len() - kept_end];
+    let added = &after[kept_start..after.len() - kept_end];
+    if removed.is_empty() && added.is_empty() {
+        return Vec::new();
+    }
+    let mut lines = Vec::new();
+    if kept_start > 0 {
+        lines.push(format!("  {}", before[kept_start - 1]));
+    }
+    lines.extend(removed.iter().take(4).map(|line| format!("- {line}")));
+    lines.extend(added.iter().take(8).map(|line| format!("+ {line}")));
+    if kept_end > 0 {
+        lines.push(format!("  {}", before[before.len() - kept_end]));
+    }
+    lines
+}
+
 /// Edits of one server answer, all in the coordinates of `store`, in the order the
 /// buffer needs. LSP does not sort them; inserts at one place keep their order, since
 /// that is the order of their text. Overlapping edits are forbidden by LSP but sent by
@@ -769,8 +804,12 @@ impl EditorView {
                     }
                     Some((entries, _)) => done(this, version, caret, entries, cx),
                     None => {
-                        if let Some(token) = wait {
-                            this.end_refactor_wait(token, cx);
+                        // A refactoring that waits for the answer says why no answer came: the
+                        // reply was refused or the document is not the one the language holds.
+                        if let Some(token) = wait
+                            && this.end_refactor_wait(token, cx)
+                        {
+                            this.show_note(caret, NO_ANSWER, cx);
                         }
                     }
                 }
@@ -1141,13 +1180,8 @@ impl EditorView {
             let start = offset_at(&store, edit.span.start);
             let end = offset_at(&store, edit.span.end).max(start);
             let before = store.slice(start..end);
-            for line in before.lines().take(4) {
-                lines.push(format!("- {line}"));
-            }
             let text = edit.text.replace("\r\n", "\n");
-            for line in text.lines().take(8) {
-                lines.push(format!("+ {line}"));
-            }
+            lines.extend(change_lines(&before, &text));
             if lines.len() >= 16 {
                 break;
             }

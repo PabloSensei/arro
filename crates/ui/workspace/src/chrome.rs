@@ -25,13 +25,13 @@ use crate::window::{
     AI_CLIENTS, AI_TOOL, AboutApp, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction, BringAllToFront,
     BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp, ChooseDebugConfiguration,
     ChooseRunConfiguration, CloseTab, Compile, CopyElement, DATABASE_TOOL, DEBUG_TOOL, Debug,
-    Dismiss, DockSide, EditBreakpoint, Evaluate, FocusNextGroup, FocusPreviousGroup,
-    ForceRunToCursor, ForceStepInto, ForceStepOver, FullyExpandTreeNode, GenerateSources,
-    GotoRelated, HTTP_TOOL, HideApp, HideCoverage, HideOtherApps, HideToolWindow, LOG_TOOL,
-    MenuRow, MinimizeWindow, MoveToOtherGroup, NewElementSamePlace, NextProblem, NextProjectWindow,
-    NextTab, OpenFolder, Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab, PreviousProblem,
-    PreviousProjectWindow, ProjectStructure, PushChanges, QuickEvaluate, QuitApp, RUN_TOOL,
-    RebuildProject, ReopenTab, Rerun, RerunTests, ResizeStep, ResizeToolWindowDown,
+    Dismiss, DockSide, EditBreakpoint, Evaluate, FILE_NEW_COMMANDS, FocusNextGroup,
+    FocusPreviousGroup, ForceRunToCursor, ForceStepInto, ForceStepOver, FullyExpandTreeNode,
+    GenerateSources, GotoRelated, HTTP_TOOL, HideApp, HideCoverage, HideOtherApps, HideToolWindow,
+    LOG_TOOL, MenuRow, MinimizeWindow, MoveToOtherGroup, NewElementSamePlace, NextProblem,
+    NextProjectWindow, NextTab, OpenFolder, Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab,
+    PreviousProblem, PreviousProjectWindow, ProjectStructure, PushChanges, QuickEvaluate, QuitApp,
+    RUN_TOOL, RebuildProject, ReopenTab, Rerun, RerunTests, ResizeStep, ResizeToolWindowDown,
     ResizeToolWindowLeft, ResizeToolWindowRight, ResizeToolWindowUp, Resume, Run,
     RunTestsWithCoverage, RunTestsWithProfiler, RunToCursor, RunWithCoverage, SERVICES_TOOL,
     STRUCTURE_TOOL, SaveAll, SelectInProject, ShowAllApps, ShowBranches, ShowCommit,
@@ -1572,6 +1572,23 @@ impl Workspace {
         }
     }
 
+    /// The rows of File > New after Project...: the names come from the commands the
+    /// panels register, so a window without them shows only Project...
+    fn new_file_entries(&self, weak: &WeakEntity<Workspace>) -> Vec<MenuEntry> {
+        let mut rows: Vec<MenuEntry> = FILE_NEW_COMMANDS
+            .iter()
+            .filter_map(|id| {
+                let title = self.commands().get(id)?.title.clone();
+                Some(self.command_row_named(weak, id, title))
+            })
+            .collect();
+        if rows.is_empty() {
+            return rows;
+        }
+        rows.insert(0, MenuEntry::separator());
+        rows
+    }
+
     /// The rows of the projects opened before, the latest last.
     fn recent_project_entries(&self, weak: &WeakEntity<Workspace>) -> Vec<MenuEntry> {
         let others: Vec<&PathBuf> = self
@@ -1588,9 +1605,9 @@ impl Workspace {
                     let weak = weak.clone();
                     let project = project.clone();
                     let label = recent_label(&project);
-                    MenuEntry::new(label, move |_, cx| {
+                    MenuEntry::new(label, move |window, cx| {
                         let project = project.clone();
-                        weak.update(cx, |this, cx| this.open_project(project, cx))
+                        weak.update(cx, |this, cx| this.open_project(project, window, cx))
                             .ok();
                     })
                     .icon("nodes/module")
@@ -1625,7 +1642,7 @@ impl Workspace {
         entries.push(workspace_entry(
             &weak,
             "Close Project",
-            |this, window, cx| this.close_window(window, cx),
+            |this, window, cx| this.close_project(window, cx),
         ));
         match anchor {
             Some(anchor) => self.show_menu_under(anchor, entries, window, cx),
@@ -1786,7 +1803,11 @@ impl Workspace {
             "File",
             vec![
                 self.action_row("Open Folder...", OpenFolder),
-                MenuEntry::submenu("New", vec![command("file.new_project", "Project...")]),
+                MenuEntry::submenu("New", {
+                    let mut new = vec![command("file.new_project", "Project...")];
+                    new.extend(self.new_file_entries(&weak));
+                    new
+                }),
                 command("file.open", "Open..."),
                 self.action_row("Save All", SaveAll),
                 command(workspace_keys::SAVE_AS, "Save As..."),
@@ -1813,7 +1834,7 @@ impl Workspace {
                 {
                     let weak = weak.clone();
                     MenuEntry::new("Close Project", move |window, cx| {
-                        weak.update(cx, |this, cx| this.close_window(window, cx))
+                        weak.update(cx, |this, cx| this.close_project(window, cx))
                             .ok();
                     })
                 },
@@ -2097,6 +2118,8 @@ impl Workspace {
                 .tip("Compile the module of the current file again"),
             self.action_row("Rebuild Project", RebuildProject)
                 .tip("Clean the outputs and build the whole project again"),
+            command("language.reimport_project", "Reload Project")
+                .tip("Sync the build model and import the project into the language server again"),
         ];
         if build_state.generates_sources {
             build_rows.push(
@@ -4161,6 +4184,7 @@ impl Render for StatusBarView {
             zoom_notice,
             status_message,
             status_progress,
+            status_syncing,
             agent_clients,
             agent_busy,
             safe_mode,
@@ -4184,6 +4208,7 @@ impl Render for StatusBarView {
                 workspace.zoom_notice().cloned(),
                 workspace.status_message().cloned(),
                 workspace.status_progress().cloned(),
+                workspace.run_state(cx).syncing,
                 workspace.agent_clients,
                 workspace.agent_busy,
                 workspace.safe_mode,
@@ -4310,6 +4335,10 @@ impl Render for StatusBarView {
                         .child("Cancel")
                         .on_click(move |_: &ClickEvent, _: &mut Window, _: &mut App| cancel())
                 }))
+        });
+        // The project model is read again: the line names the build tool that reads it.
+        let syncing = status_syncing.map(|text| {
+            status_widget("st-sync", text, &theme).debug_selector(|| "st-sync".to_owned())
         });
         let language = language_status.map(|text| {
             // A server that is still starting or importing cannot answer: its line is
@@ -4512,6 +4541,7 @@ impl Render for StatusBarView {
             .flex()
             .items_center()
             .gap(px(SPACE_L))
+            .children(syncing)
             .children(progress)
             .children(zoom)
             .children(message)

@@ -2,15 +2,20 @@
 //! and a project a Spring Initializr server writes. Every generator answers the fields of
 //! the form and, away from its thread, the files or the archive of the project.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use base::Cancel;
+use java_exec::find_entry_points;
 use java_project::initializr::{
     self, BOOT_VERSION, DEFAULT_SERVER, JAVA_VERSION, LANGUAGE, PACKAGING, PROJECT_TYPE,
     StarterRequest,
 };
-use java_project::{Jdk, Wrapper, find_jdks, generate_wrapper};
+use java_project::{
+    Jdk, Wrapper, find_jdks, generate_wrapper, maven_wrapper_files, maven_wrapper_version,
+    prepare_wrapper,
+};
 use project_model::scaffold::{Choice, Created, Field, Generator, Request, Values, artifact_name};
 
 /// The keys of the fields the form shows.
@@ -42,9 +47,9 @@ const FALLBACK_BOOT: &str = "4.0.0";
 /// What the application says about the generators it supplies.
 #[derive(Clone, Debug)]
 pub struct NewProjectOptions {
-    /// Whether a new project gets the wrapper of its build tool when the tool is here.
-    /// The wrapper jar and its distribution cannot be made up, so a machine without the
-    /// tool gets a project without a wrapper and a note.
+    /// Whether a new project gets the wrapper of its build tool. A Maven wrapper is
+    /// written from the scripts of Maven Wrapper itself, so a machine without Maven gets
+    /// one; a Gradle wrapper is written by Gradle, so a machine without Gradle gets none.
     pub wrapper: bool,
     /// The server the Spring Boot generator asks for its metadata.
     pub initializr: String,
@@ -68,6 +73,7 @@ pub fn project_generators(
         Arc::new(PlainProject {
             jdks: find_jdks(),
             wrapper: options.wrapper,
+            data_dir: state_dir.to_path_buf(),
         }),
         Arc::new(SpringProject {
             cache: state_dir.join("initializr"),
@@ -81,6 +87,8 @@ pub fn project_generators(
 struct PlainProject {
     jdks: Vec<Jdk>,
     wrapper: bool,
+    /// The data folder of Arro, where the copy of a build tool the user downloaded waits.
+    data_dir: PathBuf,
 }
 
 impl Generator for PlainProject {
@@ -93,9 +101,11 @@ impl Generator for PlainProject {
             Field::choice(
                 BUILD,
                 "Build system",
-                vec![Choice::new(MAVEN, "Maven"), Choice::new(GRADLE, "Gradle")],
-            )
-            .with_hint("The wrapper is written when the build tool is installed on this machine"),
+                vec![
+                    Choice::new(MAVEN, "Maven").with_hint(build_hint(MAVEN)),
+                    Choice::new(GRADLE, "Gradle").with_hint(build_hint(GRADLE)),
+                ],
+            ),
             Field::choice(
                 DSL,
                 "Gradle DSL",
@@ -140,7 +150,15 @@ impl Generator for PlainProject {
 
     fn create(&self, request: &Request, _cancel: &Cancel) -> Result<Created, String> {
         let options = PlainOptions::of(request);
-        Ok(Created::files(options.files(request.git)))
+        let mut files = options.files(request.git);
+        if self.wrapper && options.build == MAVEN {
+            // Maven Wrapper 3.3.4 in the only-script mode: the scripts and the properties
+            // are enough, so the project needs no Maven to be written. The version is the
+            // one the Download Maven button fetched, or the pinned release.
+            let version = maven_wrapper_version(&self.data_dir);
+            files.extend(maven_wrapper_files(&version));
+        }
+        Ok(Created::files(files))
     }
 
     fn finish(
@@ -152,25 +170,44 @@ impl Generator for PlainProject {
         if !self.wrapper {
             return Ok(None);
         }
-        let kind = if PlainOptions::of(request).build == GRADLE {
-            Wrapper::Gradle
-        } else {
-            Wrapper::Maven
-        };
-        if kind.tool().is_none() {
-            return Ok(Some(format!(
-                "The project is created without a {} wrapper: no {} is on this machine.",
-                kind.label(),
-                kind.label()
-            )));
+        let options = PlainOptions::of(request);
+        if options.build == MAVEN {
+            // The scripts came with the files: the shell one only needs the execute bit
+            // on a Unix system, as the one Gradle writes does.
+            let script = Wrapper::Maven.script(folder);
+            if script.is_file() {
+                let _ = prepare_wrapper(&script);
+            }
+            return Ok(None);
         }
-        let jdk = PlainOptions::of(request)
-            .jdk
-            .and_then(|home| Jdk::at(Path::new(&home)));
-        match generate_wrapper(kind, folder, jdk.as_ref(), cancel) {
+        if Wrapper::Gradle.tool().is_none() {
+            return Ok(Some(
+                "The project is created without a Gradle wrapper: Gradle is not on this \
+                 machine. The first build offers to download it."
+                    .to_owned(),
+            ));
+        }
+        let jdk = options.jdk.and_then(|home| Jdk::at(Path::new(&home)));
+        match generate_wrapper(Wrapper::Gradle, folder, jdk.as_ref(), cancel) {
             Ok(()) => Ok(None),
             Err(error) => Ok(Some(format!("{error}. The project is created without it."))),
         }
+    }
+
+    fn opening(&self, folder: &Path) -> Option<(PathBuf, usize, usize)> {
+        main_class_of(folder)
+    }
+}
+
+/// What the form says under Build system about the chosen tool: the scripts come with the
+/// project, and what the first build needs comes from the network of the tool itself.
+fn build_hint(build: &str) -> &'static str {
+    if build == GRADLE {
+        "Arro writes the Gradle wrapper when Gradle is installed; otherwise the first \
+         build offers to download Gradle and to write the wrapper."
+    } else {
+        "Arro writes the Maven Wrapper (mvnw) into the project; the first build downloads \
+         Maven from Maven Central."
     }
 }
 
@@ -425,10 +462,43 @@ impl Generator for SpringProject {
         let bytes = starter.download()?;
         Ok(Created::archive(bytes))
     }
+
+    fn opening(&self, folder: &Path) -> Option<(PathBuf, usize, usize)> {
+        main_class_of(folder)
+    }
 }
 
 /// The field of the dependencies of a Spring Boot project.
 pub const DEPENDENCIES: &str = "dependencies";
+
+/// The class a new project shows first: the file with `main` under `src/main/java`, and
+/// the first line of the body of `main`. A Spring Boot project shows its application
+/// class, a plain project its `Main`, and a project without sample code has no such file.
+fn main_class_of(folder: &Path) -> Option<(PathBuf, usize, usize)> {
+    let sources = folder.join("src/main/java");
+    let roots = if sources.is_dir() {
+        vec![sources]
+    } else {
+        vec![folder.to_path_buf()]
+    };
+    let found = find_entry_points(&roots, FALLBACK_JDK);
+    let entry = found
+        .iter()
+        .find(|entry| entry.spring_boot)
+        .or_else(|| found.first())?;
+    let (line, column) = main_body(&entry.file, entry.line);
+    Some((entry.file.clone(), line, column))
+}
+
+/// The line of the body of `main`, counted from zero, and its indentation: where the
+/// caret of the opening editor stands.
+fn main_body(file: &Path, main_line: u32) -> (usize, usize) {
+    let line = main_line as usize;
+    let text = fs::read_to_string(file).unwrap_or_default();
+    let body = text.lines().nth(line).unwrap_or_default();
+    let indent = body.len() - body.trim_start().len();
+    (line, indent)
+}
 
 /// The fields of the Spring Boot generator, with the choices of `metadata` when a server
 /// has answered and the ones the form can offer before that.
@@ -631,6 +701,7 @@ mod tests {
         PlainProject {
             jdks: Vec::new(),
             wrapper: false,
+            data_dir: PathBuf::from("data"),
         }
     }
 
@@ -783,5 +854,138 @@ mod tests {
         assert!(created.files.is_empty());
         assert!(created.archive.is_none());
         assert_eq!(EmptyProject.label(), "Empty Project");
+    }
+
+    #[test]
+    fn a_maven_project_gets_the_wrapper_without_maven() {
+        let data = test_support::TempDir::new("newproject-wrapper-data");
+        let project = PlainProject {
+            jdks: Vec::new(),
+            wrapper: true,
+            data_dir: data.path().to_path_buf(),
+        };
+        let folder = test_support::TempDir::new("newproject-wrapper");
+        let created = project
+            .create(
+                &request("demo", plain_values(MAVEN, GROOVY_DSL, 17, true), false),
+                &Cancel::new(),
+            )
+            .unwrap();
+        project_model::scaffold::apply_created(folder.path(), &created).unwrap();
+
+        assert!(folder.path().join("mvnw").is_file());
+        assert!(folder.path().join("mvnw.cmd").is_file());
+        let properties =
+            fs::read_to_string(folder.path().join(".mvn/wrapper/maven-wrapper.properties"))
+                .expect("the properties of the wrapper");
+        assert!(
+            properties.contains("distributionType=only-script"),
+            "{properties}"
+        );
+        assert!(
+            properties.contains("distributionUrl=https://repo.maven.apache.org/maven2/"),
+            "{properties}"
+        );
+        assert_eq!(
+            fs::read_to_string(folder.path().join("mvnw"))
+                .unwrap()
+                .lines()
+                .next(),
+            Some("#!/bin/sh")
+        );
+        assert!(
+            !created.files.iter().any(|(path, _)| path.ends_with(".jar")),
+            "the only-script wrapper has no jar"
+        );
+    }
+
+    #[test]
+    fn the_hint_under_build_system_names_what_the_first_build_does() {
+        let maven = build_hint(MAVEN);
+        let gradle = build_hint(GRADLE);
+
+        assert!(maven.contains("Maven Wrapper"), "{maven}");
+        assert!(maven.contains("first build downloads"), "{maven}");
+        assert!(!maven.contains("Gradle"), "{maven}");
+        assert!(gradle.contains("Gradle wrapper"), "{gradle}");
+        assert!(gradle.contains("offers to download Gradle"), "{gradle}");
+        assert_ne!(maven, gradle);
+    }
+
+    #[test]
+    fn a_new_project_opens_the_class_with_main_and_puts_the_caret_in_its_body() {
+        let plain = generator();
+        for (build, dsl) in [(MAVEN, GROOVY_DSL), (GRADLE, GROOVY_DSL)] {
+            let folder = test_support::TempDir::new(&format!("newproject-open-{build}"));
+            let created = plain
+                .create(
+                    &request("demo", plain_values(build, dsl, 17, true), false),
+                    &Cancel::new(),
+                )
+                .unwrap();
+            project_model::scaffold::apply_created(folder.path(), &created).unwrap();
+
+            let (file, line, column) = plain
+                .opening(folder.path())
+                .unwrap_or_else(|| panic!("the {build} project names its main class"));
+            assert_eq!(
+                file,
+                folder.path().join("src/main/java/org/example/Main.java"),
+                "{build}"
+            );
+            let text = fs::read_to_string(&file).unwrap();
+            assert!(
+                text.lines()
+                    .nth(line)
+                    .unwrap_or_default()
+                    .contains("System.out"),
+                "the caret of {build} stands in the body of main: {text}"
+            );
+            assert_eq!(column, 8, "the caret keeps the indentation of the body");
+        }
+
+        let folder = test_support::TempDir::new("newproject-open-none");
+        let created = plain
+            .create(
+                &request("demo", plain_values(MAVEN, GROOVY_DSL, 17, false), false),
+                &Cancel::new(),
+            )
+            .unwrap();
+        project_model::scaffold::apply_created(folder.path(), &created).unwrap();
+        assert_eq!(
+            plain.opening(folder.path()),
+            None,
+            "a project without sample code opens no file"
+        );
+    }
+
+    #[test]
+    fn a_spring_boot_project_opens_its_application_class() {
+        let folder = test_support::TempDir::new("newproject-open-spring");
+        let source = folder
+            .path()
+            .join("src/main/java/com/example/demo/DemoApplication.java");
+        fs::create_dir_all(source.parent().unwrap()).unwrap();
+        fs::write(
+            &source,
+            "package com.example.demo;\n\n\
+             @SpringBootApplication\n\
+             public class DemoApplication {\n\
+             \x20   public static void main(String[] args) {\n\
+             \x20       SpringApplication.run(DemoApplication.class, args);\n\
+             \x20   }\n\
+             }\n",
+        )
+        .unwrap();
+        let project = SpringProject {
+            cache: PathBuf::from("cache"),
+            server: DEFAULT_SERVER.to_owned(),
+        };
+
+        let (file, line, column) = project.opening(folder.path()).expect("a main class");
+
+        assert_eq!(file, source);
+        assert_eq!(line, 5, "the line of the body of main, counted from zero");
+        assert_eq!(column, 8);
     }
 }

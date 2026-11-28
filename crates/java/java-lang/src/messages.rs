@@ -41,6 +41,8 @@ use project_model::ProjectModel;
 use semantic_router::{LspProviders, Router};
 use tree_sitter_language::LanguageFn;
 
+use crate::import_order;
+
 pub const LANGUAGE_ID: LanguageId = LanguageId("message-bundle");
 
 const SOURCE: SourceId = SourceId::new("message-bundles");
@@ -154,6 +156,26 @@ impl MessageBundles {
             .flat_map(|unit| unit.resource_roots.iter().cloned())
             .collect();
         self.set_roots(roots);
+        let sources: Vec<PathBuf> = model
+            .modules
+            .iter()
+            .flat_map(|module| &module.units)
+            .flat_map(|unit| unit.source_roots.iter().cloned())
+            .collect();
+        *self
+            .inner
+            .source_roots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = sources;
+    }
+
+    /// The source folders of the project model, where the packages of the imports are looked up.
+    pub(crate) fn source_roots(&self) -> Vec<PathBuf> {
+        self.inner
+            .source_roots
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// The root of the project, for a reader of the sources.
@@ -1015,6 +1037,9 @@ impl MessageBundles {
 struct Inner {
     root: PathBuf,
     roots: Mutex<Vec<PathBuf>>,
+    /// The source folders of the project model, which the packages of the imports are
+    /// looked up in.
+    source_roots: Mutex<Vec<PathBuf>>,
     documents: Mutex<HashMap<String, Arc<str>>>,
     /// The parsed files, one entry per path.
     state: Mutex<IndexState>,
@@ -1143,6 +1168,7 @@ impl Inner {
         Self {
             root,
             roots: Mutex::new(Vec::new()),
+            source_roots: Mutex::new(Vec::new()),
             documents: Mutex::new(HashMap::new()),
             state: Mutex::new(IndexState::default()),
             sources_lock: Mutex::new(()),
@@ -2669,11 +2695,61 @@ impl Provider<DiagnosticsQuery, Vec<DiagnosticEntry>> for JavaMessages {
     }
 }
 
+/// Forwards the answers of the server for an action query. The import rows of every answer
+/// are ordered by [`import_order::order_imports`]; the answers keep their order and confidence.
+fn forward_actions(
+    runtime: &tokio::runtime::Handle,
+    inner: Arc<LspProviders>,
+    query: ActionQuery,
+    sources: Vec<PathBuf>,
+    cancel: Cancel,
+    mut reply: Reply<Vec<ActionEntry>>,
+) {
+    runtime.spawn(async move {
+        let mut replies = lang_api::ask(
+            inner.as_ref() as &dyn Provider<ActionQuery, Vec<ActionEntry>>,
+            query,
+        );
+        while let Some(answer) = replies.next().await {
+            if cancel.is_cancelled() {
+                return;
+            }
+            let Answer {
+                mut value,
+                confidence,
+                source,
+                note,
+            } = answer;
+            import_order::order_imports(&mut value, |package| {
+                import_order::in_sources(&sources, package)
+            });
+            if reply
+                .send(Answer {
+                    value,
+                    confidence,
+                    source,
+                    note,
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+    });
+}
+
 impl Provider<ActionQuery, Vec<ActionEntry>> for JavaMessages {
     fn start(&self, query: ActionQuery, cancel: Cancel, mut reply: Reply<Vec<ActionEntry>>) {
+        let sources = self.messages.source_roots();
         let Some((text, offset)) = self.candidate(&query.uri, query.span.start) else {
-            (self.inner.as_ref() as &dyn Provider<ActionQuery, Vec<ActionEntry>>)
-                .start(query, cancel, reply);
+            forward_actions(
+                &self.runtime,
+                self.inner.clone(),
+                query,
+                sources,
+                cancel,
+                reply,
+            );
             return;
         };
         let messages = self.messages.clone();
@@ -2686,8 +2762,7 @@ impl Provider<ActionQuery, Vec<ActionEntry>> for JavaMessages {
             let path = path_of_uri(&query.uri).unwrap_or_else(|| PathBuf::from("Main.java"));
             let native = messages.actions_for(&path, &text, offset);
             if native.is_empty() {
-                (inner.as_ref() as &dyn Provider<ActionQuery, Vec<ActionEntry>>)
-                    .start(query, cancel, reply);
+                forward_actions(&runtime, inner, query, sources, cancel, reply);
                 return;
             }
             runtime.spawn(async move {
@@ -2701,6 +2776,9 @@ impl Provider<ActionQuery, Vec<ActionEntry>> for JavaMessages {
                 };
                 let mut all = native;
                 all.append(&mut entries);
+                import_order::order_imports(&mut all, |package| {
+                    import_order::in_sources(&sources, package)
+                });
                 let _ = reply.send(Answer::new(all, confidence, SOURCE));
             });
         });

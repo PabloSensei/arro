@@ -385,6 +385,13 @@ fn navigation_usages_and_refactorings_work(cx: &mut TestAppContext) {
     press(cx, window, "home shift-end");
     draw(cx, window);
     press(cx, window, "ctrl-alt-m");
+    // The name field of the new method comes first; Enter writes the method under the name the
+    // server gave.
+    wait_for(cx, "the name field of the method", LIMIT, |cx| {
+        view.read_with(cx, |view, _| view.name_field_text())
+            .is_some()
+    });
+    press(cx, window, "enter");
     wait_for(cx, "the extracted method", LIMIT, |cx| {
         buffer_of(cx, &view) != before
     });

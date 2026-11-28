@@ -202,6 +202,10 @@ pub struct RunPanel {
     session: Option<ProjectSession>,
     sync: Option<workspace_core::Subscription<SyncEvent>>,
     loading: bool,
+    /// A sync whose end the panel still waits for. A stopped sync counts until it ends.
+    sync_running: bool,
+    /// A reload asked for while a sync ran: it starts once that sync has ended.
+    reload_queued: bool,
     /// The project may run its build tool and its configurations. A project that opens in
     /// Safe Mode keeps its tool and starts it once the user trusts the project.
     trusted: bool,
@@ -658,6 +662,8 @@ impl RunPanel {
                 providers,
                 environment: setup.environment.clone(),
                 loading: session.is_some(),
+                sync_running: session.is_some(),
+                reload_queued: false,
                 session,
                 sync,
                 trusted,
@@ -895,6 +901,16 @@ impl RunPanel {
         Some(module.name.clone())
     }
 
+    /// The line of the status bar while the project model is read again, such as
+    /// `Syncing <tool> project…`. The name of the build tool makes it.
+    fn sync_line(&self) -> Option<SharedString> {
+        if !self.loading {
+            return None;
+        }
+        let tool = self.tool.as_ref()?;
+        Some(format!("Syncing {} project…", tool.tool_name()).into())
+    }
+
     pub fn state(&self) -> RunState {
         let hint = if self.loading {
             Some("Loading project".into())
@@ -922,6 +938,7 @@ impl RunPanel {
                 .tool
                 .as_ref()
                 .is_some_and(|tool| tool.generates_sources()),
+            syncing: self.sync_line(),
         }
     }
 
@@ -1034,6 +1051,7 @@ impl RunPanel {
             self.session = Some(session);
             self.sync = Some(sync);
             self.loading = true;
+            self.sync_running = true;
         }
         self.changed(cx);
     }
@@ -1047,6 +1065,8 @@ impl RunPanel {
         self.session = None;
         self.sync = None;
         self.loading = false;
+        self.sync_running = false;
+        self.reload_queued = false;
         self.changed(cx);
     }
 
@@ -1074,10 +1094,17 @@ impl RunPanel {
             self.tell_warning("Reload", "The project has no build tool", cx);
             return;
         };
+        // A sync that is still running is not started a second time: this reload waits for
+        // its end, and any number of requests during it make one reload.
+        if self.sync_running {
+            self.reload_queued = true;
+            return;
+        }
         let (session, sync) = open_project(tool, self.root.clone(), &self.cache_root);
         self.session = Some(session);
         self.sync = Some(sync);
         self.loading = true;
+        self.sync_running = true;
         self.changed(cx);
     }
 
@@ -2181,6 +2208,7 @@ impl RunPanel {
         let providers = self.providers.clone();
         let configs = self.configs.clone();
         let root = self.root.clone();
+        let resolved = model.resolved;
         let planned = cx.background_executor().spawn(async move {
             let mut plan = provider
                 .plan(&config, &model)
@@ -2214,7 +2242,7 @@ impl RunPanel {
                     Err(message) => {
                         this.run_service.stopped();
                         this.note(&message, true);
-                        this.tell_error("Cannot run", message, cx);
+                        this.tell_cannot_run(message, resolved, cx);
                     }
                 }
                 this.changed(cx);
@@ -2291,6 +2319,7 @@ impl RunPanel {
         let configs = self.configs.clone();
         let root = self.root.clone();
         let compound = config.clone();
+        let resolved = model.resolved;
         let planned = cx.background_executor().spawn(async move {
             // The steps of the compound configuration itself go before the first child,
             // in the console of that child.
@@ -2377,7 +2406,7 @@ impl RunPanel {
                     Err(message) => {
                         this.run_service.stopped();
                         this.note(&message, true);
-                        this.tell_error("Cannot run", message, cx);
+                        this.tell_cannot_run(message, resolved, cx);
                     }
                 }
                 this.changed(cx);
@@ -4516,6 +4545,8 @@ impl RunPanel {
                 }
                 self.loading = false;
                 self.waiting = false;
+                // A reload asked for before the stop must not start the import again.
+                self.reload_queued = false;
                 self.tell("Project import", "The import was stopped", cx);
             }
             "Build" => {
@@ -5225,12 +5256,33 @@ impl RunPanel {
                         done.push(Line::default());
                         if step == Step::Before && code != Some(0) {
                             done.push(Line::plain(build_failed_text(code), error_style()));
+                            // The reason goes right after the exit code: the log above is
+                            // long, and a test tree says only that nothing ran.
+                            let reason = self.failure_reason(&done);
+                            if let Some(reason) = &reason {
+                                done.push(Line::plain(reason.clone(), error_style()));
+                                if main_console {
+                                    let name = self
+                                        .run_config
+                                        .clone()
+                                        .unwrap_or_else(|| self.title.to_string());
+                                    self.tell_error("Cannot run", format!("{name}: {reason}"), cx);
+                                }
+                            }
                             done.push(Line::plain(
                                 "The before launch step failed, so the program did not start",
                                 error_style(),
                             ));
                         } else {
+                            let reason = if code != Some(0) && self.tests.run.is_some() {
+                                self.failure_reason(&done)
+                            } else {
+                                None
+                            };
                             done.push(info(exit_text(code, step)));
+                            if let Some(reason) = reason {
+                                done.push(Line::plain(reason, error_style()));
+                            }
                         }
                         self.console_running = false;
                         if step == Step::Before && code == Some(0) {
@@ -5526,6 +5578,7 @@ impl RunPanel {
                 }
                 Delivery::Event(SyncEvent::Synced) => {
                     self.loading = false;
+                    self.sync_running = false;
                     self.tool_setup = None;
                     discover = true;
                     model_changed = true;
@@ -5533,6 +5586,7 @@ impl RunPanel {
                 }
                 Delivery::Event(SyncEvent::Failed(message)) => {
                     self.loading = false;
+                    self.sync_running = false;
                     self.problems.push(message.clone());
                     match self
                         .tool
@@ -5545,7 +5599,7 @@ impl RunPanel {
                         }
                         None => {
                             self.tool_setup = None;
-                            self.tell_error("Project sync failed", message, cx);
+                            self.tell_error_with_reload("Project sync failed", message, cx);
                         }
                     }
                     start_waiting = true;
@@ -5561,7 +5615,11 @@ impl RunPanel {
         if discover {
             self.discover(cx);
         }
-        if start_waiting && let Some(request) = self.waiting_tests.take() {
+        // A reload asked for during the sync starts now. The runs that wait for the model keep
+        // waiting: they start on the result of that reload, not on the one that just ended.
+        if start_waiting && std::mem::take(&mut self.reload_queued) {
+            self.reload_project(cx);
+        } else if start_waiting && let Some(request) = self.waiting_tests.take() {
             self.run_tests(request, cx);
         } else if start_waiting && std::mem::take(&mut self.waiting) {
             self.start(cx);
@@ -6066,6 +6124,40 @@ impl RunPanel {
         self.tell_with_level(NotificationLevel::Error, title, text, cx);
     }
 
+    /// An error that Reload Project cures, such as a failed sync: its notification offers
+    /// the command as a button, and the notification stays until the user closes it.
+    fn tell_error_with_reload(
+        &self,
+        title: &str,
+        text: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        let (title, text) = (title.to_string(), text.into());
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.notify_error_with_commands(
+                        title,
+                        text,
+                        vec![("reload", "Reload Project".into(), crate::RELOAD_PROJECT)],
+                        cx,
+                    )
+                })
+                .ok();
+        });
+    }
+
+    /// A configuration that could not start. A project that was not read yet gets Reload
+    /// Project next to the message: reading it again is what cures the error.
+    fn tell_cannot_run(&self, message: String, resolved: bool, cx: &mut Context<Self>) {
+        if resolved {
+            self.tell_error("Cannot run", message, cx);
+        } else {
+            self.tell_error_with_reload("Cannot run", message, cx);
+        }
+    }
+
     /// The same, for a state the user has to know about: it stays until the user closes
     /// it.
     fn tell_warning(&self, title: &str, text: impl Into<SharedString>, cx: &mut Context<Self>) {
@@ -6099,6 +6191,21 @@ impl RunPanel {
         cx.defer(move |cx| {
             workspace.update(cx, |_, cx| cx.notify()).ok();
         });
+    }
+
+    /// The line of a failed build that names its cause, from the output of this run: the
+    /// last lines of the console and the lines the poll has just read. The build tool
+    /// knows which line of its own output that is.
+    fn failure_reason(&self, done: &[Line]) -> Option<String> {
+        let tool = self.tool.as_deref()?;
+        let output = self
+            .lines
+            .iter()
+            .chain(done)
+            .map(|line| line.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        tool.failure_reason(&output)
     }
 
     /// The buttons above the output: the search bar and the filter.

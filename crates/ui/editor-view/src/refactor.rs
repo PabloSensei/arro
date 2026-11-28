@@ -359,6 +359,13 @@ impl ExtractNameField {
 const LOOKING_HINT_DELAY_MS: u64 = 500;
 /// The hint under the caret of a long wait.
 const LOOKING_FOR_EXPRESSIONS: &str = "Looking for expressions…";
+/// The note of a refactoring that cannot be asked: no action provider, or no document version
+/// to ask with.
+const NOT_ASKED: &str = "The language server is not ready for this file";
+/// The note of a refactoring whose entry names no change.
+const NO_CHANGE: &str = "The language server returned no change for this";
+/// The note of a refactoring whose text moved on while the language answered.
+const TEXT_CHANGED: &str = "The text changed while the language server answered";
 
 /// A refactoring that waits for the language: the expressions under the caret, then the
 /// actions of the place they name. The wait stands until its answer decides what the window
@@ -2919,6 +2926,36 @@ impl EditorView {
         self.refactor_span_waiting(refactoring, span, token, cx);
     }
 
+    /// Applies the entry of a refactoring the editor asked about, or says at the caret why it
+    /// does not: an entry that names no change, or a text that moved on while the language
+    /// answered. The entry has no form here; a form opens in its own window.
+    fn apply_refactoring_entry(
+        &mut self,
+        version: i32,
+        entry: ActionEntry,
+        label: &'static str,
+        asked: Option<Range<usize>>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self
+            .state
+            .as_ref()
+            .map_or(0, |state| state.selections().primary().head);
+        if entry.edits.is_empty() && entry.renames.is_empty() {
+            self.show_note(at, NO_CHANGE, cx);
+            return;
+        }
+        if !self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.version() as i32 == version)
+        {
+            self.show_note(at, TEXT_CHANGED, cx);
+            return;
+        }
+        self.apply_entry_labeled(version, entry, Some(label), asked, cx);
+    }
+
     /// [`EditorView::refactor_span`] within the wait `token`, which the action ends.
     fn refactor_span_waiting(
         &mut self,
@@ -2959,10 +2996,10 @@ impl EditorView {
                                     cx.emit(EditorEvent::RefactorForm(handle));
                                     return;
                                 }
-                                this.apply_entry_labeled(
+                                this.apply_refactoring_entry(
                                     version,
                                     entry,
-                                    Some(refactoring.label()),
+                                    refactoring.label(),
                                     asked.clone(),
                                     cx,
                                 );
@@ -2997,10 +3034,10 @@ impl EditorView {
                                             cx.emit(EditorEvent::RefactorForm(handle));
                                             return;
                                         }
-                                        this.apply_entry_labeled(
+                                        this.apply_refactoring_entry(
                                             version,
                                             entry,
-                                            Some(refactoring.label()),
+                                            refactoring.label(),
                                             asked.clone(),
                                             cx,
                                         );
@@ -3074,6 +3111,15 @@ impl EditorView {
                 this.keep_refactor_question(token, task, cx);
             },
         );
+        // A question that was not asked has no answer coming: the wait ends with a note at the
+        // caret that says why nothing else follows.
+        if task.is_none() && self.end_refactor_wait(token, cx) {
+            let at = self
+                .state
+                .as_ref()
+                .map_or(0, |state| state.selections().primary().head);
+            self.show_note(at, NOT_ASKED, cx);
+        }
         self.keep_refactor_question(token, task, cx);
     }
 

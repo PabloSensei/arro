@@ -1,6 +1,6 @@
 //! Opening the application: state, theme, the window and its saved placement.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use store::Store;
@@ -171,26 +171,79 @@ fn project_arguments(folder: &std::path::Path, replaced: Option<u32>) -> Vec<std
 
 /// Starts a program of its own for a path: a project folder, or a file, which opens in
 /// the folder that holds it. The path is not handed to a running program: this start is
-/// the window of its own.
-pub fn spawn_path(state_dir: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+/// the window of its own. `near` is the middle of the window that opened it: the new
+/// window opens on that display while the project has no saved place.
+pub fn spawn_path(state_dir: &Path, path: &Path, near: Option<(f32, f32)>) -> std::io::Result<()> {
     let mut command = spawn_command(std::env::current_exe()?, state_dir);
-    command.arg("--new-instance").arg(path).spawn().map(|_| ())
+    command.arg("--new-instance");
+    command.args(near_arguments(near));
+    command.arg(path).spawn().map(|_| ())
 }
 
 /// [`spawn_path`] for the start screen, which closes after it: this program listens for
 /// the next start as soon as the start screen lets the state folder go.
 pub fn spawn_path_taking_over(
-    state_dir: &std::path::Path,
-    path: &std::path::Path,
+    state_dir: &Path,
+    path: &Path,
+    near: Option<(f32, f32)>,
 ) -> std::io::Result<()> {
     let mut command = spawn_command(std::env::current_exe()?, state_dir);
-    command.arg("--take-over").arg(path).spawn().map(|_| ())
+    command.arg("--take-over");
+    command.args(near_arguments(near));
+    command.arg(path).spawn().map(|_| ())
 }
 
-fn spawn_command(program: PathBuf, state_dir: &std::path::Path) -> std::process::Command {
+/// Starts the welcome screen of a closed project in a program of its own. The screen
+/// takes the state folder over instead of asking the program that listens there: that
+/// program is the window that is closing, and a request would leave no screen behind.
+pub fn spawn_start_screen(state_dir: &Path, near: Option<(f32, f32)>) -> std::io::Result<()> {
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        // A window test has no program to start; it checks the command itself.
+        let _command = start_screen_command(PathBuf::new(), state_dir, near);
+        Ok(())
+    }
+    #[cfg(not(any(test, feature = "test-support")))]
+    {
+        start_screen_command(std::env::current_exe()?, state_dir, near)
+            .spawn()
+            .map(|_| ())
+    }
+}
+
+/// The command of the welcome screen of a closed project.
+fn start_screen_command(
+    program: PathBuf,
+    state_dir: &Path,
+    near: Option<(f32, f32)>,
+) -> std::process::Command {
+    let mut command = spawn_command(program, state_dir);
+    command.arg("--take-over");
+    command.args(near_arguments(near));
+    command
+}
+
+/// The `--near` pair of a start: the middle of the window that opened it. A start
+/// without a window, such as a restart after an update, leaves the place to the platform.
+fn near_arguments(near: Option<(f32, f32)>) -> Vec<std::ffi::OsString> {
+    match near {
+        Some((x, y)) => vec!["--near".into(), format!("{x},{y}").into()],
+        None => Vec::new(),
+    }
+}
+
+fn spawn_command(program: PathBuf, state_dir: &Path) -> std::process::Command {
     let mut command = std::process::Command::new(program);
     command.arg("--state-dir").arg(state_dir);
     command
+}
+
+/// The middle of `window` on the screen, in the logical pixels of the display. A window
+/// that opens from it takes the display of this point.
+pub fn window_center(window: &Window, cx: &App) -> (f32, f32) {
+    let center = window.bounds().center();
+    let scale = ui_scale_of(cx);
+    (f32::from(center.x) * scale, f32::from(center.y) * scale)
 }
 
 fn open_store(launch: &Launch) -> Option<Arc<Store>> {
@@ -203,38 +256,114 @@ fn open_store(launch: &Launch) -> Option<Arc<Store>> {
     }
 }
 
-/// Saved bounds and their display. They count only if that display is still there:
-/// GPUI drops bounds that lie outside the display it is given. The layout keeps the
-/// bounds in the logical pixels of the display, whatever the interface scale was when
-/// they were written, so the window keeps its size on screen after a change of it.
-fn restored_bounds(
-    placement: Option<WindowPlacement>,
-    cx: &App,
-) -> Option<(WindowBounds, DisplayId)> {
-    let placement = placement?;
-    let stored = Bounds::new(
-        point(px(placement.x), px(placement.y)),
-        size(px(placement.width), px(placement.height)),
+/// A display of the machine: its whole area and the part that a window may cover.
+#[derive(Clone, Copy, Debug)]
+struct Screen {
+    id: DisplayId,
+    bounds: Bounds<Pixels>,
+    visible: Bounds<Pixels>,
+}
+
+impl Screen {
+    fn of(display: &std::rc::Rc<dyn PlatformDisplay>) -> Self {
+        Self {
+            id: display.id(),
+            bounds: display.bounds(),
+            visible: display.visible_bounds(),
+        }
+    }
+}
+
+/// The place of a window of `window_size` in the middle of the display that holds
+/// `near`, the point of the window that opened it. `None` when no display holds the point.
+/// Both the display and the point count in the logical pixels of the display, and the
+/// bounds of the window in its own logical pixels, which the interface scale divides.
+fn place_near(
+    near: Option<(f32, f32)>,
+    screens: &[Screen],
+    window_size: Size<Pixels>,
+    scale: f32,
+) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let (x, y) = near?;
+    let at = point(px(x), px(y));
+    let screen = screens.iter().find(|screen| screen.bounds.contains(&at))?;
+    let center = screen.visible.center();
+    let center = point(
+        px(f32::from(center.x) / scale),
+        px(f32::from(center.y) / scale),
     );
-    let center = stored.center();
-    let displays = cx.displays();
-    let display = displays
-        .iter()
-        .find(|display| display.bounds().contains(&center))?;
-    let scale = window_scale(
+    let visible = screen.visible.size;
+    let visible = size(visible.width / scale, visible.height / scale);
+    Some((
+        Bounds::centered_at(center, window_size.min(&visible)),
+        screen.id,
+    ))
+}
+
+/// The bounds and the display of a project window. The saved place counts while a
+/// connected display holds its middle: GPUI drops bounds that lie outside the display it
+/// is given. Without it, the window opens in the middle of the display of the window that
+/// opened it. `None` leaves the place to the platform. The layout keeps the saved bounds
+/// in the logical pixels of the display at the scale of 1, whatever the interface scale
+/// was when they were written, so the window keeps its size on screen after a change of
+/// it.
+fn place_window(
+    saved: Option<WindowPlacement>,
+    near: Option<(f32, f32)>,
+    screens: &[Screen],
+    window_size: Size<Pixels>,
+    scale: f32,
+) -> Option<(WindowBounds, DisplayId)> {
+    if let Some(placement) = saved {
+        let stored = Bounds::new(
+            point(px(placement.x), px(placement.y)),
+            size(px(placement.width), px(placement.height)),
+        );
+        if let Some(screen) = screens
+            .iter()
+            .find(|screen| screen.bounds.contains(&stored.center()))
+        {
+            let bounds = Bounds::new(
+                point(stored.left() / scale, stored.top() / scale),
+                size(stored.size.width / scale, stored.size.height / scale),
+            );
+            let bounds = if placement.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
+            return Some((bounds, screen.id));
+        }
+    }
+    let (bounds, display) = place_near(near, screens, window_size, scale)?;
+    Some((WindowBounds::Windowed(bounds), display))
+}
+
+/// The interface scale of the window of this start: the settings of the state folder
+/// keep it, and every size on the screen divides by it.
+pub fn interface_scale(cx: &App) -> f32 {
+    ui_scale_of(cx)
+}
+
+fn ui_scale_of(cx: &App) -> f32 {
+    window_scale(
         cx.try_global::<Settings>()
             .map_or(1., |settings| settings.ui_scale),
-    );
-    let bounds = Bounds::new(
-        point(stored.left() / scale, stored.top() / scale),
-        size(stored.size.width / scale, stored.size.height / scale),
-    );
-    let bounds = if placement.maximized {
-        WindowBounds::Maximized(bounds)
-    } else {
-        WindowBounds::Windowed(bounds)
-    };
-    Some((bounds, display.id()))
+    )
+}
+
+/// The bounds and the display of a window with the size `size_on_screen` that a window
+/// at the screen point `near` opens, such as the welcome screen of a closed project.
+/// `None` when no display holds the point: the platform places the window itself.
+pub fn bounds_near(
+    near: Option<(f32, f32)>,
+    size_on_screen: Size<Pixels>,
+    cx: &App,
+) -> Option<(Bounds<Pixels>, DisplayId)> {
+    let scale = ui_scale_of(cx);
+    let screens: Vec<Screen> = cx.displays().iter().map(Screen::of).collect();
+    let window_size = size(size_on_screen.width / scale, size_on_screen.height / scale);
+    place_near(near, &screens, window_size, scale)
 }
 
 /// Tells the keymap and the hints which system this process follows: the Command key of
@@ -245,12 +374,18 @@ pub fn choose_platform_keymap() {
 
 /// Runs the application until the window closes. `setup` adds the panels and must
 /// give the workspace its editor factory. `requests` brings the paths the system opens
-/// and the paths of a second start to the window.
+/// and the paths of a second start to the window. `near` is the middle of the window
+/// that opened this start: a project without a saved place opens on that display.
 pub fn run(
     launch: Launch,
+    near: Option<(f32, f32)>,
     requests: OpenRequests,
     setup: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) {
+    // The mark stays while the application runs: Close Project of another window reads it.
+    let _registration = crate::open_windows::register(&launch.state_dir)
+        .inspect_err(|error| eprintln!("the window is not marked as open: {error}"))
+        .ok();
     let store = open_store(&launch);
     let layout = store
         .as_ref()
@@ -290,14 +425,15 @@ pub fn run(
         bind_keys(cx);
 
         let (width, height) = DEFAULT_SIZE;
-        let restored = restored_bounds(layout.window, cx);
-        let (window_bounds, display_id) = restored.map_or_else(
+        // The default size is the size on screen at the scale of 1, so a larger
+        // interface puts fewer logical pixels in the same window.
+        let scale = window_scale(ui_scale);
+        let window_size = size(px(width / scale), px(height / scale));
+        let screens: Vec<Screen> = cx.displays().iter().map(Screen::of).collect();
+        let placed = place_window(layout.window, near, &screens, window_size, scale);
+        let (window_bounds, display_id) = placed.map_or_else(
             || {
-                // The default size is the size on screen at the scale of 1, so a larger
-                // interface puts fewer logical pixels in the same window.
-                let scale = window_scale(ui_scale);
-                let bounds =
-                    Bounds::centered(None, size(px(width / scale), px(height / scale)), cx);
+                let bounds = Bounds::centered(None, window_size, cx);
                 (WindowBounds::Windowed(bounds), None)
             },
             |(bounds, display)| (bounds, Some(display)),
@@ -342,9 +478,32 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::project_arguments;
+    use super::{Screen, place_window, project_arguments, start_screen_command};
+    use crate::layout::WindowPlacement;
     use std::ffi::OsString;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use ui_kit::{Bounds, DisplayId, WindowBounds, point, px, size};
+
+    /// A display of the tests: the whole area and the part a window may cover are the
+    /// same, as they are on a display without a taskbar.
+    fn screen(id: u64, x: f32, y: f32, width: f32, height: f32) -> Screen {
+        let bounds = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        Screen {
+            id: DisplayId::new(id),
+            bounds,
+            visible: bounds,
+        }
+    }
+
+    fn placement(x: f32, y: f32, width: f32, height: f32) -> WindowPlacement {
+        WindowPlacement {
+            x,
+            y,
+            width,
+            height,
+            maximized: false,
+        }
+    }
 
     /// A project that opens from a window is a window of its own at once: it must not
     /// hand the folder to the program that listens, which would start it again.
@@ -376,5 +535,144 @@ mod tests {
             ]
         );
         assert!(!arguments.contains(&OsString::from("--new-instance")));
+    }
+
+    /// The place a project saved itself is used while the display it names is still
+    /// there, even when the window that opened this one sits on another display.
+    #[test]
+    fn a_saved_place_wins_over_the_window_that_opened_this_one() {
+        let screens = [
+            screen(1, 0., 0., 1000., 800.),
+            screen(2, 1000., 0., 1000., 800.),
+        ];
+        let saved = placement(100., 120., 400., 300.);
+        let (bounds, display) = place_window(
+            Some(saved),
+            Some((1500., 400.)),
+            &screens,
+            size(px(800.), px(600.)),
+            1.,
+        )
+        .expect("the saved place is on a display");
+
+        assert_eq!(display, DisplayId::new(1));
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(100.), px(120.)),
+                size(px(400.), px(300.))
+            ))
+        );
+    }
+
+    /// A project that was never placed opens in the middle of the display of the window
+    /// that opened it, not in the middle of the primary display.
+    #[test]
+    fn a_window_opens_in_the_middle_of_the_display_of_the_window_that_opened_it() {
+        let screens = [
+            screen(1, 0., 0., 1000., 800.),
+            screen(2, 1000., 0., 1000., 800.),
+        ];
+        let (bounds, display) = place_window(
+            None,
+            Some((1500., 400.)),
+            &screens,
+            size(px(800.), px(600.)),
+            1.,
+        )
+        .expect("the point is on the second display");
+
+        assert_eq!(display, DisplayId::new(2));
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(1100.), px(100.)),
+                size(px(800.), px(600.))
+            ))
+        );
+    }
+
+    /// The point and the display count in the logical pixels of the display, while the
+    /// bounds of the window count in its own pixels: the interface scale divides them.
+    #[test]
+    fn a_larger_interface_keeps_the_window_in_the_middle_of_the_display() {
+        let screens = [screen(1, 0., 0., 1000., 800.)];
+        let (bounds, display) = place_window(
+            None,
+            Some((500., 400.)),
+            &screens,
+            size(px(400.), px(300.)),
+            2.,
+        )
+        .expect("the point is on the only display");
+
+        assert_eq!(display, DisplayId::new(1));
+        assert_eq!(
+            bounds,
+            WindowBounds::Windowed(Bounds::new(
+                point(px(50.), px(50.)),
+                size(px(400.), px(300.))
+            ))
+        );
+    }
+
+    /// A point outside every display and a start without one leave the place to the
+    /// platform, as before.
+    #[test]
+    fn a_point_outside_the_displays_leaves_the_place_to_the_platform() {
+        let screens = [screen(1, 0., 0., 1000., 800.)];
+        let size = size(px(800.), px(600.));
+        assert_eq!(
+            place_window(None, Some((5000., 400.)), &screens, size, 1.),
+            None
+        );
+        assert_eq!(place_window(None, None, &screens, size, 1.), None);
+    }
+
+    /// A saved place on a display that is gone gives way to the point of the window that
+    /// opened this one.
+    #[test]
+    fn a_saved_place_of_a_gone_display_gives_way_to_the_point() {
+        let screens = [
+            screen(1, 0., 0., 1000., 800.),
+            screen(2, 1000., 0., 1000., 800.),
+        ];
+        let saved = placement(3000., 100., 400., 300.);
+        let (_, display) = place_window(
+            Some(saved),
+            Some((1500., 400.)),
+            &screens,
+            size(px(800.), px(600.)),
+            1.,
+        )
+        .expect("the point is on the second display");
+
+        assert_eq!(display, DisplayId::new(2));
+    }
+
+    /// File > Close Project starts the welcome screen in the same state folder and on
+    /// the display of the window that closed; it asks the listening program for nothing.
+    #[test]
+    fn the_start_screen_of_a_closed_project_gets_its_folder_and_its_point() {
+        let command = start_screen_command(
+            PathBuf::from("arro.exe"),
+            Path::new("C:/state"),
+            Some((1500.5, 400.)),
+        );
+        let arguments: Vec<String> = command
+            .get_args()
+            .map(|argument| argument.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            arguments,
+            [
+                "--state-dir",
+                "C:/state",
+                "--take-over",
+                "--near",
+                "1500.5,400"
+            ]
+        );
     }
 }

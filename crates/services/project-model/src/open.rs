@@ -255,6 +255,13 @@ pub trait BuildSystem: Send + Sync {
     ) -> Result<Option<FileEdit>> {
         Ok(None)
     }
+
+    /// The line of `output` that names why the build failed, for the console that shows
+    /// it right after the exit code. `None` when the tool writes no such line, or when
+    /// this tool knows none: the console keeps the raw output alone.
+    fn failure_reason(&self, _output: &str) -> Option<String> {
+        None
+    }
 }
 
 /// A task run whose JVMs record their samples: the command and the file the runtime

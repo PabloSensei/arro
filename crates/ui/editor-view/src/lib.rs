@@ -1,11 +1,15 @@
 //! The code editor view. `EditorState` holds the document and every command and knows
 //! nothing about the toolkit; `EditorView` turns events into commands and paints.
 
+#[cfg(test)]
+mod action_preview_tests;
 mod actions;
 mod annotate;
 mod bar;
 mod blocks;
 mod bookmarks;
+#[cfg(test)]
+mod brace_enter_tests;
 mod bundle;
 mod code_lens;
 mod completion_usage;

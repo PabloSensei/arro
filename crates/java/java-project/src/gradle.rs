@@ -15,7 +15,7 @@ use project_model::{
 use serde::Deserialize;
 
 use crate::dependencies::{ReportTrees, exclude_in_script};
-use crate::env::{fresh_directory, run_tool};
+use crate::env::{fresh_directory, run_tool, sync_directory};
 use crate::fingerprint::{BuildStamp, has_classes};
 use crate::gradle_download;
 use crate::gradle_wrapper::{self, WrapperDistribution};
@@ -178,6 +178,25 @@ pub struct Gradle {
 }
 
 impl Gradle {
+    /// Runs the model task with its init script and reports in `directory`.
+    fn sync_into(&self, root: &Path, directory: &Path, cancel: &Cancel) -> Result<ProjectModel> {
+        let script = directory.join("ide-model.init.gradle");
+        fs::write(&script, INIT_SCRIPT)?;
+        let reports = directory.join("gradle");
+        let spec = self
+            .command(root)?
+            .arg("--init-script")
+            .arg(&script)
+            .arg(format!("-Pide.model.out={}", reports.display()))
+            .arg("ideModel");
+        run_tool(&spec, cancel)?;
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&reports)? {
+            files.push(fs::read(entry?.path())?);
+        }
+        parse_reports(&files, root)
+    }
+
     pub fn new(env: BuildEnv) -> Self {
         Self {
             env,
@@ -543,22 +562,10 @@ impl BuildSystem for Gradle {
     fn sync(&self, root: &Path, cancel: &Cancel) -> Result<ProjectModel> {
         self.ensure_wrapper(root, cancel)?;
         let directory = cache_file(&self.env.cache_root(), root).with_file_name("sync");
-        let directory = fresh_directory(&directory)?;
-        let script = directory.join("ide-model.init.gradle");
-        fs::write(&script, INIT_SCRIPT)?;
-        let reports = directory.join("gradle");
-        let spec = self
-            .command(root)?
-            .arg("--init-script")
-            .arg(&script)
-            .arg(format!("-Pide.model.out={}", reports.display()))
-            .arg("ideModel");
-        run_tool(&spec, cancel)?;
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&reports)? {
-            files.push(fs::read(entry?.path())?);
-        }
-        parse_reports(&files, root)
+        let directory = sync_directory(&directory)?;
+        let model = self.sync_into(root, &directory, cancel);
+        fs::remove_dir_all(&directory).ok();
+        model
     }
 
     fn missing_tool(&self, root: &Path) -> Option<ToolSetup> {
@@ -1008,6 +1015,10 @@ impl BuildSystem for Gradle {
 
     fn profile_run_recordings(&self, recording: &Path) -> Vec<PathBuf> {
         crate::profile::run_recordings(recording)
+    }
+
+    fn failure_reason(&self, output: &str) -> Option<String> {
+        crate::failure::reason(output)
     }
 }
 

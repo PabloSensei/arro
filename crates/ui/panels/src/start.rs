@@ -65,6 +65,38 @@ pub fn write_project(folder: &Path, files: &[(String, String)]) -> std::io::Resu
     Ok(())
 }
 
+/// Writes the layout the window of a new project opens with: the first file and the place
+/// of its caret. The program of the project reads it as the saved layout of the project,
+/// so the file is open in the first frame. Blocks, so the start screen calls it off its
+/// own thread, before the program starts.
+fn write_opening(state_dir: &Path, folder: &Path, file: &Path, line: usize, column: usize) {
+    let Ok(store) = store::Store::open(&state_dir.join(workspace::STATE_DATABASE)) else {
+        return;
+    };
+    let mut layout = workspace::Layout::default();
+    layout.panes.push(workspace::PaneState {
+        tabs: vec![file.to_path_buf()],
+        active: 0,
+        carets: vec![(line, column)],
+        pinned: Vec::new(),
+    });
+    let Ok(json) = serde_json::to_string(&layout) else {
+        return;
+    };
+    let _ = workspace::save_layout(&store, &project_root(folder), &json);
+}
+
+/// The folder of a project as the program that opens it spells the path: the canonical
+/// path without the prefix of Windows. That is the key of the saved layout.
+fn project_root(folder: &Path) -> PathBuf {
+    let full = std::fs::canonicalize(folder)
+        .or_else(|_| std::path::absolute(folder))
+        .unwrap_or_else(|_| folder.to_path_buf());
+    let text = full.to_string_lossy();
+    text.strip_prefix("\\\\?\\")
+        .map_or(full.clone(), PathBuf::from)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Home,
@@ -105,6 +137,8 @@ pub struct StartScreen {
 
 /// Opens the start window and runs until it closes. `requests` brings the paths the
 /// system opens and the requests of a second start: a path becomes a project of its own.
+/// `near` is the middle of the window that asked for this one, such as the project that
+/// File > Close Project closed: the screen opens on that display.
 pub fn run(
     context: StartContext,
     state_dir: PathBuf,
@@ -112,6 +146,7 @@ pub fn run(
     generators: Vec<Arc<dyn Generator>>,
     background: bool,
     requests: OpenRequests,
+    near: Option<(f32, f32)>,
 ) {
     let opened = requests.clone();
     let application = ui_kit::app();
@@ -131,9 +166,18 @@ pub fn run(
         ui_kit::set_ui_scale(ui_scale);
         // The size on screen stays the same as the interface grows.
         let scale = ui_kit::window_scale(ui_scale);
-        let bounds = Bounds::centered(None, size(px(900. / scale), px(560. / scale)), cx);
+        let size_on_screen = size(px(900.), px(560.));
+        let (bounds, display_id) = match workspace::bounds_near(near, size_on_screen, cx) {
+            Some((bounds, display)) => (WindowBounds::Windowed(bounds), Some(display)),
+            None => {
+                let window_size = size(size_on_screen.width / scale, size_on_screen.height / scale);
+                let bounds = Bounds::centered(None, window_size, cx);
+                (WindowBounds::Windowed(bounds), None)
+            }
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_bounds: Some(bounds),
+            display_id,
             focus: !background,
             app_id: Some("arro".into()),
             ..Default::default()
@@ -325,6 +369,19 @@ impl StartScreen {
 
     /// Starts the program of the project and leaves this window.
     fn open(&mut self, folder: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_at(folder, None, window, cx);
+    }
+
+    /// Starts the program of the project and leaves this window. `at` is the file the
+    /// window shows first, with the place of its caret; the layout of the new window is
+    /// written before the program starts, so the program opens it as a saved layout.
+    fn open_at(
+        &mut self,
+        folder: PathBuf,
+        at: Option<(PathBuf, usize, usize)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         #[cfg(test)]
         if self.no_spawn {
             self.busy = false;
@@ -333,9 +390,13 @@ impl StartScreen {
             return;
         }
         let state_dir = self.state_dir.clone();
-        let start = cx
-            .background_executor()
-            .spawn(async move { spawn_path_taking_over(&state_dir, &folder) });
+        let near = Some(workspace::window_center(window, cx));
+        let start = cx.background_executor().spawn(async move {
+            if let Some((file, line, column)) = at {
+                write_opening(&state_dir, &folder, &file, line, column);
+            }
+            spawn_path_taking_over(&state_dir, &folder, near)
+        });
         cx.spawn_in(window, async move |this, cx| match start.await {
             Ok(()) => {
                 this.update_in(cx, |_, window, _| window.remove_window())
@@ -546,6 +607,7 @@ impl StartScreen {
                 Ok(note) => note.or(created.note.clone()),
                 Err(error) => Some(error),
             };
+            let at = generator.opening(&folder);
             if git {
                 let started = vcs::GitRunner::from_env()
                     .is_some_and(|git| git.run(&folder, ["init"]).is_ok());
@@ -557,10 +619,10 @@ impl StartScreen {
                     });
                 }
             }
-            Ok::<_, String>(note.unwrap_or_default())
+            Ok::<_, String>((note.unwrap_or_default(), at))
         });
         cx.spawn_in(window, async move |this, cx| match write.await {
-            Ok(note) => {
+            Ok((note, at)) => {
                 this.update(cx, |this, _cx| {
                     if !note.is_empty() {
                         this.message = Some(note.into());
@@ -569,7 +631,7 @@ impl StartScreen {
                 .ok();
                 this.update_in(cx, |this, window, cx| {
                     this.remember_trust(&opened);
-                    this.open(opened, window, cx)
+                    this.open_at(opened, at, window, cx)
                 })
                 .ok();
             }
@@ -586,11 +648,21 @@ impl StartScreen {
 }
 
 /// Opens the New Project wizard in a window of its own, as File > New > Project does.
-pub fn open_window(state_dir: PathBuf, cx: &mut App) {
+/// The window opens on the display of the window that asked for it.
+pub fn open_window(state_dir: PathBuf, near: Option<(f32, f32)>, cx: &mut App) {
     let generators = registered_generators();
-    let bounds = Bounds::centered(None, size(px(900.), px(560.)), cx);
+    // The wizard keeps its size in the pixels of the interface: a larger interface draws
+    // larger fields, and the window grows with them so that Create stays in sight.
+    let window_size = size(px(1100.), px(760.));
+    let scale = workspace::interface_scale(cx);
+    let size_on_screen = size(window_size.width * scale, window_size.height * scale);
+    let (bounds, display_id) = match workspace::bounds_near(near, size_on_screen, cx) {
+        Some((bounds, display)) => (bounds, Some(display)),
+        None => (Bounds::centered(None, window_size, cx), None),
+    };
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id,
         ..Default::default()
     };
     cx.open_window(options, move |window, cx| {
@@ -823,31 +895,35 @@ impl Render for StartScreen {
             .text_color(theme.text)
             .font_family(UI_FONT)
             .text_size(px(UI_SIZE))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(DIALOG_GAP))
-                    .child(
-                        img("brand/arro.svg")
-                            .size(px(48.))
-                            .flex_none()
-                            .debug_selector(|| "start-logo".to_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(22.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Welcome to Arro"),
-                    ),
-            )
+            // The wizard in a window of its own, as File > New > Project opens it, is a dialog:
+            // the greeting and the actions of the welcome screen belong to that screen only.
+            .when(!self.standalone, |screen| {
+                screen.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(DIALOG_GAP))
+                        .child(
+                            img("brand/arro.svg")
+                                .size(px(48.))
+                                .flex_none()
+                                .debug_selector(|| "start-logo".to_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(22.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("Welcome to Arro"),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
                     .gap(px(SPACE_XL))
-                    .child(actions)
+                    .when(!self.standalone, |row| row.child(actions))
                     .child(side),
             )
             .children(message)
@@ -856,7 +932,7 @@ impl Render for StartScreen {
 
 #[cfg(test)]
 mod tests {
-    use super::{clone_folder_name, write_project};
+    use super::{clone_folder_name, project_root, write_opening, write_project};
 
     #[test]
     fn a_clone_goes_into_the_last_part_of_the_address() {
@@ -883,5 +959,23 @@ mod tests {
             "two"
         );
         assert!(write_project(&folder, &files).is_err(), "the folder exists");
+    }
+
+    #[test]
+    fn a_new_project_opens_the_file_it_names_at_the_place_of_its_caret() {
+        let state = test_support::TempDir::new("start-opening-state");
+        let root = test_support::TempDir::new("start-opening-project");
+        let file = root.path().join("src/Main.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "one\ntwo\n").unwrap();
+
+        write_opening(state.path(), root.path(), &file, 0, 2);
+
+        let store = store::Store::open(&state.path().join(workspace::STATE_DATABASE)).unwrap();
+        let layout = workspace::load_layout(&store, &project_root(root.path()));
+        assert_eq!(layout.panes.len(), 1);
+        assert_eq!(layout.panes[0].tabs, [file]);
+        assert_eq!(layout.panes[0].carets, [(0, 2)]);
+        assert_eq!(layout.panes[0].active, 0);
     }
 }

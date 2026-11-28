@@ -12,6 +12,7 @@ mod keys;
 mod launch;
 mod layout;
 mod native_menu;
+mod open_windows;
 mod pane;
 mod run;
 mod settings;
@@ -43,14 +44,15 @@ pub use inspections::{inspections_file, load_inspections, save_inspections};
 pub use invalidate::{apply_pending_invalidation, pending_invalidation, schedule_invalidation};
 pub use keys::KeyRow;
 pub use launch::{
-    AppInfo, Launch, STATE_DATABASE, StartContext, choose_platform_keymap, run, spawn_path,
-    spawn_path_taking_over, spawn_project, start_context,
+    AppInfo, Launch, STATE_DATABASE, StartContext, bounds_near, choose_platform_keymap,
+    interface_scale, run, spawn_path, spawn_path_taking_over, spawn_project, spawn_start_screen,
+    start_context, window_center,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use layout::load_layout;
 pub use layout::{
     BookmarkGroupState, BookmarkLayout, BookmarkState, DockState, Layout, Location, LocationLog,
-    PaneState, WindowPlacement, load_recent, remember_project,
+    PaneState, WindowPlacement, load_recent, remember_project, save_layout,
 };
 pub use native_menu::ScreenMenus;
 pub use run::{DebugControls, DebugRunState, RunControls, RunState};
@@ -71,12 +73,14 @@ pub use window::{
     AI_CLIENTS, AI_TOOL, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
     CALL_HIERARCHY_TOOL, CHECK_LANGUAGE_SETUP, COMMIT_TOOL, COVERAGE_TOOL, CloseTab, CommandFn,
     DATABASE_TOOL, DEBUG_TOOL, DOCUMENTATION_TOOL, Debug, Dismiss, DockSide, ENDPOINTS_TOOL,
-    Evaluate, HTTP_TOOL, INSPECTION_TOOL, JSHELL_TOOL, LOG_TOOL, METHOD_HIERARCHY_TOOL,
-    MIN_DOCK_SIZE, MIN_EDITOR_SIZE, MenuRow, MenuShortcut, NOTIFICATION_TIME, NextProblem, NextTab,
-    PERFORMANCE_TOOL, PROBLEMS_TOOL, PROFILER_TOOL, PROJECT_TOOL, PreviousProblem, ProjectOpener,
-    ProjectStructure, PushChanges, RECENT_PLACES_POPUP, RUN_TOOL, RerunInspection, Resume,
-    RevertChange, Run, SELECTION_HISTORY_TOOL, SERVICES_TOOL, STACK_TRACE_TOOL, STRUCTURE_TOOL,
-    SelectIn, SelectInProject, ShowBranches, ShowCommit, ShowSearch, ShowSettings, SplitRight,
+    Evaluate, FILE_NEW_COMMANDS, HTTP_TOOL, INSPECTION_TOOL, JSHELL_TOOL, LOG_TOOL,
+    METHOD_HIERARCHY_TOOL, MIN_DOCK_SIZE, MIN_EDITOR_SIZE, MenuRow, MenuShortcut,
+    NEW_CLASS_COMMAND, NEW_DIRECTORY_COMMAND, NEW_FILE_COMMAND, NEW_PACKAGE_COMMAND,
+    NEW_SCRATCH_COMMAND, NOTIFICATION_TIME, NextProblem, NextTab, PERFORMANCE_TOOL, PROBLEMS_TOOL,
+    PROFILER_TOOL, PROJECT_TOOL, PreviousProblem, ProjectOpener, ProjectStructure, PushChanges,
+    RECENT_PLACES_POPUP, RUN_TOOL, RerunInspection, Resume, RevertChange, Run,
+    SELECTION_HISTORY_TOOL, SERVICES_TOOL, STACK_TRACE_TOOL, STRUCTURE_TOOL, SelectIn,
+    SelectInProject, ShowBranches, ShowCommit, ShowSearch, ShowSettings, SplitRight,
     StatusProgress, StepInto, StepOut, StepOver, Stop, TASKS_TOOL, TERMINAL_TOOL, TODO_TOOL,
     TRUST_PROJECT_COMMAND, TYPE_HIERARCHY_TOOL, TabListener, ToggleAi, ToggleBookmarks,
     ToggleBreakpoint, ToggleCommit, ToggleDatabase, ToggleDebug, ToggleEndpoints, ToggleFullScreen,

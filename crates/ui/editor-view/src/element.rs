@@ -37,6 +37,9 @@ const ANNOTATE_INSET: f32 = 4.;
 /// covers a number.
 pub(crate) const RUN_X: f32 = 0.;
 const NUMBER_SIZE: f32 = 11.7;
+/// The stripe of a line with an error or a warning, between the marks and the numbers.
+const DIAGNOSTIC_WIDTH: f32 = 3.;
+const DIAGNOSTIC_X: f32 = GUTTER_MARK + GUTTER_GAP - DIAGNOSTIC_WIDTH;
 
 /// The number of digits of the largest line number of a file of `lines` lines.
 pub(crate) fn number_digits(lines: usize) -> u32 {
@@ -1811,10 +1814,12 @@ impl Element for EditorElement {
                         ),
                         color,
                     ));
+                    // In the gap between the marks and the numbers: the numbers start
+                    // right of it at any count of digits, so the stripe never covers one.
                     gutter_marks.push((
                         Bounds::new(
-                            point(bounds.left() + px(28.), shown.y + px(3.)),
-                            size(px(4.), height - px(6.)),
+                            point(bounds.left() + px(DIAGNOSTIC_X), shown.y + px(3.)),
+                            size(px(DIAGNOSTIC_WIDTH), height - px(6.)),
                         ),
                         color,
                     ));

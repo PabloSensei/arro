@@ -6816,7 +6816,8 @@ impl DebugPanel {
     }
 
     /// Alt+F8: the Evaluate window, with the selected text of the editor as the first
-    /// expression.
+    /// expression, or without a selection the expression under the caret. The text is selected,
+    /// so typing replaces it.
     fn ask_evaluate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.entity();
         let workspace = self.workspace.clone();
@@ -6833,9 +6834,13 @@ impl DebugPanel {
                             let (_, view) = workspace.read(cx).active_editor()?;
                             let view = view.downcast::<editor_view::EditorView>().ok()?;
                             let editor = view.read(cx);
-                            let (range, _) = editor.selection()?;
+                            let (range, head) = editor.selection()?;
                             let text = editor.text()?;
-                            (!range.is_empty()).then(|| text.get(range).map(str::to_owned))?
+                            if range.is_empty() {
+                                expression_at(&text, head)
+                            } else {
+                                text.get(range).map(str::to_owned)
+                            }
                         })
                         .unwrap_or_default();
                     let view = cx.new(|cx| {

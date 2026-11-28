@@ -30,6 +30,9 @@
 //! `problem:PATH:LINE:COLUMN:error|warning:TEXT` gives the Problems window a diagnostic (line and
 //! column from 1), `problem-clear:PATH` takes the file's diagnostics away, `todo-scan` reads the
 //! project again.
+//! `modifiers:shift` (or `ctrl`, `alt`, joined with `-`) holds those modifiers the way the platform
+//! reports them and `modifiers:` lets them go, so `modifiers:shift;modifiers:;modifiers:shift;modifiers:`
+//! is a double Shift.
 //! `settings` opens the Settings window, `setting:NAME:VALUE` changes one setting
 //! (`font_size`, `soft_wrap`, `show_whitespace`, `autosave`, `runtime_home`).
 //! `history:PATH` opens Local History of a file or folder, `history-revert` reverts the file to
@@ -106,6 +109,8 @@ pub enum Step {
     Reveal(PathBuf),
     Open(PathBuf),
     Key(String),
+    /// The modifiers held from now on: shift, ctrl, alt; none lets them go.
+    Modifiers(Modifiers),
     Type(String),
     Theme,
     Split,
@@ -199,6 +204,18 @@ fn parse_step(step: &str) -> Result<Step, String> {
         "reveal" => Step::Reveal(value.into()),
         "open" => Step::Open(value.into()),
         "key" => Step::Key(value.into()),
+        "modifiers" => {
+            let mut held = Modifiers::default();
+            for name in value.split('-').filter(|name| !name.is_empty()) {
+                match name {
+                    "shift" => held.shift = true,
+                    "ctrl" => held.control = true,
+                    "alt" => held.alt = true,
+                    other => return Err(format!("unknown modifier {other}")),
+                }
+            }
+            Step::Modifiers(held)
+        }
         "type" => Step::Type(unescape(value)),
         "theme" => Step::Theme,
         "split" => Step::Split,
@@ -581,6 +598,7 @@ fn apply(step: &Step, workspace: &mut Workspace, window: &mut Window, cx: &mut C
         Step::MoveGroup => workspace.move_to_other_group(window, cx),
         Step::Group(step) => workspace.focus_group(*step, window, cx),
         Step::SaveAll => workspace.save_all(cx),
+        Step::Modifiers(held) => workspace.modifiers_changed(*held, window, cx),
         Step::Format(name) => workspace.set_active_format(name, cx),
         Step::Caret(line, column) => {
             let view = workspace
@@ -1344,11 +1362,12 @@ fn exit_failed() {
 mod tests {
     use super::{Action, AgentKind, DockSide, Step, parse_script};
     use agent_core::Harness;
+    use ui_kit::Modifiers;
 
     #[test]
     fn parses_every_kind_of_step() {
         let steps = parse_script(
-            "reveal:src; open:a b.txt;theme;dock:bottom;wait:50;key:ctrl-s;type:x;config:App;task:package;until:Started;docker:stop:web;docker-until:tick;agent:codex;settings;setting:font_size:15;problem:a.txt:3:7:error:bad thing;problem-clear:a.txt;todo-scan;caret:3:7;group:prev;new:Class:src/a:Foo;rename:a.txt:b.txt;delete:b.txt;format:CRLF;hide-tools;quit;",
+            "reveal:src; open:a b.txt;theme;dock:bottom;wait:50;key:ctrl-s;modifiers:shift;modifiers:;type:x;config:App;task:package;until:Started;docker:stop:web;docker-until:tick;agent:codex;settings;setting:font_size:15;problem:a.txt:3:7:error:bad thing;problem-clear:a.txt;todo-scan;caret:3:7;group:prev;new:Class:src/a:Foo;rename:a.txt:b.txt;delete:b.txt;format:CRLF;hide-tools;quit;",
         )
         .unwrap();
         assert_eq!(
@@ -1360,6 +1379,11 @@ mod tests {
                 Step::Dock(DockSide::Bottom),
                 Step::Wait(50),
                 Step::Key("ctrl-s".into()),
+                Step::Modifiers(Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                }),
+                Step::Modifiers(Modifiers::default()),
                 Step::Type("x".into()),
                 Step::Config("App".into()),
                 Step::Task("package".into()),
