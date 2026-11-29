@@ -150,7 +150,14 @@ pub struct GitState {
     repo: Option<Arc<Repository>>,
     /// The project and its checked-out submodules, the project first.
     roots: Vec<GitRoot>,
+    /// The status as the windows show it: the status of the disk and the open files whose
+    /// unsaved text differs from the last commit.
     status: Status,
+    /// The status as git read it from the disk.
+    disk_status: Status,
+    /// The files, relative to the root, whose open editor holds text that differs from the
+    /// last commit, saved or not: an edit shows in the changes before the file is saved.
+    edited: HashSet<String>,
     kinds: HashMap<PathBuf, Kind>,
     folders: HashSet<PathBuf>,
     /// The files and folders that git ignores, absolute: a folder covers the files in it.
@@ -245,6 +252,8 @@ impl GitState {
             repo: None,
             roots: Vec::new(),
             status: Status::default(),
+            disk_status: Status::default(),
+            edited: HashSet::new(),
             kinds: HashMap::new(),
             folders: HashSet::new(),
             ignored: HashSet::new(),
@@ -775,7 +784,7 @@ impl GitState {
         self.pointers = pointers;
         match status {
             Ok(status) => {
-                if status != self.status
+                if status != self.disk_status
                     || operation != self.operation
                     || autostash != self.autostash
                 {
@@ -791,6 +800,22 @@ impl GitState {
                 }
             }
             Err(message) => self.last_error = Some(message),
+        }
+        // The open editors whose text differs from the last commit, read again with the
+        // status: an editor closed since then is no longer counted.
+        if let Some(repo) = &self.repo {
+            let root = repo.root().to_path_buf();
+            let edited: HashSet<String> = editors
+                .iter()
+                .filter(|(path, _)| path.starts_with(&root) && !self.is_ignored(path))
+                .filter(|(path, _)| hunks.get(path).is_some_and(|hunks| !hunks.is_empty()))
+                .map(|(path, _)| relative_of(&root, path))
+                .collect();
+            if edited != self.edited {
+                self.edited = edited;
+                self.show_status();
+                cx.notify();
+            }
         }
         for (path, view) in editors {
             if let Some((lines, messages)) = blames.get(&path) {
@@ -811,6 +836,51 @@ impl GitState {
     }
 
     fn set_status(&mut self, status: Status) {
+        self.disk_status = status;
+        self.show_status();
+    }
+
+    /// Takes in what an open editor holds of `path`: `differs` when its text is not the text
+    /// of the last commit. True when the changes the windows show moved.
+    fn set_edited(&mut self, path: &Path, differs: bool) -> bool {
+        let Some(repo) = &self.repo else {
+            return false;
+        };
+        if !path.starts_with(repo.root()) {
+            return false;
+        }
+        let relative = relative_of(repo.root(), path);
+        // A file git leaves out is no change of the project, whatever its text.
+        let differs = differs && !covered_by(&self.ignored, path);
+        let moved = if differs {
+            self.edited.insert(relative)
+        } else {
+            self.edited.remove(&relative)
+        };
+        if moved {
+            self.show_status();
+        }
+        moved
+    }
+
+    /// The status of the disk with the files edited in the editors and not changed on disk:
+    /// IDEA lists a file as modified as soon as its text differs, before it is saved.
+    fn show_status(&mut self) {
+        let mut status = self.disk_status.clone();
+        let mut edited: Vec<&String> = self
+            .edited
+            .iter()
+            .filter(|path| !status.files.iter().any(|file| &file.path == *path))
+            .collect();
+        edited.sort();
+        for path in edited {
+            status.files.push(FileStatus {
+                path: path.clone(),
+                original: None,
+                index: Change::Unmodified,
+                worktree: Change::Modified,
+            });
+        }
         let root = self
             .repo
             .as_ref()
@@ -2602,6 +2672,9 @@ impl GitState {
                     }
                     let marks = marks_of(&hunks, &theme);
                     view.update(cx, |view, cx| view.set_gutter_marks(marks, cx));
+                    if this.set_edited(&path, !hunks.is_empty()) {
+                        cx.notify();
+                    }
                 }
                 if !this.pending_marks.is_empty() {
                     this.schedule_marks(cx);

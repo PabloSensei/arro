@@ -474,7 +474,10 @@ impl ProblemsHub {
             cx,
         );
         let weak = workspace.clone();
-        panel.update(cx, |panel, _| {
+        panel.update(cx, |panel, cx| {
+            // The line of a problem follows its text, as IDEA writes it, rather than
+            // standing in a column at the right edge of the window.
+            panel.set_hint_after_label(true, cx);
             panel.set_row_menu(Rc::new(move |item, _, cx| {
                 let mut entries = problem_menu(item, &weak, cx);
                 entries.extend(problem_ai_menu(item, &weak, cx));

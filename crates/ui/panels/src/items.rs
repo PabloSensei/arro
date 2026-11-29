@@ -188,6 +188,9 @@ pub struct ItemsPanel {
     counted_title: Option<String>,
     /// Whether a search is still filling the list, which the panel marks with a line.
     progress: bool,
+    /// The hint of an item stands right after its label rather than at the right edge,
+    /// as the line of a problem does in IDEA.
+    hint_after_label: bool,
     /// Told when Delete or Insert changes an item.
     on_toggle: Option<ToggleHandler>,
 }
@@ -220,8 +223,16 @@ impl ItemsPanel {
             code: Vec::new(),
             counted_title: None,
             progress: false,
+            hint_after_label: false,
             on_toggle: None,
         })
+    }
+
+    /// The hint of every item stands right after its label, as the line of a problem
+    /// stands after its text in IDEA, rather than in a column at the right edge.
+    pub fn set_hint_after_label(&mut self, after: bool, cx: &mut Context<Self>) {
+        self.hint_after_label = after;
+        cx.notify();
     }
 
     /// Adds rows to the menu of every item. The panel adds Copy Path after them.
@@ -668,7 +679,10 @@ impl Render for ItemsPanel {
                             open: false,
                             selected: self.selected == Some(index),
                         };
-                        tree_row_hint_at_end(style, &theme)
+                        match self.hint_after_label {
+                            true => tree_row_placed(style, HintPlacement::Follow, None, &theme),
+                            false => tree_row_hint_at_end(style, &theme),
+                        }
                     }
                 }
                 .debug_selector(move || format!("item-row-{index}"))

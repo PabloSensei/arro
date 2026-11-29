@@ -171,6 +171,7 @@ fn the_repository_in_settings_is_selected_and_copied_but_not_changed(cx: &mut Te
     let page: &'static str = Box::leak(
         format!("settings-page-{}", first.to_lowercase().replace(' ', "-")).into_boxed_str(),
     );
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, page);
     assert!(
         on_screen(cx, window, page),
         "the Settings window lists the build tool page"

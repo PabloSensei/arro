@@ -153,12 +153,24 @@ fn the_filter_of_the_run_console_hides_the_lines_without_its_text(cx: &mut TestA
     show_run(cx, window);
     seed(cx, window, &["alpha", "boom", "ALPHA two"]);
     let panel = run_panel(cx);
+    let output = bounds_of(cx, window, "scroll-area-run-console");
 
     click(cx, window, "run-console-filter");
     draw(cx, window);
+    let field = bounds_of(cx, window, "run-console-filter-row");
     assert!(
-        bounds_of(cx, window, "run-console-filter-row").size.height > ui_kit::px(0.),
+        field.size.height > ui_kit::px(0.),
         "the funnel shows the field"
+    );
+    assert!(
+        f32::from(field.center().y - bounds_of(cx, window, "run-console-tab").center().y).abs()
+            <= 1.,
+        "the field stands in the row of the Console tab, not in a row of its own"
+    );
+    assert_eq!(
+        bounds_of(cx, window, "scroll-area-run-console").top(),
+        output.top(),
+        "the field takes no row of its own, so the output starts where it did"
     );
     type_text(cx, window, "alpha");
     assert_eq!(

@@ -838,6 +838,9 @@ pub struct Workspace {
     key_between: std::rc::Rc<std::cell::Cell<bool>>,
     commands: CommandRegistry,
     handlers: HashMap<&'static str, CommandFn>,
+    /// The icon of a row of a menu that runs a command: File > New shows the icon of the
+    /// kind of file the command makes.
+    pub(crate) command_icons: HashMap<&'static str, &'static str>,
     /// The commands whose menu row is grey while they do not apply.
     command_checks: HashMap<&'static str, CommandCheck>,
     tab_listener: Option<TabListener>,
@@ -1231,6 +1234,7 @@ impl Workspace {
             key_between,
             commands: CommandRegistry::new(),
             handlers: HashMap::new(),
+            command_icons: HashMap::new(),
             command_checks: HashMap::new(),
             tab_listener: None,
             recent_source: None,
@@ -3624,6 +3628,21 @@ impl Workspace {
         &self.state_dir
     }
 
+    /// The labels of the path of the active file in the status bar: `Scratches and
+    /// Consoles` and the file name for a scratch file, the folders of the project under
+    /// its name, or the whole path from its disk for a file of no project. A test reads
+    /// them; the status bar draws the same crumbs.
+    pub fn status_path_labels(&self) -> Vec<String> {
+        let Some(tab) = self.active_tab() else {
+            return vec![self.name.to_string()];
+        };
+        let scratches = self.state_dir.join("scratches");
+        crate::chrome::path_crumbs(&self.root, &scratches, &self.name, &tab.path, tab.icon)
+            .into_iter()
+            .map(|crumb| crumb.label)
+            .collect()
+    }
+
     /// The state database of the application, when it opened.
     pub fn store(&self) -> Option<Arc<Store>> {
         self.store.clone()
@@ -4077,7 +4096,11 @@ impl Workspace {
         {
             return;
         }
-        (self.panes[pane].tabs[index].editor.save)(cx);
+        // A file gone from disk closes without its unsaved text written back.
+        let editor = &self.panes[pane].tabs[index].editor;
+        if !(editor.status)(cx).deleted {
+            (editor.save)(cx);
+        }
         let tab = self.drop_tab(pane, index, cx);
         let path = tab.path.clone();
         remember_closed(&mut self.closed, path.clone());
@@ -4199,7 +4222,10 @@ impl Workspace {
             {
                 continue;
             }
-            (self.panes[pane].tabs[index].editor.save)(cx);
+            let editor = &self.panes[pane].tabs[index].editor;
+            if !(editor.status)(cx).deleted {
+                (editor.save)(cx);
+            }
             let tab = self.drop_tab(pane, index, cx);
             remember_closed(&mut self.closed, tab.path.clone());
             self.note_tab_closed(&tab.path, cx);
@@ -5841,6 +5867,12 @@ impl Workspace {
         self.commands
             .register_hidden(id, title, keymap::workspace::CONTEXT);
         self.handlers.insert(id, Rc::new(handler));
+    }
+
+    /// Gives the row of a command in a menu the icon of its kind, such as the icon of the
+    /// file that File > New makes.
+    pub fn set_command_icon(&mut self, id: &'static str, icon: &'static str) {
+        self.command_icons.insert(id, icon);
     }
 
     /// Binds `key`, `ctrl-alt-u` or a chord, to a registered command on top of the keymap.

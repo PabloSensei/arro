@@ -179,7 +179,13 @@ fn the_tree_widens_by_its_divider(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_longest_page_name_has_room_in_the_tree(cx: &mut TestAppContext) {
-    let _window = open_settings(cx, "settings-polish-tree");
+    let window = open_settings(cx, "settings-polish-tree");
+    // The longest name sits in the group of Editor, which is closed until the tree opens it.
+    crate::window_tests_t0517_popups::reveal_settings_row(
+        cx,
+        window,
+        "settings-page-file-and-code-templates",
+    );
     let probe = ui_kit::test_bounds()
         .into_iter()
         .find(|(name, _)| name == "settings-page-title-file-and-code-templates")

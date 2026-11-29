@@ -5,7 +5,7 @@
 
 use ui_kit::gpui;
 use ui_kit::gpui::{
-    Bounds, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
+    Bounds, ClipboardItem, MouseButton, Pixels, Point, ScrollDelta, ScrollEvent, TestAppContext,
     VisualTestContext, WindowHandle, size,
 };
 use ui_kit::metrics::{POPUP_PADDING, SPACE_M, UI_SIZE};
@@ -20,19 +20,22 @@ use crate::window_tests::{
 const TALL: f32 = 1400.;
 const WIDE: f32 = 1100.;
 /// The row the arrows walk to in the test of the low window.
-const COPY_PATH: &str = "Copy Path";
+const PASTE: &str = "Paste";
 /// Half a pixel: the layout rounds the edges of the rows.
 const SLACK: f32 = 0.5;
 
 /// A window of the sample project with its first file open in the editor.
-fn open_sample_file(cx: &mut TestAppContext, name: &str) -> WindowHandle<Workspace> {
+fn open_sample_file(
+    cx: &mut TestAppContext,
+    name: &str,
+) -> (WindowHandle<Workspace>, std::path::PathBuf) {
     let root = sample_project(name);
     let path = root.join("src").join("main.txt");
     let window = open_window(cx, root);
     cx.run_until_parked();
     draw(cx, window);
     open_path(cx, window, &path);
-    window
+    (window, path)
 }
 
 fn resize(cx: &mut TestAppContext, window: WindowHandle<Workspace>, width: f32, height: f32) {
@@ -149,15 +152,17 @@ fn shows(area: Bounds<Pixels>, row: Bounds<Pixels>) -> bool {
 
 #[ui_kit::gpui::test]
 fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppContext) {
-    let window = open_sample_file(cx, "menu-scroll-low");
+    let (window, path) = open_sample_file(cx, "menu-scroll-low");
+    // Paste is a row of a clipboard with text, so Enter on it can be seen in the buffer.
+    cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("pasted\n".to_owned())));
     // The window is tall enough for the whole menu, so its height is the menu's own.
     resize(cx, window, WIDE, TALL);
     right_click_text(cx, window, 0, 2);
     let labels = labels(cx, window);
     let whole = frame_of(cx, window).size.height;
     assert!(
-        whole > px(400.),
-        "the menu of the sample file is taller than a low window"
+        whole > px(120.),
+        "the menu of the sample file has rows to scroll"
     );
     press(cx, window, "escape");
 
@@ -180,8 +185,8 @@ fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppCon
     );
     let last = labels.len() - 1;
     assert_eq!(
-        labels[last], "Ask AI...",
-        "the sample menu ends with its disabled row"
+        labels[last], "Compare with Clipboard",
+        "the sample menu ends with the compare row"
     );
     let area = rows_area(frame);
     assert!(
@@ -208,12 +213,12 @@ fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppCon
         shows(area, row_at(cx, window, 0)),
         "Home shows the first row"
     );
-    // A separator and the disabled Ask AI come after Local History, the last row that runs.
-    let runs = last - 2;
+    // The last row of the sample menu is Compare with Clipboard, which runs.
+    let runs = last;
     key(cx, window, "end");
     assert_eq!(
-        labels[runs], "Local History",
-        "the last row that runs is Local History"
+        labels[runs], "Compare with Clipboard",
+        "the last row that runs is Compare with Clipboard"
     );
     assert_eq!(
         highlighted(cx, window),
@@ -225,12 +230,12 @@ fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppCon
         "End shows the last row that runs"
     );
 
-    // The arrows walk down to Copy Path, and every row they stop on shows; Enter runs it.
+    // The arrows walk down to Paste, and every row they stop on shows; Enter runs it.
     key(cx, window, "home");
     let target = labels
         .iter()
-        .position(|label| label == COPY_PATH)
-        .expect("the sample menu has Copy Path");
+        .position(|label| label == PASTE)
+        .expect("the sample menu has Paste");
     for _ in 0..labels.len() {
         if highlighted(cx, window) == Some(target) {
             break;
@@ -243,16 +248,12 @@ fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppCon
             labels[now]
         );
     }
-    assert_eq!(
-        highlighted(cx, window),
-        Some(target),
-        "Down reaches Copy Path"
-    );
+    assert_eq!(highlighted(cx, window), Some(target), "Down reaches Paste");
     key(cx, window, "enter");
-    let clipboard = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    let view = crate::window_tests::editor_of(cx, window, &path);
     assert!(
-        clipboard.is_some_and(|text| text.ends_with("main.txt")),
-        "Enter runs Copy Path, which copies the path of the file"
+        crate::window_tests::buffer_of(cx, &view).contains("pasted"),
+        "Enter runs Paste, which puts the clipboard text into the file"
     );
     assert!(
         window
@@ -264,7 +265,7 @@ fn the_editor_menu_stays_in_a_low_window_and_its_rows_scroll(cx: &mut TestAppCon
 
 #[ui_kit::gpui::test]
 fn the_editor_menu_of_a_tall_window_keeps_its_place_and_does_not_scroll(cx: &mut TestAppContext) {
-    let window = open_sample_file(cx, "menu-scroll-tall");
+    let (window, _path) = open_sample_file(cx, "menu-scroll-tall");
     resize(cx, window, WIDE, TALL);
     let position = right_click_text(cx, window, 0, 2);
     assert_eq!(

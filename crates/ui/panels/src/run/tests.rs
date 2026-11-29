@@ -885,6 +885,35 @@ impl RunPanel {
         }
     }
 
+    /// A finished run of `name` with its lines, for the window tests of the run tabs: the
+    /// tab of the run is in the header and the console is over, without a process.
+    #[cfg(test)]
+    pub(crate) fn seed_run(&mut self, name: &str, lines: &[&str]) {
+        self.title = name.into();
+        self.run_config = Some(name.to_owned());
+        self.seed_console_lines(lines);
+    }
+
+    /// An earlier run of `name` kept as a tab beside the run of the window, for the window
+    /// tests of the tabs: its console is over and no process runs.
+    #[cfg(test)]
+    pub(crate) fn seed_drained_run(&mut self, name: &str) {
+        self.draining.push(DrainingConsole {
+            title: name.into(),
+            console: None,
+            lines: vec![crate::ansi::Line::plain(
+                name,
+                crate::ansi::Style::default(),
+            )],
+            process: None,
+            output: OutputBuffers::default(),
+            config: Some(name.to_owned()),
+            service: ServiceRun::default(),
+            running: false,
+            pinned: false,
+        });
+    }
+
     /// The counter of the search bar of the console.
     #[cfg(test)]
     pub(crate) fn console_search_status(&self) -> String {
@@ -1196,6 +1225,22 @@ impl RunPanel {
                 let _ = runner::save_test_history(&file, &runs);
             })
             .detach();
+    }
+
+    /// Why a finished run has no test, when the output of its build says so. The provider of
+    /// the tests reads the output; the window names the request the run was for.
+    pub(crate) fn no_tests_reason(&self) -> Option<String> {
+        if !self.tests.finished || self.tests.history || self.tests.tree.roots().next().is_some() {
+            return None;
+        }
+        let output: String = self
+            .lines
+            .iter()
+            .map(|line| format!("{}\n", line.text))
+            .collect();
+        let failure = self.test_provider.as_ref()?.start_failure(&output)?;
+        let request = self.tests.request.clone().unwrap_or_default();
+        Some(failure.describe(&request))
     }
 
     /// Called every poll with the console already read.
@@ -1676,12 +1721,15 @@ impl RunPanel {
         });
         let rows = self.tests.rows();
         let empty = rows.is_empty();
-        let hint = if !empty {
+        let hint: Option<SharedString> = if !empty {
             None
         } else if self.tests.finished {
-            Some("No tests ran, see the console")
+            let reason = self
+                .no_tests_reason()
+                .unwrap_or_else(|| "No tests ran, see the console".to_owned());
+            Some(reason.into())
         } else {
-            Some("Starting the tests")
+            Some("Starting the tests".into())
         };
         let left = div()
             .flex()

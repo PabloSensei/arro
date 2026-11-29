@@ -1079,3 +1079,151 @@ async fn a_gradle_test_runs_under_the_debugger() {
     run.stop();
     assert_no_test_jvms();
 }
+
+/// Step Over from the line that starts a MockMvc request returns in the time of the
+/// request itself, not line by line through the classes it loads. The threshold is
+/// generous: the request loads most of Spring and JaCoCo instruments it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs IDE_CORPUS, MAVEN_USER_HOME, the helpers and a Maven cache"]
+async fn step_over_a_long_call_on_petclinic_is_quick() {
+    const STEP_LINE: u32 = 91;
+    const STEP_LIMIT: Duration = Duration::from_secs(30);
+
+    let fixture = fixture();
+    let project = Arc::new(
+        JavaProject::open(fixture.config.clone(), Trust::Trusted).expect("the project opens"),
+    );
+    ready(&project).await;
+    let service = JavaDebugger::new(project.clone(), Handle::current());
+    let jdk = corpus().join("jdk/25");
+    let cache = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("debug-test-cache-step");
+    let env = BuildEnv {
+        jdk: Some(Jdk {
+            home: jdk.clone(),
+            version: "25".into(),
+            feature: 25,
+        }),
+        maven_args: vec![
+            "-o".into(),
+            "-s".into(),
+            fixture.settings.display().to_string(),
+            "-Dspring-javaformat.skip=true".into(),
+            "-Dcheckstyle.skip=true".into(),
+        ],
+        cache_root: Some(cache),
+        helpers: Some(helpers_dir()),
+        ..BuildEnv::default()
+    };
+    let provider = JavaTestProvider::new(env);
+    let model = ProjectModel {
+        root: fixture.root.clone(),
+        tool: "maven".into(),
+        resolved: true,
+        ..ProjectModel::default()
+    };
+    let suite = "org.springframework.samples.petclinic.owner.PetControllerTests";
+    let request = TestRequest {
+        suite: Some(suite.into()),
+        case: Some("initCreationForm".into()),
+        ..TestRequest::default()
+    };
+    let test_file = fixture
+        .root
+        .join("src/test/java/org/springframework/samples/petclinic/owner/PetControllerTests.java");
+
+    let (run, debug) = TestRun::debug_start(&provider, &model, &request).expect("the run starts");
+    let debugger = service
+        .attach_ready(
+            debug.host,
+            debug.port,
+            "PetControllerTests".into(),
+            None,
+            vec![BreakpointSpec {
+                file: test_file.clone(),
+                line: STEP_LINE,
+                ..BreakpointSpec::default()
+            }],
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("the session starts");
+
+    let stopped = wait_for(&debugger, |snapshot| {
+        matches!(snapshot.state, DebugState::Stopped { .. })
+            && snapshot
+                .frames
+                .iter()
+                .any(|frame| frame.source.as_deref() == Some(test_file.as_path()))
+    });
+    assert!(
+        stopped
+            .frames
+            .iter()
+            .any(|frame| frame.source.as_deref() == Some(test_file.as_path())
+                && frame.line == STEP_LINE),
+        "the breakpoint is not at line {STEP_LINE}: {:?}",
+        stopped.frames
+    );
+
+    let frame = stopped
+        .frames
+        .iter()
+        .find(|frame| frame.source.as_deref() == Some(test_file.as_path()))
+        .expect("the frame of the test")
+        .clone();
+    let lines = service
+        .step_over_lines(&frame)
+        .expect("the lines of the method of the test");
+    assert!(
+        lines.contains(&(STEP_LINE + 1)),
+        "line {} is not among the step lines: {lines:?}",
+        STEP_LINE + 1
+    );
+    println!("step over lines: {lines:?}");
+
+    let started = Instant::now();
+    debugger.send(DebugCommand::StepOver {
+        groups: vec![(test_file.clone(), lines)],
+    });
+    let stepped = wait_for(&debugger, |snapshot| {
+        matches!(&snapshot.state, DebugState::Stopped { reason } if reason == "step")
+            && snapshot.frames.iter().any(|frame| {
+                frame.source.as_deref() == Some(test_file.as_path()) && frame.line > STEP_LINE
+            })
+    });
+    let elapsed = started.elapsed();
+    let line = stepped
+        .frames
+        .iter()
+        .find(|frame| frame.source.as_deref() == Some(test_file.as_path()))
+        .map(|frame| frame.line)
+        .unwrap_or(0);
+    println!("step over from line {STEP_LINE} to line {line} took {elapsed:?}");
+    assert!(
+        elapsed < STEP_LIMIT,
+        "Step Over from line {STEP_LINE} to line {line} took {elapsed:?}, over the {STEP_LIMIT:?} limit"
+    );
+    assert!(
+        stepped
+            .breakpoints
+            .iter()
+            .any(|breakpoint| breakpoint.file == test_file && breakpoint.line == STEP_LINE),
+        "the breakpoint of the user stays: {:?}",
+        stepped.breakpoints
+    );
+    assert!(
+        !stepped
+            .breakpoints
+            .iter()
+            .any(|breakpoint| { breakpoint.file == test_file && breakpoint.line == STEP_LINE + 1 }),
+        "the step over lines never reach the window: {:?}",
+        stepped.breakpoints
+    );
+
+    debugger.send(DebugCommand::Disconnect);
+    wait_for(&debugger, |snapshot| {
+        snapshot.state == DebugState::Terminated
+    });
+    run.stop();
+    assert_no_test_jvms();
+}

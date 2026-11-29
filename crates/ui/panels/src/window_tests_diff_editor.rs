@@ -264,6 +264,55 @@ fn the_two_panes_scroll_together(cx: &mut TestAppContext) {
 }
 
 #[ui_kit::gpui::test]
+fn the_right_pane_of_a_new_file_scrolls_though_the_left_one_is_empty(cx: &mut TestAppContext) {
+    let (root, _bare, _git) = repository_with_origin("diff-editor-scroll-new");
+    let mut text = String::new();
+    for line in 0..80 {
+        text.push_str(&format!(
+            "line {line}
+"
+        ));
+    }
+    fs::write(root.join("fresh.txt"), &text).unwrap();
+    let window = open_window(cx, root.clone());
+    cx.run_until_parked();
+    let state = git_state(cx);
+    wait_for(cx, "the repository", |cx| {
+        state.read_with(cx, |state, _| state.repo().is_some())
+    });
+    let path = root.join("fresh.txt");
+    let weak = window.root(cx).unwrap().downgrade();
+    let shown = path.clone();
+    with_window(cx, window, move |window, cx| {
+        DiffView::open(state.clone(), weak, shown, window, cx);
+    });
+    cx.run_until_parked();
+    draw(cx, window);
+    let view = diff_view(cx, window);
+    let right = view.read_with(cx, |view, _| view.right_editor());
+    wait_for(cx, "the text of the new file", |cx| {
+        right.read_with(cx, |view, _| {
+            view.text().is_some_and(|text| text.len() > 100)
+        })
+    });
+    draw(cx, window);
+    let position = bounds_of(cx, window, "diff-pane-right").center();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Lines(gpui::point(0., -10.)),
+        modifiers: gpui::Modifiers::default(),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    draw(cx, window);
+    assert!(
+        right.read_with(cx, |view, _| view.scroll_top()) > 0.,
+        "the wheel scrolls the right pane of a file the left pane does not have"
+    );
+}
+
+#[ui_kit::gpui::test]
 fn completion_of_the_language_works_in_the_right_pane(cx: &mut TestAppContext) {
     use crate::window_tests_lang::{FakeLanguage, open_window_with};
 

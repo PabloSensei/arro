@@ -339,6 +339,7 @@ fn a_shift_click_in_a_settings_value_extends_the_selection(cx: &mut TestAppConte
     let (_, window) = open_sample_window(cx, "field-mouse-settings");
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-terminal");
     click(cx, window, "settings-page-terminal");
     draw(cx, window);
     click(cx, window, "settings-terminal-shell");
@@ -407,6 +408,7 @@ fn a_first_click_on_a_settings_value_starts_editing_and_places_the_caret(cx: &mu
     let (_, window) = open_sample_window(cx, "field-mouse-first-click");
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-terminal");
     click(cx, window, "settings-page-terminal");
     draw(cx, window);
     click(cx, window, "settings-terminal-shell");
@@ -420,6 +422,7 @@ fn a_first_click_on_a_settings_value_starts_editing_and_places_the_caret(cx: &mu
     // A page tab ends the editing; the text stays, since a value is applied as it is typed.
     click(cx, window, "settings-page-keymap");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-terminal");
     click(cx, window, "settings-page-terminal");
     draw(cx, window);
     cx.update(|cx| cx.write_to_clipboard(ui_kit::ClipboardItem::new_string("none".to_owned())));

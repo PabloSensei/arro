@@ -42,7 +42,7 @@ pub use profile::{ProfileOwner, ProfilePlan};
 pub use services::{ServiceGroup, ServiceRun, ServiceState};
 pub use tasks::{BuildTaskProvider, PROVIDER_ID as BUILD_TASK_PROVIDER};
 pub use testing::{
-    FindTests, STOPPED_BY_USER, TestCounts, TestDebug, TestEvent, TestKind, TestListen, TestNode,
-    TestOutcome, TestProfileRun, TestProvider, TestRequest, TestRun, TestSite, TestState, TestTree,
-    TreeNode,
+    DebugStartError, FindTests, STOPPED_BY_USER, StartFailure, TestCounts, TestDebug, TestEvent,
+    TestKind, TestListen, TestNode, TestOutcome, TestProfileRun, TestProvider, TestRequest,
+    TestRun, TestSite, TestState, TestTree, TreeNode,
 };

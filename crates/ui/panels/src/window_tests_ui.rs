@@ -525,15 +525,24 @@ fn search_everywhere_and_the_goto_windows_reach_the_index(cx: &mut TestAppContex
     });
     assert_eq!(active_path(cx, window), Some(sample.clone()));
 
-    // Ctrl+F12 is the structure of the open file; its first row is the class.
+    // Ctrl+F12 is the structure of the open file. The caret is in the method `feed`, so the
+    // structure selects that method, and Enter goes to it.
     press(cx, window, "ctrl-f12");
     draw(cx, window);
     assert!(
         bounds_of(cx, window, "palette").size.height > px(0.),
         "Ctrl+F12 opens the file structure"
     );
+    let selected = crate::window_tests_file_structure_signatures::palette(cx, window).read_with(
+        cx,
+        |popup, _| {
+            let rows = popup.rows_text();
+            rows[popup.selected_row()].0.clone()
+        },
+    );
+    assert_eq!(selected, "feed", "the declaration of the caret is selected");
     press(cx, window, "enter");
-    assert_eq!(view.read_with(cx, |view, _| view.caret()), (0, 6));
+    assert_eq!(view.read_with(cx, |view, _| view.caret()), (5, 11));
 
     // Alt+7 is the Structure tool window.
     press(cx, window, "alt-7");

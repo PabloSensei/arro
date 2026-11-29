@@ -277,6 +277,7 @@ fn the_settings_field_has_a_caret_and_a_selection(cx: &mut TestAppContext) {
     let (_, window) = open_sample_window(cx, "field-settings");
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-terminal");
     click(cx, window, "settings-page-terminal");
     draw(cx, window);
     click(cx, window, "settings-terminal-shell");

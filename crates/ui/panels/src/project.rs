@@ -386,38 +386,55 @@ pub(crate) enum FileNew {
 /// The commands of File > New. Each one creates in the folder of the active file, else
 /// in the selected folder of the tree, else in the project folder.
 pub fn bind_commands(workspace: &mut Workspace, panel: Entity<ProjectPanel>, cx: &mut App) {
-    let class_title = panel
-        .read(cx)
-        .primary_source()
-        .map(|template| template.label.to_owned());
-    let mut rows = Vec::new();
-    if let Some(title) = class_title {
-        rows.push((workspace::NEW_CLASS_COMMAND, title, FileNew::Class));
+    let primary = panel.read(cx).primary_source();
+    // Every row of File > New carries the icon of the kind of file it makes, as IDEA
+    // shows it; a template the application does not offer keeps the icon of a plain one.
+    let icon_of = |label: &str, fallback: &'static str| {
+        panel
+            .read(cx)
+            .templates
+            .iter()
+            .find(|template| template.label == label)
+            .map_or(fallback, |template| template.icon)
+    };
+    let mut rows: Vec<(&'static str, String, &'static str, FileNew)> = Vec::new();
+    if let Some(template) = primary {
+        rows.push((
+            workspace::NEW_CLASS_COMMAND,
+            template.label.to_owned(),
+            template.icon,
+            FileNew::Class,
+        ));
     }
     rows.extend([
         (
             workspace::NEW_FILE_COMMAND,
             "File".to_owned(),
+            icon_of("File", "fileTypes/text"),
             FileNew::File,
         ),
         (
             workspace::NEW_SCRATCH_COMMAND,
             "Scratch File".to_owned(),
+            "general/newFile",
             FileNew::Scratch,
         ),
         (
             workspace::NEW_DIRECTORY_COMMAND,
             "Directory".to_owned(),
+            icon_of("Directory", "nodes/folder"),
             FileNew::Directory,
         ),
         (
             workspace::NEW_PACKAGE_COMMAND,
             "Package".to_owned(),
+            icon_of("Package", "nodes/package"),
             FileNew::Package,
         ),
     ]);
-    for (id, title, what) in rows {
+    for (id, title, icon, what) in rows {
         let panel = panel.clone();
+        workspace.set_command_icon(id, icon);
         workspace.register_hidden_command(id, title, move |_workspace, window, cx| {
             let panel = panel.clone();
             let handle = window.window_handle();

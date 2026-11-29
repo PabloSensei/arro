@@ -237,9 +237,9 @@ fn a_shelf_file_opens_its_head_diff_by_ctrl_d_and_the_preview_colors_it(cx: &mut
     });
     click(cx, window, "shelf-row-0");
     wait_for(cx, "the file of the shelf", |cx| {
-        has_selector(cx, window, "shelf-file-0")
+        has_selector(cx, window, "shelf-file-0-0")
     });
-    click(cx, window, "shelf-file-0");
+    click(cx, window, "shelf-file-0-0");
     wait_for(cx, "the preview of the shelf diff", |cx| {
         panel.read_with(cx, |panel, _| panel.shelf_preview_hunks() == 1)
     });

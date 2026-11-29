@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -377,6 +377,17 @@ fn menu_bar_label(label: &SharedString, index: usize, alt: bool) -> Div {
         .children((!after.is_empty()).then(|| div().child(after.to_owned())))
 }
 
+/// The name the status bar gives the folder of the scratch files, as IDEA names it.
+pub(crate) const SCRATCHES: &str = "Scratches and Consoles";
+
+/// One segment of the path in the status bar: its label, the folder it opens a menu for
+/// (`None` for the file), and the icon of a file.
+pub(crate) struct PathCrumb {
+    pub(crate) label: String,
+    pub(crate) folder: Option<PathBuf>,
+    pub(crate) icon: Option<&'static str>,
+}
+
 /// Folders of `path` under `root`, then the file name.
 fn path_parts(root: &Path, path: &Path) -> Vec<String> {
     let relative = path.strip_prefix(root).unwrap_or(path);
@@ -384,6 +395,79 @@ fn path_parts(root: &Path, path: &Path) -> Vec<String> {
     parts
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect()
+}
+
+/// The parts of a path from its disk, with the disk and its slash as one segment: `E:\`
+/// rather than `E:` and `\`. A path on a system without disks starts with `/`.
+fn absolute_parts(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut disk: Option<String> = None;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                disk = Some(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                let label = match disk.take() {
+                    Some(disk) => format!("{disk}{}", std::path::MAIN_SEPARATOR),
+                    None => std::path::MAIN_SEPARATOR.to_string(),
+                };
+                parts.push(label);
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if parts.is_empty() {
+        parts.extend(path_parts(Path::new(""), path));
+    }
+    parts
+}
+
+/// The crumbs of the path of the active file in the status bar: `Scratches and Consoles`
+/// and the file name for a scratch file, the folders of the project under its name, or the
+/// whole path from its disk for a file that belongs to no project.
+pub(crate) fn path_crumbs(
+    root: &Path,
+    scratches: &Path,
+    name: &str,
+    path: &Path,
+    icon: &'static str,
+) -> Vec<PathCrumb> {
+    let mut crumbs = Vec::new();
+    let (base, parts) = if path.starts_with(scratches) {
+        crumbs.push(PathCrumb {
+            label: SCRATCHES.to_owned(),
+            folder: Some(scratches.to_path_buf()),
+            icon: None,
+        });
+        (scratches.to_path_buf(), path_parts(scratches, path))
+    } else if path.starts_with(root) {
+        crumbs.push(PathCrumb {
+            label: name.to_owned(),
+            folder: Some(root.to_path_buf()),
+            icon: Some("nodes/module"),
+        });
+        (root.to_path_buf(), path_parts(root, path))
+    } else {
+        // A file of no project starts at its disk, and every crumb joins onto the one
+        // before it, so the first folder is the one the disk names.
+        (PathBuf::new(), absolute_parts(path))
+    };
+    let count = parts.len();
+    let mut folder = base;
+    for (index, part) in parts.into_iter().enumerate() {
+        let is_file = index + 1 == count;
+        if !is_file {
+            folder = folder.join(&part);
+        }
+        crumbs.push(PathCrumb {
+            label: part,
+            folder: (!is_file).then(|| folder.clone()),
+            icon: is_file.then_some(icon),
+        });
+    }
+    crumbs
 }
 
 /// One row of the menu a path crumb of the status bar opens.
@@ -1388,9 +1472,9 @@ impl Workspace {
                 .enumerate()
                 .map(|(index, name)| {
                     let weak = weak.clone();
-                    // A temporary configuration reads like a stored one, as in IDEA: only the
-                    // Save row below tells them apart.
-                    MenuEntry::new(name.clone(), move |window, cx| {
+                    // A temporary configuration reads like a stored one, as in IDEA: only its
+                    // faded icon and the Save row below tell them apart.
+                    let entry = MenuEntry::new(name.clone(), move |window, cx| {
                         weak.update(cx, |this, cx| {
                             this.select_run(index, window, cx);
                             if run_on_pick {
@@ -1400,7 +1484,11 @@ impl Workspace {
                         .ok();
                     })
                     .icon("run/run")
-                    .colored_icon()
+                    .colored_icon();
+                    match state.is_temporary(index) {
+                        true => entry.faded_icon(),
+                        false => entry,
+                    }
                 })
                 .collect()
         };
@@ -1561,6 +1649,9 @@ impl Workspace {
         };
         if let (Some(keys), Some(shortcut)) = (self.key_of_key(id), self.shortcut_of_key(id)) {
             entry = entry.shortcut(shortcut).keys(keys);
+        }
+        if let Some(icon) = self.command_icons.get(id) {
+            entry = entry.icon(icon);
         }
         entry
     }
@@ -4047,9 +4138,11 @@ impl Render for TabBarView {
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
+                    let status = (item.editor.status)(cx);
                     (
                         index,
-                        (item.editor.status)(cx).dirty,
+                        status.dirty,
+                        status.deleted,
                         item.pinned,
                         item.title.clone(),
                         item.icon,
@@ -4063,71 +4156,74 @@ impl Render for TabBarView {
             self.shown_dirty = tabs.iter().map(|tab| tab.1).collect();
         }
         let pane = self.pane;
-        let items = tabs.into_iter().map(|(index, dirty, pinned, title, icon)| {
-            let id = tab_id(pane, index);
-            let style = TabStyle {
-                id: ("tab", id).into(),
-                close_id: ("tab-close", id).into(),
-                group: format!("tab-{id}").into(),
-                label: title.clone(),
-                icon,
-                selected: index == active,
-                dirty,
-                pinned,
-            };
-            // The dot of a pinned tab unpins it, the cross of another one closes it.
-            let close = cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.defer_change(window, cx, move |workspace, window, cx| {
-                    if pinned {
-                        workspace.toggle_pin(pane, index, window, cx);
-                    } else {
-                        workspace.close_tab(pane, index, window, cx);
-                    }
+        let items = tabs
+            .into_iter()
+            .map(|(index, dirty, deleted, pinned, title, icon)| {
+                let id = tab_id(pane, index);
+                let style = TabStyle {
+                    id: ("tab", id).into(),
+                    close_id: ("tab-close", id).into(),
+                    group: format!("tab-{id}").into(),
+                    label: title.clone(),
+                    icon,
+                    selected: index == active,
+                    dirty,
+                    deleted,
+                    pinned,
+                };
+                // The dot of a pinned tab unpins it, the cross of another one closes it.
+                let close = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.defer_change(window, cx, move |workspace, window, cx| {
+                        if pinned {
+                            workspace.toggle_pin(pane, index, window, cx);
+                        } else {
+                            workspace.close_tab(pane, index, window, cx);
+                        }
+                    });
                 });
-            });
-            let dragged = DraggedTab { pane, index, title };
-            let select_workspace = self.workspace.clone();
-            let menu_workspace = self.workspace.clone();
-            tab(style, close, &theme)
-                .debug_selector(move || format!("tab-{pane}-{index}"))
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    select_workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.select_tab(pane, index, window, cx)
-                        })
-                        .ok();
-                }))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, window, cx| {
-                        this.defer_change(window, cx, move |workspace, window, cx| {
-                            workspace.close_tab(pane, index, window, cx)
-                        });
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                        menu_workspace
+                let dragged = DraggedTab { pane, index, title };
+                let select_workspace = self.workspace.clone();
+                let menu_workspace = self.workspace.clone();
+                tab(style, close, &theme)
+                    .debug_selector(move || format!("tab-{pane}-{index}"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        select_workspace
                             .update(cx, |workspace, cx| {
-                                workspace.show_tab_menu(pane, index, event.position, cx)
+                                workspace.select_tab(pane, index, window, cx)
                             })
                             .ok();
-                    }),
-                )
-                .on_drag(dragged, |dragged, _, _, cx| {
-                    let title = dragged.title.clone();
-                    cx.new(|_| TabDragPreview(title))
-                })
-                .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(selection))
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                    let from = (dragged.pane, dragged.index);
-                    this.defer_change(window, cx, move |workspace, window, cx| {
-                        workspace.move_tab(from, (pane, index), window, cx)
-                    });
-                }))
-        });
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            this.defer_change(window, cx, move |workspace, window, cx| {
+                                workspace.close_tab(pane, index, window, cx)
+                            });
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            menu_workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.show_tab_menu(pane, index, event.position, cx)
+                                })
+                                .ok();
+                        }),
+                    )
+                    .on_drag(dragged, |dragged, _, _, cx| {
+                        let title = dragged.title.clone();
+                        cx.new(|_| TabDragPreview(title))
+                    })
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(selection))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        let from = (dragged.pane, dragged.index);
+                        this.defer_change(window, cx, move |workspace, window, cx| {
+                            workspace.move_tab(from, (pane, index), window, cx)
+                        });
+                    }))
+            });
         let strip = div()
             .id(("tabs", pane))
             .debug_selector(move || format!("tabs-{pane}"))
@@ -4217,6 +4313,7 @@ impl Render for StatusBarView {
         let (
             name,
             root,
+            state_dir,
             active,
             language_status,
             language_details,
@@ -4239,6 +4336,7 @@ impl Render for StatusBarView {
             (
                 workspace.name.clone(),
                 workspace.root.clone(),
+                workspace.state_dir().to_path_buf(),
                 workspace
                     .active_tab()
                     .map(|tab| (tab.path.clone(), tab.icon)),
@@ -4275,45 +4373,32 @@ impl Render for StatusBarView {
             .flex_1()
             .min_w_0()
             .overflow_hidden();
-        let root_menu = root.clone();
-        path = path.child(
-            crumb(0usize, Some("nodes/module"), name, &theme).on_click(cx.listener(
-                move |this, event: &ClickEvent, _window, cx| {
-                    let folder = root_menu.clone();
-                    let position = event.position();
-                    this.workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.show_folder_menu(folder, position, cx)
-                        })
-                        .ok();
-                },
-            )),
-        );
-        if let Some((file, icon)) = &active {
-            let parts = path_parts(&root, file);
-            let count = parts.len();
-            let mut folder = root.clone();
-            for (index, part) in parts.into_iter().enumerate() {
-                let leading = (index + 1 == count).then_some(*icon);
-                let is_file = index + 1 == count;
-                let mut element = crumb(index + 1, leading, part.clone(), &theme);
-                if !is_file {
-                    folder = folder.join(&part);
-                    let child = folder.clone();
-                    element = element.cursor_pointer().on_click(cx.listener(
-                        move |this, event: &ClickEvent, _window, cx| {
-                            let folder = child.clone();
-                            let position = event.position();
-                            this.workspace
-                                .update(cx, |workspace, cx| {
-                                    workspace.show_folder_menu(folder, position, cx)
-                                })
-                                .ok();
-                        },
-                    ));
-                }
-                path = path.child(crumb_separator(&theme)).child(element);
+        let scratches = state_dir.join("scratches");
+        let crumbs = match &active {
+            Some((file, icon)) => path_crumbs(&root, &scratches, &name, file, icon),
+            // A window without a file names the project alone.
+            None => vec![PathCrumb {
+                label: name.to_string(),
+                folder: Some(root.clone()),
+                icon: Some("nodes/module"),
+            }],
+        };
+        for (index, item) in crumbs.into_iter().enumerate() {
+            let mut element = crumb(index, item.icon, item.label, &theme);
+            if let Some(folder) = item.folder {
+                element = element.cursor_pointer().on_click(cx.listener(
+                    move |this, event: &ClickEvent, _window, cx| {
+                        let folder = folder.clone();
+                        let position = event.position();
+                        this.workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.show_folder_menu(folder, position, cx)
+                            })
+                            .ok();
+                    },
+                ));
             }
+            path = path.child(crumb_separator(&theme)).child(element);
         }
         // The declarations around the caret close the path, each with the icon of its kind.
         // A click puts the caret on the declaration.

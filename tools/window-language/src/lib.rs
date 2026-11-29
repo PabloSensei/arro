@@ -1115,6 +1115,12 @@ pub fn scratch_file_type() -> (&'static str, &'static str) {
     ("java", "Java")
 }
 
+/// The opening text of a scratch file of the language of the application, for the window
+/// tests of neutral crates that must not name it.
+pub fn scratch_text(path: &Path) -> Option<String> {
+    java_lang::scratch_text(path)
+}
+
 pub fn templates_for(path: &Path) -> Option<&'static TemplateLanguage> {
     java_lang::templates_for(path)
 }

@@ -1,13 +1,13 @@
-//! T-0429: the hint of a row of a list of places stands at the right edge, so that the
-//! lines of one list make a column, and the label of a row is cut before it reaches the
-//! hint. A group keeps its hint right after the label, as it names the detail of a node.
+//! T-0511: the line of a problem stands right after its message, as IDEA writes
+//! `Typo: In word 'Dynex' :49`, and a long message is cut before it. A group keeps its hint
+//! right after the label, as it names the detail of a node.
 //!
 //! `cargo test -p panels window_tests_items_hint`
 
 use lang_api::Severity;
 use ui_kit::gpui;
 use ui_kit::gpui::{TestAppContext, WindowHandle};
-use ui_kit::metrics::{ROW_PADDING_X, SPACE_M};
+use ui_kit::metrics::{ROW_PADDING_X, SPACE_M, SPACE_XL};
 use ui_kit::px;
 use workspace::{PROBLEMS_TOOL, Workspace};
 
@@ -33,11 +33,11 @@ fn problem(line: usize, message: &str) -> Problem {
     }
 }
 
-/// The right edge of a hint stands on the right edge of the row, less its padding, and the
-/// two rows of different labels keep one column.
+/// The line of every problem starts one gap after its message, and none of them stands in
+/// a column at the right edge of the row.
 #[ui_kit::gpui::test]
-fn the_hint_of_every_row_ends_on_the_right_edge_of_the_row(cx: &mut TestAppContext) {
-    let (root, window) = open_sample_window(cx, "items-hint-column");
+fn the_line_of_every_problem_follows_its_message(cx: &mut TestAppContext) {
+    let (root, window) = open_sample_window(cx, "items-hint-follow");
     let main = root.join("src").join("main.txt");
     open_path(cx, window, &main);
     let problems = cx.update(|cx| cx.global::<ActiveProblems>().0.clone());
@@ -50,35 +50,48 @@ fn the_hint_of_every_row_ends_on_the_right_edge_of_the_row(cx: &mut TestAppConte
     });
     show_problems(cx, window);
 
-    let short_row = bounds_of(cx, window, "item-row-0");
-    let long_row = bounds_of(cx, window, "item-row-1");
-    let short_hint = bounds_of(cx, window, "item-0-hint");
-    let long_hint = bounds_of(cx, window, "item-1-hint");
+    let rows = [
+        bounds_of(cx, window, "item-row-0"),
+        bounds_of(cx, window, "item-row-1"),
+    ];
+    let labels = [
+        bounds_of(cx, window, "item-0-label"),
+        bounds_of(cx, window, "item-1-label"),
+    ];
+    let hints = [
+        bounds_of(cx, window, "item-0-hint"),
+        bounds_of(cx, window, "item-1-hint"),
+    ];
 
-    let padding = f32::from(short_row.right() - short_hint.right());
-    assert!(
-        (padding - ROW_PADDING_X).abs() < 0.01,
-        "the hint of a row ends {padding} px before the row, and the row keeps {ROW_PADDING_X} px of padding"
-    );
+    for ((row, label), hint) in rows.iter().zip(&labels).zip(&hints) {
+        let gap = f32::from(hint.left() - label.right());
+        assert!(
+            (gap - SPACE_M).abs() < 0.01,
+            "the line starts {gap} px after its message, and the row gives {SPACE_M} px"
+        );
+        assert!(
+            hint.right() <= row.right(),
+            "no line leaves its row: {hint:?} in {row:?}"
+        );
+        assert!(
+            hint.right() < row.right() - px(ROW_PADDING_X + SPACE_XL),
+            "the line follows the text rather than standing at the right edge: {hint:?} in {row:?}"
+        );
+    }
     assert_eq!(
-        short_hint.right(),
-        long_hint.right(),
-        "the hints of two rows make one column at the right edge"
-    );
-    assert_eq!(
-        long_hint.size.width, short_hint.size.width,
-        "the hint is short enough to keep its whole text"
+        hints[1].size.width, hints[0].size.width,
+        "the line is short enough to keep its whole text"
     );
     assert!(
-        short_hint.right() <= short_row.right() && long_hint.right() <= long_row.right(),
-        "no hint leaves its row: {short_hint:?} in {short_row:?} and {long_hint:?} in {long_row:?}"
+        hints[0].left() != hints[1].left(),
+        "the lines follow their messages rather than making one column at the right edge"
     );
 }
 
-/// A label longer than the room left by the hint is cut, and the hint keeps its whole text
-/// and its column.
+/// A message longer than the room left in the row is cut, and the line keeps its whole
+/// text right after it.
 #[ui_kit::gpui::test]
-fn a_long_label_is_cut_before_the_hint(cx: &mut TestAppContext) {
+fn a_long_message_is_cut_before_its_line(cx: &mut TestAppContext) {
     let (root, window) = open_sample_window(cx, "items-hint-cut");
     let main = root.join("src").join("main.txt");
     open_path(cx, window, &main);
@@ -100,24 +113,23 @@ fn a_long_label_is_cut_before_the_hint(cx: &mut TestAppContext) {
 
     assert!(
         label.right() <= hint.left(),
-        "the label stops before the hint: {label:?} and {hint:?}"
+        "the message stops before its line: {label:?} and {hint:?}"
     );
     assert!(
         (f32::from(hint.left() - label.right()) - SPACE_M).abs() < 0.01,
-        "the hint starts one gap after the label"
+        "the line starts one gap after the cut message"
     );
     assert!(
         label.size.width < row.size.width,
-        "the label of the long message does not take the whole row: {label:?} in {row:?}"
+        "the message of the long row does not take the whole row: {label:?} in {row:?}"
     );
     assert_eq!(
         hint.size.width, short_hint.size.width,
-        "the hint of the long row keeps its whole text"
+        "the line of the long row keeps its whole text"
     );
-    assert_eq!(
-        hint.right(),
-        row.right() - px(ROW_PADDING_X),
-        "the hint of the long row still ends on the right edge"
+    assert!(
+        hint.right() <= row.right() - px(ROW_PADDING_X),
+        "the line of the long row stays inside its row: {hint:?} in {row:?}"
     );
 }
 

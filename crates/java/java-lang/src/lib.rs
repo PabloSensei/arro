@@ -46,7 +46,7 @@ pub use database::DatabaseSupport;
 pub use debug::{DebugExtension, DebugSession, JavaDebugger, ResolvedMain};
 pub use doc::documentation_comments;
 pub use environment::{JavaEnvironment, project_environment};
-pub use file_templates::file_templates;
+pub use file_templates::{file_templates, scratch_text};
 pub use jshell::JShellSupport;
 pub use newproject::{NewProjectOptions, project_generators};
 
@@ -299,6 +299,9 @@ pub fn new_project_files(kind: &str, name: &str) -> Vec<(String, String)> {
     files.push(source);
     files
 }
+
+#[cfg(test)]
+mod scratch_tests;
 
 #[cfg(test)]
 mod tests {

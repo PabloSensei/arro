@@ -110,6 +110,8 @@ pub struct EditorStatus {
     /// A `.editorconfig` file named the indentation.
     pub indent_editorconfig: bool,
     pub dirty: bool,
+    /// The file is gone from disk while the tab keeps its text.
+    pub deleted: bool,
     /// `Overwrite` while the editor replaces the character under the caret; empty otherwise,
     /// and then the status bar shows nothing.
     pub insert: String,

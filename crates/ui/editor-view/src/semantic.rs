@@ -388,21 +388,19 @@ pub(crate) struct Completion {
     pub explicit: bool,
 }
 
-/// One completion row: the label split into the text on the left and the type on the
-/// right, with the class that declares it.
+/// One completion row: the label split into the name with its parameters on the left and
+/// the type of the result on the right, as IDEA shows them. The name is plain; only the
+/// letters the typed prefix matches stand out.
 pub(crate) struct CompletionRow {
     pub left: String,
     pub right: Option<String>,
-    pub owner: Option<String>,
-    /// A member of the type of the expression: the list draws its name bold.
-    pub bold: bool,
     /// The entry is out of use: the row strikes its name through.
     pub deprecated: bool,
 }
 
 impl Completion {
     #[cfg(test)]
-    fn new(
+    pub(crate) fn new(
         start: usize,
         entries: Vec<CompletionEntry>,
         complete: bool,
@@ -524,7 +522,7 @@ impl Completion {
     pub fn label(&self, row: usize) -> CompletionRow {
         let index = self.shown[row];
         let entry = &self.entries[index];
-        let (left, right, owner) = completion_parts_with_label_details(
+        let (left, right, _) = completion_parts_with_label_details(
             &entry.label,
             entry.detail.as_deref(),
             entry.label_details.as_ref(),
@@ -532,8 +530,6 @@ impl Completion {
         CompletionRow {
             left,
             right,
-            owner,
-            bold: self.groups.get(index) == Some(&MEMBER_OF_EXPRESSION),
             deprecated: entry.deprecated,
         }
     }
@@ -589,6 +585,12 @@ impl Completion {
     /// The rows on screen, at most [`MAX_SHOWN`], from the row the list was scrolled to.
     pub fn window(&self) -> Range<usize> {
         self.scroll..(self.scroll + MAX_SHOWN).min(self.shown.len())
+    }
+
+    /// The first row of the part of the list on screen: the thumb of the bar and the rows
+    /// the wheel shows follow it.
+    pub fn scroll_row(&self) -> usize {
+        self.scroll
     }
 
     /// Rows the list can scroll by: zero when every entry fits on screen.
@@ -1318,7 +1320,29 @@ fn order_entries(
                 .then_with(|| a.cmp(b))
         },
     );
-    shown.into_iter().map(|(_, _, _, index)| index).collect()
+    group_overloads(shown, keys)
+}
+
+/// The rows of a sorted list with the overloads of one name together: a server lists the
+/// ten `println`s apart (`println()`, every `print`, every `printf`, then the other
+/// `println`s), and IDEA puts a method next to its own overloads. The first row of a name
+/// keeps its place and the order of the names stays, so a long list does not jump.
+fn group_overloads(shown: Vec<(u8, u8, u8, usize)>, keys: &[String]) -> Vec<usize> {
+    // The number of the group of every name, in order of first appearance, and the rows
+    // of each group in the order the sort gave them.
+    let mut first: HashMap<&str, usize> = HashMap::new();
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    for (_, _, _, index) in shown {
+        let key = keys[index].as_str();
+        match first.get(key) {
+            Some(group) => rows[*group].push(index),
+            None => {
+                first.insert(key, rows.len());
+                rows.push(vec![index]);
+            }
+        }
+    }
+    rows.into_iter().flatten().collect()
 }
 
 /// A completion label in the three parts of the list: the name and parameters, the type
@@ -1636,8 +1660,8 @@ fn trimmed_range(text: &str, start: usize, end: usize, base: usize) -> Range<usi
     base + start + leading..base + start + trailing
 }
 
-/// The lines of the documentation the list shows under its rows. The list keeps a few
-/// of them, as IDEA does: the popup stays a list and never takes the screen.
+/// The lines of the documentation the list shows beside its rows. The window keeps a few
+/// of them, as IDEA does: the text never takes the screen.
 pub(crate) const COMPLETION_DOC_LINES: usize = 8;
 
 /// The documentation of the selected completion entry, loaded after the list is shown.
@@ -1707,7 +1731,7 @@ pub(crate) struct CompletionDocRow {
     pub code: bool,
 }
 
-/// The lines of the documentation that stand under the rows: at most
+/// The lines of the documentation that stand beside the rows: at most
 /// [`COMPLETION_DOC_LINES`]. The markdown the server sends becomes plain lines, so the
 /// backticks, the bullets and the quote marks do not reach the screen.
 pub(crate) fn completion_doc_rows(doc: &CompletionDoc) -> Vec<CompletionDocRow> {
@@ -1799,7 +1823,13 @@ fn push_doc_block(block: DocBlock, code: bool, rows: &mut Vec<CompletionDocRow>)
             }
         }
         DocBlock::Code { text, .. } => {
-            for line in text.lines() {
+            // A fenced block of the answer often ends with a newline of its own: the
+            // empty line it leaves would paint a grey strip under the code.
+            let mut lines: Vec<&str> = text.lines().collect();
+            while lines.last().is_some_and(|line| line.trim().is_empty()) {
+                lines.pop();
+            }
+            for line in lines {
                 rows.push(CompletionDocRow {
                     runs: vec![DocRun {
                         code: true,
@@ -1938,12 +1968,6 @@ fn push_doc_runs(
             }),
         }
     }
-}
-
-/// How many lines the documentation takes under the rows, which is the height the list
-/// adds for it.
-pub(crate) fn completion_doc_line_count(doc: &CompletionDoc) -> usize {
-    doc.rows.len()
 }
 
 /// Ctrl+B with more than one target: the places to pick from.
@@ -5111,28 +5135,6 @@ mod tests {
             "getCity()",
             "a frequent root method does not pass a member of the expression"
         );
-    }
-
-    #[test]
-    fn only_the_members_of_the_expression_type_are_bold() {
-        let completion = members_of_an_expression("");
-        let rows: Vec<(String, bool)> = (0..completion.shown.len())
-            .map(|row| {
-                let label = completion.label(row);
-                (label.left, label.bold)
-            })
-            .collect();
-        let bold = |name: &str| {
-            rows.iter()
-                .find(|(left, _)| left == name)
-                .map(|(_, bold)| *bold)
-                .unwrap_or_else(|| panic!("no row {name}: {rows:?}"))
-        };
-        assert!(bold("getCity()"), "a member of Owner is bold");
-        assert!(bold("getPets()"), "a member of Owner is bold");
-        assert!(!bold("getId()"), "a member of a superclass is not bold");
-        assert!(!bold("wait()"), "a member of Object is not bold");
-        assert!(!bold("notify()"), "a member of Object is not bold");
     }
 
     #[test]

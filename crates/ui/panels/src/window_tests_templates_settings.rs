@@ -139,6 +139,7 @@ pub(crate) fn open_page(
 ) {
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, page);
     click(cx, window, page);
     draw(cx, window);
 }

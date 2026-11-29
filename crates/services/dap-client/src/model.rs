@@ -43,12 +43,31 @@ pub struct Frame {
     pub column: u32,
 }
 
-/// A group of variables of one frame.
+/// A group of variables of one frame. `hint` is the `presentationHint` the adapter gave
+/// the group, such as `locals` or `arguments`; it is empty when the adapter gave none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub name: String,
     pub reference: i64,
     pub expensive: bool,
+    pub hint: String,
+}
+
+/// How the adapter presents a variable: its `kind` (`property`, `method`, `data`, ...) and
+/// its `attributes` (`static`, `constant`, ...). Both are empty when the adapter sent none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VariableHint {
+    pub kind: String,
+    pub attributes: Vec<String>,
+}
+
+impl VariableHint {
+    /// Whether the adapter marks the variable as static.
+    pub fn is_static(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|attribute| attribute == "static")
+    }
 }
 
 /// One variable or watch result. `reference` is the handle its children are asked with,
@@ -61,6 +80,8 @@ pub struct Variable {
     pub type_name: String,
     pub reference: i64,
     pub evaluate_name: Option<String>,
+    /// The `presentationHint` of the variable, empty when the adapter sent none.
+    pub hint: VariableHint,
 }
 
 /// One watch expression and its last value.
@@ -343,6 +364,18 @@ pub enum Command {
     Continue,
     Pause,
     Next,
+    /// Steps over the current line by running to the first of the given lines the
+    /// program reaches, as the language names them, for the frames of the step and its
+    /// callers. The lines are breakpoints of the session only: they never reach the
+    /// window, and a stop of the stepping thread at its own depth reads as a step. A stop
+    /// of another thread on one of them, or a stop of the stepping thread in a deeper
+    /// frame, is no end of the step: that thread goes on and the window sees nothing,
+    /// unless a breakpoint of the user stands on that line, and then the stop is the
+    /// window's. An adapter whose own step runs the whole program interpreted is much
+    /// slower there.
+    StepOver {
+        groups: Vec<(PathBuf, Vec<u32>)>,
+    },
     StepIn,
     /// Steps into a call without the filters of the adapter: library code too.
     ForceStepIn,

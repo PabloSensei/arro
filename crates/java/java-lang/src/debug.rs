@@ -34,6 +34,9 @@ const PORT_LIMIT: Duration = Duration::from_secs(60);
 const ATTACH_LIMIT: Duration = Duration::from_secs(300);
 /// Between two attempts to reach the port of a debuggee in another process.
 const ATTACH_POLL: Duration = Duration::from_millis(100);
+/// How many lines of a method a step over may turn into breakpoints. A larger method
+/// gets the step of the adapter instead.
+const MAX_STEP_OVER_LINES: usize = 400;
 
 /// The requests the debug plugin adds to the language server, kept here so that the
 /// neutral client never learns them.
@@ -719,6 +722,41 @@ impl DebugService for JavaDebugger {
         Some(format!("System.identityHashCode({evaluate_name})"))
     }
 
+    /// The lines of the body of the method of `frame`. A step over of the adapter makes
+    /// the whole VM interpret every bytecode of the call it steps through; running to
+    /// these lines as breakpoints keeps the call compiled and takes its own time.
+    fn step_over_lines(&self, frame: &dap_client::Frame) -> Option<Vec<u32>> {
+        let path = frame.source.as_deref()?;
+        if frame.line == 0 || path.to_string_lossy().starts_with("jdt://") {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let offset = line_start(&text, frame.line as usize)?;
+        let body = java_syntax::method_body_at(&text, offset)?;
+        let first = line_number(&text, body.start);
+        let last = line_number(&text, body.end);
+        let mut lines = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let number = index as u32 + 1;
+            if number <= first || number >= last || number == frame.line {
+                continue;
+            }
+            let code = line.trim();
+            // A line without code moves the breakpoint, possibly past the method.
+            if code.is_empty()
+                || code.starts_with("//")
+                || code.starts_with("/*")
+                || code.starts_with('*')
+                || code == "{"
+                || code == "}"
+            {
+                continue;
+            }
+            lines.push(number);
+        }
+        (!lines.is_empty() && lines.len() <= MAX_STEP_OVER_LINES).then_some(lines)
+    }
+
     fn reload_classes(
         &self,
         debugger: Debugger,
@@ -732,6 +770,32 @@ impl DebugService for JavaDebugger {
         });
         true
     }
+}
+
+/// The byte where `line` starts, from one.
+fn line_start(text: &str, line: usize) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    if line == 1 {
+        return Some(0);
+    }
+    let mut current = 1;
+    for (offset, ch) in text.char_indices() {
+        if ch == '\n' {
+            current += 1;
+            if current == line {
+                return Some(offset + 1);
+            }
+        }
+    }
+    None
+}
+
+/// The line of `offset`, from one.
+fn line_number(text: &str, offset: usize) -> u32 {
+    let offset = offset.min(text.len());
+    text[..offset].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1
 }
 
 #[allow(clippy::too_many_arguments)]

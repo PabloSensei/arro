@@ -17,6 +17,9 @@ pub struct TabStyle {
     pub icon: &'static str,
     pub selected: bool,
     pub dirty: bool,
+    /// The file of the tab is gone from disk while the tab keeps its text: the label shows in
+    /// the error colour.
+    pub deleted: bool,
     /// A pinned tab shows a dot instead of the close button; the dot unpins it.
     pub pinned: bool,
 }
@@ -34,6 +37,7 @@ pub fn tab(
         icon: icon_name,
         selected,
         dirty,
+        deleted,
         pinned,
     } = style;
     let (hover, pressed) = (theme.hover, theme.pressed);
@@ -44,6 +48,8 @@ pub fn tab(
     };
     #[cfg(any(test, feature = "test-support"))]
     let (name, shown_label) = (id.to_string(), Some(label.clone()));
+    #[cfg(any(test, feature = "test-support"))]
+    let close_name = close_id.to_string();
     let tab = div()
         .id(id)
         .group(group.clone())
@@ -68,15 +74,17 @@ pub fn tab(
         .child(icon(icon_name, theme))
         .child(
             div()
-                .text_color(if selected {
+                .text_color(if deleted {
+                    theme.error
+                } else if selected {
                     theme.text
                 } else {
                     theme.text_muted
                 })
                 .child(label),
         )
-        .child(
-            div()
+        .child({
+            let close = div()
                 .id(close_id)
                 .ml(px(-SPACE_XS))
                 .size(px(16.))
@@ -106,8 +114,11 @@ pub fn tab(
                         .into_any_element()
                 } else {
                     icon_sized("general/closeSmall", 14., theme).into_any_element()
-                }),
-        );
+                });
+            #[cfg(any(test, feature = "test-support"))]
+            let close = close.debug_selector(move || close_name.clone());
+            close
+        });
     #[cfg(any(test, feature = "test-support"))]
     let tab = tab.child(crate::bounds_probe(name, shown_label));
     tab
@@ -138,6 +149,9 @@ pub enum HintPlacement {
     /// Right after the label, and cut first when the row is narrow: the label keeps its
     /// width, and the hint takes what is left, as the type of a column does.
     Cut,
+    /// Right after the label, and the label is cut when the row is narrow: the hint stays
+    /// right after the text, as IDEA lists the line of a problem.
+    Follow,
     /// At the right edge of the row, as IDEA lists the line of a place.
     End,
 }
@@ -202,6 +216,9 @@ fn tree_row_with(
         HintPlacement::AfterLabel | HintPlacement::Cut => name_part,
         // The label yields the room to the hint and is cut rather than pushing it away.
         HintPlacement::End => name_part.flex_1().min_w_0().truncate(),
+        // The label takes only the room its text needs and is cut when the row is narrow,
+        // so the hint stands right after the text and keeps its own width.
+        HintPlacement::Follow => name_part.min_w_0().truncate().flex_shrink(1.),
     };
     let hint_part = row.hint.map(|hint| {
         let part = div()
@@ -209,7 +226,7 @@ fn tree_row_with(
             .text_color(theme.text_secondary)
             .debug_selector(move || format!("{hint_id}-hint"));
         let part = match placement {
-            HintPlacement::AfterLabel => part.flex_none(),
+            HintPlacement::AfterLabel | HintPlacement::Follow => part.flex_none(),
             HintPlacement::Cut => part.flex_1().min_w_0().truncate(),
             HintPlacement::End => part
                 .flex_none()

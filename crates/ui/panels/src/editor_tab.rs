@@ -151,6 +151,7 @@ fn status_of(view: &EditorView) -> EditorStatus {
         indent_size,
         indent_editorconfig: from_editorconfig,
         dirty: view.is_dirty(),
+        deleted: view.deleted_on_disk(),
         // The status bar names the mode only while Insert replaces the character under the caret.
         insert: if view.overwrite() {
             "Overwrite".into()
@@ -1125,6 +1126,19 @@ fn open(
             reports
                 .update(cx, |workspace, cx| {
                     workspace.show_status_message(message, cx)
+                })
+                .ok();
+        }
+        EditorEvent::Deleted => {
+            // The file is gone and the tab closes without a save, in every group that shows it.
+            let path = view.read(cx).path().to_path_buf();
+            handle
+                .update(cx, |_, window, cx| {
+                    reports
+                        .update(cx, |workspace, cx| {
+                            workspace.discard_tabs_under(&path, window, cx)
+                        })
+                        .ok();
                 })
                 .ok();
         }

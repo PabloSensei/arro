@@ -65,6 +65,9 @@ pub struct MenuEntry {
     /// Debug and the coloured Coverage icon of IDEA. An icon of a monochrome set looks the
     /// same either way.
     pub colored_icon: bool,
+    /// The icon is drawn see-through, as IDEA draws the one of a temporary run
+    /// configuration: the row itself reads as a stored one.
+    pub faded_icon: bool,
     pub on_click: Option<MenuAction>,
     pub submenu: Vec<MenuEntry>,
     /// The command or action this row runs, for checks. It is not shown.
@@ -89,6 +92,7 @@ impl MenuEntry {
             keys: None,
             icon: None,
             colored_icon: false,
+            faded_icon: false,
             on_click: Some(Rc::new(on_click)),
             submenu: Vec::new(),
             id: None,
@@ -137,6 +141,13 @@ impl MenuEntry {
         self
     }
 
+    /// Draws the icon see-through, as the one of a temporary run configuration: IDEA keeps
+    /// the text of the row and fades the icon alone.
+    pub fn faded_icon(mut self) -> Self {
+        self.faded_icon = true;
+        self
+    }
+
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
         self.id = Some(id.into());
         self
@@ -173,6 +184,7 @@ impl MenuEntry {
             keys: None,
             icon: None,
             colored_icon: false,
+            faded_icon: false,
             on_click: None,
             submenu: Vec::new(),
             id: None,
@@ -597,6 +609,10 @@ impl MenuGeometry {
 /// Space a submenu keeps between itself and the window edge.
 const SUBMENU_MARGIN: Pixels = px(SPACE_M);
 
+/// The opacity of an icon of a temporary run configuration, as IDEA fades it beside the
+/// text of the row.
+const FADED_ICON: f32 = 0.55;
+
 /// Where a submenu opens from its row: to the right while it fits, otherwise to the
 /// left of the row, and shifted up when it would leave the window.
 pub fn submenu_position(
@@ -805,9 +821,13 @@ fn menu_level(
                         })
                         .children(entry.icon.map(|name| {
                             let image = icon(name, theme);
-                            match entry.colored_icon {
+                            let image = match entry.colored_icon {
                                 true => image,
                                 false => image.grayscale(true),
+                            };
+                            match entry.faded_icon {
+                                true => image.opacity(FADED_ICON),
+                                false => image,
                             }
                         })),
                 )
@@ -1284,6 +1304,20 @@ mod menu_tests {
         assert!(
             colored.colored_icon,
             "the green triangle of Run is drawn as the file paints it"
+        );
+    }
+
+    #[test]
+    fn a_faded_icon_is_drawn_see_through() {
+        let plain = action("PetClinic").icon("run/run");
+        assert!(
+            !plain.faded_icon && !plain.muted,
+            "a stored configuration keeps a solid icon and its own text"
+        );
+        let temporary = action("PetClinic").icon("run/run").faded_icon();
+        assert!(
+            temporary.faded_icon && !temporary.muted,
+            "a temporary configuration fades its icon alone, the text stays as it is"
         );
     }
 

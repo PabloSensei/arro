@@ -36,6 +36,7 @@ mod database_console;
 pub mod database_data;
 pub mod database_panel;
 mod debug;
+mod debug_values;
 mod diagram;
 mod diagram_canvas;
 mod diagram_layout;
@@ -801,7 +802,7 @@ pub use start::{
 pub use tree_ops::{Creates, FileTemplate};
 pub use trust::{LanguageStart, ProjectTrust, ServerTrust};
 pub use usages::{ActiveUsages, UsagesHub};
-pub use window_popups::{ScratchFileType, ScratchFileTypes};
+pub use window_popups::{ScratchFileType, ScratchFileTypes, ScratchText};
 
 /// Names the build tools of the language for the pages and the search of Settings.
 pub fn set_build_tool_names(first: impl Into<String>, second: impl Into<String>) {
@@ -860,6 +861,7 @@ pub fn run(
         OpenRequests::default(),
         languages,
         scratch,
+        |_| None,
         search,
         project,
         server,
@@ -883,6 +885,7 @@ pub fn run_with_setup(
     requests: OpenRequests,
     languages: Languages,
     scratch: ScratchFileTypes,
+    scratch_text: fn(&std::path::Path) -> Option<String>,
     search: SearchSetup,
     project: ProjectSetup,
     server: Option<LanguageServer>,
@@ -911,6 +914,7 @@ pub fn run_with_setup(
         cx.set_global(claude);
         cx.set_global(languages);
         cx.set_global(scratch);
+        cx.set_global(ScratchText(scratch_text));
         cx.set_global(editor_view::CodeStyleLanguages(code_style_language));
         cx.set_global(cache);
         cx.set_global(templates.initial());
@@ -2191,6 +2195,12 @@ fn disk_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context<Wo
                 }
             }
             FsChange::Created(path) | FsChange::Removed(path) => {
+                // A view of the file reads it again: a file gone from disk closes its tab, and a
+                // file that came back leaves the deleted state.
+                let view = workspace.view_of(path);
+                if let Some(view) = view.and_then(|view| view.downcast::<EditorView>().ok()) {
+                    view.update(cx, |view, cx| view.reload(cx));
+                }
                 if let Some(parent) = path.parent() {
                     folders.push(parent.to_path_buf());
                 }
@@ -2614,6 +2624,8 @@ mod window_tests_real_extract_method;
 #[cfg(test)]
 mod window_tests_run_config_look;
 #[cfg(test)]
+mod window_tests_run_idea_window;
+#[cfg(test)]
 mod window_tests_run_list;
 #[cfg(test)]
 mod window_tests_start_fields;
@@ -2654,7 +2666,13 @@ mod window_tests_test_window_idea;
 mod window_tests_t0508_polish;
 
 #[cfg(test)]
+mod window_tests_unsaved_changes;
+
+#[cfg(test)]
 mod window_tests_status_line;
+
+#[cfg(test)]
+mod window_tests_t0515_polish;
 
 #[cfg(test)]
 mod window_tests_tree_code_menu;
@@ -2664,3 +2682,24 @@ mod window_tests_gutter_run_column;
 
 #[cfg(test)]
 mod window_tests_row_height;
+
+#[cfg(test)]
+mod window_tests_deleted_file;
+
+#[cfg(test)]
+mod window_tests_debug_start_failure;
+
+#[cfg(test)]
+mod window_tests_shelf_idea;
+
+#[cfg(test)]
+mod window_tests_debug_values;
+
+#[cfg(test)]
+mod window_tests_t0517_popups;
+
+#[cfg(test)]
+mod window_tests_shelf_code_font;
+
+#[cfg(test)]
+mod window_tests_editor_menu_idea;

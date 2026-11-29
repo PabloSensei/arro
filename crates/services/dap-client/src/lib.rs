@@ -16,8 +16,8 @@ pub use model::{
     Breakpoint, BreakpointKind, BreakpointSpec, Capabilities, Command, ConsoleLine, DataAccessType,
     DataBreakpointSpec, DebugState, Debugger, Evaluation, ExceptionFilter, Frame,
     FunctionBreakpointSpec, IdentityAnswer, OutputLine, ReloadOutcome, Scope, Snapshot, StepTarget,
-    Thread, TypeRenderer, Variable, VariableError, WatchValue, children_expression, line_of,
-    object_expression, source_path, stack_trace_text,
+    Thread, TypeRenderer, Variable, VariableError, VariableHint, WatchValue, children_expression,
+    line_of, object_expression, source_path, stack_trace_text,
 };
 pub use session::{Launch, normalise, output_sender, run, run_with_output};
 pub use threads::{ThreadList, VIRTUAL_PAGE, VirtualThreads, is_virtual_thread, thread_list};
@@ -185,6 +185,13 @@ pub trait DebugService: Send + Sync + 'static {
     /// denotes, so a mark stays on that object while a handle of the adapter may go to
     /// another value. `None` when the language has no such number.
     fn object_identity_expression(&self, _evaluate_name: &str) -> Option<String> {
+        None
+    }
+
+    /// The lines of the method around `frame` that a step over may reach, when running
+    /// to them is cheaper than a step request of the adapter. `None` asks the session
+    /// to send a step request.
+    fn step_over_lines(&self, _frame: &crate::model::Frame) -> Option<Vec<u32>> {
         None
     }
 

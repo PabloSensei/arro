@@ -40,6 +40,8 @@ mod state;
 mod style;
 #[cfg(test)]
 mod style_tests;
+#[cfg(test)]
+mod t0515_tests;
 mod view;
 
 pub use annotate::BlameNote;

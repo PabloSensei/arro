@@ -244,6 +244,10 @@ pub struct DiffView {
     serial: u64,
     /// A scroll of one pane is being copied to the other, so it must not copy back.
     syncing: bool,
+    /// The pane that followed the last scroll and where it stopped. Its own report of that
+    /// scroll comes after the copy and must not pull the pane that led back: a shorter
+    /// pane stops at its end while the longer one scrolls on.
+    followed: Option<(Pane, f32)>,
     scroll: ScrollHandle,
     /// The events of the panes and of the tab, replaced when a pane is.
     subscriptions: Vec<Subscription>,
@@ -1390,6 +1394,7 @@ impl DiffView {
                 pane,
                 serial: 0,
                 syncing: false,
+                followed: None,
                 scroll: ScrollHandle::new(),
                 subscriptions: Vec::new(),
                 _workspace: None,
@@ -2262,16 +2267,27 @@ impl DiffView {
         if self.syncing || !self.synchronize {
             return;
         }
-        let other = match from {
-            Pane::Left => &self.right,
-            Pane::Right => &self.left,
+        // The echo of the copy: the pane that followed reports where it stopped.
+        if let Some((pane, stopped)) = self.followed.take()
+            && pane == from
+            && (stopped - top).abs() <= 0.5
+        {
+            return;
+        }
+        let (other, follower) = match from {
+            Pane::Left => (&self.right, Pane::Right),
+            Pane::Right => (&self.left, Pane::Left),
         };
         if (other.read(cx).scroll_top() - top).abs() <= 0.5 {
             return;
         }
         self.syncing = true;
-        other.update(cx, |other, cx| other.scroll_to_top(top, cx));
+        let stopped = other.update(cx, |other, cx| {
+            other.scroll_to_top(top, cx);
+            other.scroll_top()
+        });
         self.syncing = false;
+        self.followed = Some((follower, stopped));
         cx.notify();
     }
 
@@ -3030,49 +3046,6 @@ impl DiffView {
             .children(revert)
     }
 
-    /// One line of the unified list with its number, its sign and the marks of the words
-    /// that differ.
-    fn unified_line(
-        &self,
-        line: Option<&DiffLine>,
-        sign: &'static str,
-        kind: Option<Kind>,
-        right: bool,
-        theme: &Theme,
-    ) -> AnyElement {
-        let Some(line) = line else {
-            return div().into_any_element();
-        };
-        let tint = kind.map(|kind| kind.color(theme));
-        let words = (kind.is_some())
-            .then(|| word_tint(Some(Kind::Modified), right, theme))
-            .flatten();
-        div()
-            .flex()
-            .flex_none()
-            .h(px(LINE_HEIGHT))
-            .items_center()
-            .when_some(tint, |row, tint| row.bg(tint.opacity(0.18)))
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(44.))
-                    .pr(px(SPACE_XS))
-                    .justify_end()
-                    .text_color(theme.text_secondary)
-                    .child(line.number.to_string()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(16.))
-                    .text_color(theme.text_secondary)
-                    .child(sign),
-            )
-            .child(marked_text(&line.text, &line.words, words, theme))
-            .into_any_element()
-    }
-
     /// The path git names the file by, which the draft of a commit keys its hunks with.
     fn status_path(&self, cx: &App) -> String {
         self.git
@@ -3714,6 +3687,96 @@ fn line(text: &str, sign: &'static str, tint: Option<Hsla>, theme: &Theme) -> Di
         .child(div().whitespace_nowrap().child(text.to_string()))
 }
 
+/// One line of the unified list with its number, its sign and the marks of the words that
+/// differ. Shared by the unified list and the preview of the Shelf tab.
+fn unified_line(
+    line: Option<&DiffLine>,
+    sign: &'static str,
+    kind: Option<Kind>,
+    right: bool,
+    theme: &Theme,
+) -> AnyElement {
+    let Some(line) = line else {
+        return div().into_any_element();
+    };
+    let tint = kind.map(|kind| kind.color(theme));
+    let words = (kind.is_some())
+        .then(|| word_tint(Some(Kind::Modified), right, theme))
+        .flatten();
+    div()
+        .flex()
+        .flex_none()
+        .h(px(LINE_HEIGHT))
+        .items_center()
+        .when_some(tint, |row, tint| row.bg(tint.opacity(0.18)))
+        .child(
+            div()
+                .flex_none()
+                .w(px(44.))
+                .pr(px(SPACE_XS))
+                .justify_end()
+                .text_color(theme.text_secondary)
+                .child(line.number.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(16.))
+                .text_color(theme.text_secondary)
+                .child(sign),
+        )
+        .child(marked_text(&line.text, &line.words, words, theme))
+        .into_any_element()
+}
+
+/// The lines of one hunk between `base` and `current` as the unified list of the Diff window
+/// draws them: the code font, the numbers of the lines and the signs, with a little context
+/// around. The preview of the Shelf tab is made of these rows.
+pub(crate) fn code_hunk_lines(base: &str, current: &str, hunk: &Hunk, theme: &Theme) -> Div {
+    let before: Vec<&str> = base.split('\n').collect();
+    let after: Vec<&str> = current.split('\n').collect();
+    let clamp = |line: u32| (line as usize).min(after.len());
+    let (start, end) = (clamp(hunk.after.start), clamp(hunk.after.end));
+    let from = start.saturating_sub(CONTEXT_LINES);
+    let to = (end + CONTEXT_LINES).min(after.len());
+    let removed_from = (hunk.before.start as usize).min(before.len());
+    let removed_to = (hunk.before.end as usize).min(before.len());
+    let line = |index: usize, text: &str, sign, kind, right| {
+        let row = DiffLine {
+            number: index + 1,
+            text: text.to_owned(),
+            words: Vec::new(),
+        };
+        unified_line(Some(&row), sign, kind, right, theme)
+    };
+
+    let mut rows = div()
+        .flex()
+        .flex_col()
+        .font_family(MONO_FONT)
+        .text_size(px(CODE_SIZE))
+        .debug_selector(|| "diff-code-hunk".to_owned());
+    for (offset, text) in after[from..start].iter().copied().enumerate() {
+        rows = rows.child(line(from + offset, text, " ", None, true));
+    }
+    for (offset, text) in before[removed_from..removed_to].iter().copied().enumerate() {
+        rows = rows.child(line(
+            removed_from + offset,
+            text,
+            "-",
+            Some(Kind::Deleted),
+            false,
+        ));
+    }
+    for (offset, text) in after[start..end].iter().copied().enumerate() {
+        rows = rows.child(line(start + offset, text, "+", Some(Kind::Added), true));
+    }
+    for (offset, text) in after[end..to].iter().copied().enumerate() {
+        rows = rows.child(line(end + offset, text, " ", None, true));
+    }
+    rows
+}
+
 /// The lines of one hunk between `base` and `current`, with a little context around:
 /// removed lines red, added green. Shared with the Local History window.
 pub(crate) fn hunk_lines(base: &str, current: &str, hunk: &Hunk, theme: &Theme) -> Div {
@@ -3826,14 +3889,14 @@ impl Render for DiffView {
                             rows.push(self.hunk_header(hunk, &theme, cx).into_any_element());
                         }
                         if row.kind == Some(Kind::Modified) && row.left.is_some() {
-                            rows.push(self.unified_line(
+                            rows.push(unified_line(
                                 row.left.as_ref(),
                                 "-",
                                 Some(Kind::Deleted),
                                 false,
                                 &theme,
                             ));
-                            rows.push(self.unified_line(
+                            rows.push(unified_line(
                                 row.right.as_ref(),
                                 "+",
                                 Some(Kind::Added),
@@ -3842,7 +3905,7 @@ impl Render for DiffView {
                             ));
                         } else if row.kind.is_some() {
                             if row.left.is_some() {
-                                rows.push(self.unified_line(
+                                rows.push(unified_line(
                                     row.left.as_ref(),
                                     "-",
                                     Some(Kind::Deleted),
@@ -3850,7 +3913,7 @@ impl Render for DiffView {
                                     &theme,
                                 ));
                             }
-                            rows.push(self.unified_line(
+                            rows.push(unified_line(
                                 row.right.as_ref(),
                                 "+",
                                 Some(Kind::Added),
@@ -3858,7 +3921,7 @@ impl Render for DiffView {
                                 &theme,
                             ));
                         } else {
-                            rows.push(self.unified_line(
+                            rows.push(unified_line(
                                 row.right.as_ref().or(row.left.as_ref()),
                                 " ",
                                 None,

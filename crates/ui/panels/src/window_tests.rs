@@ -1388,6 +1388,7 @@ fn settings_keep_a_draft_and_apply_reaches_the_window_and_the_file(cx: &mut Test
     draw(cx, window);
 
     let before = cx.update(|cx| cx.global::<Settings>().font_size);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
     click(cx, window, "settings-page-font");
     draw(cx, window);
     click(cx, window, "settings-font-up");

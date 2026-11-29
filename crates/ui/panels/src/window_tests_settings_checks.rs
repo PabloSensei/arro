@@ -47,6 +47,7 @@ fn open_build_tool_page(cx: &mut TestAppContext, name: &str) -> WindowHandle<Wor
         .to_lowercase()
         .replace(' ', "-");
     let page: &'static str = Box::leak(format!("settings-page-{title}").into_boxed_str());
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, page);
     click(cx, window, page);
     draw(cx, window);
     window

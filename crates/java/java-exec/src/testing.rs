@@ -4,7 +4,9 @@ use std::time::Duration;
 use base::Result;
 use java_project::{BuildEnv, Gradle, Jdk, Maven, TestHook, TestSelection};
 use project_model::ProjectModel;
-use runner::{CoveragePlan, RunPlan, TestDebug, TestListen, TestProvider, TestRequest};
+use runner::{
+    CoveragePlan, RunPlan, StartFailure, TestDebug, TestListen, TestProvider, TestRequest,
+};
 
 /// Ctrl+C first: Maven ends its forks, the Gradle client tells its server to cancel the
 /// build and the server ends the test JVMs.
@@ -239,5 +241,9 @@ impl TestProvider for JavaTestProvider {
 
     fn debug_ready(&self) -> Option<&'static str> {
         Some(DEBUG_READY_LINE)
+    }
+
+    fn start_failure(&self, output: &str) -> Option<StartFailure> {
+        crate::test_failure::classify(output)
     }
 }

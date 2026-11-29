@@ -40,8 +40,6 @@ const DOT_SIZE: f32 = 9.;
 /// The side of an icon drawn over a number: a method breakpoint, a watchpoint or the arrow of
 /// the stopped line.
 const MARK_SIZE: f32 = 13.;
-/// The width of the stripe of a line with an error or a warning, drawn over its number.
-const DIAGNOSTIC_WIDTH: f32 = 3.;
 
 /// The number of digits of the largest line number of a file of `lines` lines.
 pub(crate) fn number_digits(lines: usize) -> u32 {
@@ -92,20 +90,17 @@ pub(crate) enum NumberMark {
     Watch,
     /// The line the stopped program is on: an arrow.
     Arrow,
-    /// An error or a warning of the line, in its colour.
-    Diagnostic(Hsla),
 }
 
 impl NumberMark {
-    /// The width and the height of the mark in a row of `line_height` pixels.
-    fn size(self, line_height: f32) -> (f32, f32) {
+    /// The side of the square mark.
+    fn side(self) -> f32 {
         match self {
-            NumberMark::Breakpoint { .. } => (DOT_SIZE, DOT_SIZE),
-            NumberMark::Diagnostic(_) => (DIAGNOSTIC_WIDTH, line_height - 6.),
+            NumberMark::Breakpoint { .. } => DOT_SIZE,
             NumberMark::Muted { .. }
             | NumberMark::Function
             | NumberMark::Watch
-            | NumberMark::Arrow => (MARK_SIZE, MARK_SIZE),
+            | NumberMark::Arrow => MARK_SIZE,
         }
     }
 }
@@ -122,24 +117,17 @@ pub(crate) fn number_mark_box(
     row_top: f32,
     line_height: f32,
 ) -> (f32, f32, f32, f32) {
-    let (width, height) = mark.size(line_height);
+    let (width, height) = (mark.side(), mark.side());
     let centre = numbers_right - number_width.max(width) / 2.;
-    let top = match mark {
-        NumberMark::Diagnostic(_) => row_top + 3.,
-        _ => row_top + (line_height - height) / 2.,
-    };
+    let top = row_top + (line_height - height) / 2.;
     (centre - width / 2., top, width, height)
 }
 
 /// The mark that takes the number of a row, by the order the gutter draws them: the arrow of the
-/// stopped line, a method breakpoint, a watchpoint, a breakpoint, and last an error or a warning
-/// of the line. A block row, a rendered documentation and a continuation of a wrapped line keep
+/// stopped line, a method breakpoint, a watchpoint and a breakpoint. An error or a warning
+/// keeps the number: it shows under its text and on the scrollbar. A block row, a rendered documentation and a continuation of a wrapped line keep
 /// their numbers: they have no mark.
-fn number_mark_of(
-    view: &EditorView,
-    row: &LaidOutRow,
-    diagnostic: Option<Hsla>,
-) -> Option<NumberMark> {
+fn number_mark_of(view: &EditorView, row: &LaidOutRow) -> Option<NumberMark> {
     if row.is_block || row.is_doc || row.line.continuation || !view.options.gutter_icons {
         return None;
     }
@@ -165,7 +153,7 @@ fn number_mark_of(
             }
         });
     }
-    diagnostic.map(NumberMark::Diagnostic)
+    None
 }
 
 /// Paints the mark over a number in `area`, as the gutter draws its breakpoints, arrow and
@@ -215,9 +203,6 @@ fn paint_number_mark(
         NumberMark::Function => icon("debug/functionBreakpoint", style.error, window, cx),
         NumberMark::Watch => icon("debug/fieldWatchpoint", style.error, window, cx),
         NumberMark::Arrow => icon("general/arrowRight", style.accent, window, cx),
-        NumberMark::Diagnostic(color) => {
-            window.paint_quad(fill(area, color).corner_radii(px(1.)));
-        }
     }
 }
 
@@ -1999,8 +1984,6 @@ impl Element for EditorElement {
             }
         }
 
-        // The most serious mark of each row: its stripe takes the number of the row.
-        let mut diagnostic_rows: Vec<Option<(u8, Hsla)>> = vec![None; rows.len()];
         if let Some(lsp) = &view.lsp {
             let origin_x = text_x - px(scroll_left);
             let height = px(line_height);
@@ -2066,7 +2049,7 @@ impl Element for EditorElement {
                     Severity::Information | Severity::Hint if !spelling => continue,
                     Severity::Information | Severity::Hint => style.spell_mark,
                 };
-                for (index, shown) in rows.iter().enumerate() {
+                for shown in rows.iter() {
                     if shown.is_block {
                         continue;
                     }
@@ -2101,23 +2084,12 @@ impl Element for EditorElement {
                         ),
                         color,
                     ));
-                    // The stripe takes the number of its row, and an error stands over a
-                    // warning on the same row.
-                    let rank = if matches!(mark.severity, Severity::Error) {
-                        2
-                    } else {
-                        1
-                    };
-                    if !matches!(diagnostic_rows[index], Some((known, _)) if known >= rank) {
-                        diagnostic_rows[index] = Some((rank, color));
-                    }
                 }
             }
         }
-        // Each row takes the mark over its number: the arrow of the stopped line, a breakpoint or
-        // the stripe of its diagnostic.
-        for (row, diagnostic) in rows.iter_mut().zip(diagnostic_rows) {
-            row.number_mark = number_mark_of(view, row, diagnostic.map(|(_, color)| color));
+        // Each row takes the mark over its number: the arrow of the stopped line or a breakpoint.
+        for row in rows.iter_mut() {
+            row.number_mark = number_mark_of(view, row);
         }
 
         if let Some(state) = &view.state

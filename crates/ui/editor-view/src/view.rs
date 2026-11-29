@@ -42,6 +42,8 @@ use crate::state::{Conflict, EditorState, LoadError, SaveResult, Saved};
 use crate::style::{EditorStyle, line_height_for};
 
 const BLINK: Duration = Duration::from_millis(530);
+/// How long a file that could not be read for being gone waits before it counts as deleted.
+const DELETED_RECHECK: Duration = Duration::from_millis(400);
 /// The keys whose frame has not measured them yet are kept at most, so a view that is
 /// painted as a pane of another one and never renders itself cannot grow with typing.
 const PENDING_FRAMES: usize = 64;
@@ -655,6 +657,10 @@ pub enum EditorEvent {
     /// A clean buffer took text from disk that differs from what it showed. The bytes
     /// are the text before the change, for the Local History of the window.
     ExternalChange(Vec<u8>),
+    /// The file is gone from disk and the window closes the tab without a save. The view
+    /// sends it for a clean buffer, and for a dirty one when its Close button is pressed; a
+    /// dirty buffer that stays keeps its text and shows the deleted bar.
+    Deleted,
     /// Go to definition asks the workspace to show this file. The caret position
     /// waits in the editor until the file is shown.
     Navigate(PathBuf),
@@ -1216,6 +1222,11 @@ pub struct EditorView {
     /// A file from a template: a save takes the spaces of its empty lines away.
     trim_blank_lines: bool,
     failed: Option<SharedString>,
+    /// The text came from the file on disk, so a file gone from disk is a deleted file. A
+    /// view of other text, such as a library class, is not.
+    disk_backed: bool,
+    /// The file is gone from disk while this view keeps its text.
+    deleted_on_disk: bool,
     document: DocumentId,
     pub(crate) syntax: SyntaxService,
     keymap: Rc<Keymap>,
@@ -1450,6 +1461,7 @@ impl EditorView {
                 cx.defer_in(window, |this, _, cx| this.loaded(Ok(state), cx));
             }
             None => {
+                view.disk_backed = true;
                 let load = view.path.clone();
                 let style_language = code_style_language(&load, language.as_ref(), cx);
                 let task = cx.background_spawn(async move {
@@ -1816,6 +1828,8 @@ impl EditorView {
             pending_caret: None,
             trim_blank_lines: false,
             failed: None,
+            disk_backed: false,
+            deleted_on_disk: false,
             document: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)),
             syntax: cx.default_global::<SyntaxThread>().0.clone(),
             keymap: cx.global::<Keys>().0.clone(),
@@ -3616,14 +3630,91 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether the file of this view is gone from disk while the view keeps its text.
+    pub fn deleted_on_disk(&self) -> bool {
+        self.deleted_on_disk
+    }
+
+    /// The file is gone from disk. The buffer keeps its text. A clean buffer asks the window
+    /// to close its tab; a dirty one stays with the deleted bar until a save writes the file
+    /// again or its Close button is pressed. A view of other text ignores the read.
+    fn file_deleted(&mut self, cx: &mut Context<Self>) {
+        if !self.disk_backed || self.state.is_none() {
+            return;
+        }
+        self.deleted_on_disk = true;
+        cx.notify();
+        if !self.is_dirty() {
+            cx.emit(EditorEvent::Deleted);
+        }
+    }
+
+    /// The bar above the text of a file that is gone from disk: Save writes the text to the
+    /// file again, Close closes the tab without a save.
+    fn deleted_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.deleted_on_disk {
+            return None;
+        }
+        let theme = *cx.global::<Theme>();
+        let save = button_frame("editor-deleted-save", "Save", None, &theme)
+            .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
+        let close = button_frame("editor-deleted-close", "Close", None, &theme)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Deleted)));
+        Some(
+            div()
+                .id("editor-deleted-bar")
+                .debug_selector(|| "editor-deleted-bar".to_owned())
+                .flex()
+                .items_center()
+                .flex_none()
+                .h(px(CONTROL_HEIGHT))
+                .px(px(SPACE_S))
+                .gap(px(SPACE_S))
+                .child(
+                    div()
+                        .text_color(theme.error)
+                        .child("The file was deleted on disk"),
+                )
+                .child(save)
+                .child(close)
+                .into_any_element(),
+        )
+    }
+
     fn read_disk(&mut self, forced: bool, cx: &mut Context<Self>) {
         let path = self.path.clone();
+        let again = self.path.clone();
         let task = cx.background_spawn(async move { read_file(&path) });
         cx.spawn(async move |this, cx| {
-            let Ok(decoded) = task.await else {
-                return;
+            let decoded = match task.await {
+                Ok(decoded) => decoded,
+                // A file that is gone is a change the window acts on. Any other read error
+                // keeps the tab as it is.
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        // A save that writes a new file and renames it over the old one
+                        // leaves no file for a moment: only a file still gone a little
+                        // later is deleted.
+                        cx.background_executor().timer(DELETED_RECHECK).await;
+                        let gone = cx.background_spawn(async move { !again.exists() }).await;
+                        this.update(cx, |this, cx| {
+                            if gone {
+                                this.file_deleted(cx);
+                            } else {
+                                this.read_disk(forced, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                    return;
+                }
             };
             this.update(cx, |this, cx| {
+                // A file that is back on disk is not deleted any more.
+                if this.deleted_on_disk {
+                    this.deleted_on_disk = false;
+                    cx.notify();
+                }
                 // The buffer as it was, before the disk text comes in; a change of the
                 // disk that leaves the same text, as our own save does, is not an
                 // external change and needs no snapshot.
@@ -3683,6 +3774,8 @@ impl EditorView {
         }
         match &saved.result {
             SaveResult::Saved => {
+                // The file exists again when a save wrote it.
+                self.deleted_on_disk = false;
                 self.saved_on_disk();
                 cx.emit(EditorEvent::Saved);
             }
@@ -6556,6 +6649,8 @@ impl EditorView {
             && let Some(height) = self.completion_height()
             && let Some((position, anchor)) = self.popup_position(completion.start, height)
         {
+            let row_height = self.style.line_height.max(CODE_LINE_HEIGHT);
+            let visible = completion.window().len();
             let rows =
                 completion.window().map(|row| {
                     let parts = completion.label(row);
@@ -6610,19 +6705,35 @@ impl EditorView {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(theme.text)
-                                .when(parts.bold, |line| line.font_weight(FontWeight::BOLD))
                                 .child(left),
                         )
                         .children(parts.right.map(|right| {
                             div().flex_none().text_color(theme.text_muted).child(right)
                         }))
-                        .children(parts.owner.map(|owner| {
-                            div()
-                                .flex_none()
-                                .text_color(theme.text_secondary)
-                                .child(owner)
-                        }))
                 });
+            // A list longer than the box holds a thumb at its right edge, as the lists of
+            // the window do: the wheel moves the rows under the selection.
+            let bar = (completion.shown.len() > visible)
+                .then(|| {
+                    let track = visible as f32 * row_height - 2. * SCROLLBAR_INSET;
+                    let content = completion.shown.len() as f32 * row_height;
+                    let viewport = visible as f32 * row_height;
+                    let offset = completion.scroll_row() as f32 * row_height;
+                    ui_kit::thumb(track, viewport, content, offset, SCROLLBAR_MIN_LENGTH).map(
+                        |thumb| {
+                            div()
+                                .debug_selector(|| "completion-scrollbar".to_owned())
+                                .absolute()
+                                .right(px(SCROLLBAR_INSET))
+                                .top(px(SPACE_XS + SCROLLBAR_INSET + thumb.start))
+                                .w(px(SCROLLBAR_THICKNESS))
+                                .h(px(thumb.length))
+                                .rounded(px(SCROLLBAR_RADIUS))
+                                .bg(theme.scrollbar_thumb)
+                        },
+                    )
+                })
+                .flatten();
             let documentation = lsp
                 .completion_doc
                 .as_ref()
@@ -6662,29 +6773,24 @@ impl EditorView {
                                     .pl(px(row.indent as f32 * SPACE_S))
                                     .children(runs)
                             });
-                    div()
+                    surface(&theme)
+                        .id("completion-doc")
                         .debug_selector(|| "completion-doc".to_owned())
-                        .flex()
-                        .flex_col()
-                        .mx_2()
-                        .mt_1()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(theme.border)
+                        .w(px(crate::popups::COMPLETION_DOC_WIDTH))
+                        .p_2()
                         .text_size(px(self.style.font_size))
                         .font_family(self.style.font_family.clone())
                         .text_color(theme.text_muted)
                         .children(rows)
+                        .into_any_element()
                 });
-            let row_height = self.style.line_height.max(CODE_LINE_HEIGHT);
             let list = surface(&theme)
                 .id("completion-list")
                 // A click on a row belongs to the list: the text under the popup must
                 // not take it and close the list, as a click in the editor does.
                 .occlude()
                 .debug_selector(|| "completion-popup".to_owned())
-                .min_w(px(280.))
-                .max_w(px(640.))
+                .w(px(crate::popups::COMPLETION_WIDTH))
                 .py_1()
                 .font_family(self.style.font_family.clone())
                 .text_size(px(self.style.font_size))
@@ -6703,7 +6809,15 @@ impl EditorView {
                     }
                 }))
                 .children(rows)
-                .children(documentation);
+                .children(bar);
+            let top = match anchor {
+                Anchor::BottomLeft => position.y - px(height),
+                _ => position.y,
+            };
+            let list_bounds = Bounds::new(
+                point(position.x, top),
+                size(px(crate::popups::COMPLETION_WIDTH), px(height)),
+            );
             popups.push(
                 deferred(
                     anchored()
@@ -6715,6 +6829,25 @@ impl EditorView {
                 .with_priority(1)
                 .into_any_element(),
             );
+            // The documentation stands beside the list, as IDEA shows it, and never
+            // covers the rows.
+            if let Some(documentation) = documentation
+                && let Some(layout) = &self.layout
+            {
+                let (doc_position, doc_anchor) =
+                    crate::popups::completion_doc_position(list_bounds, layout.bounds);
+                popups.push(
+                    deferred(
+                        anchored()
+                            .anchor(doc_anchor)
+                            .position(doc_position)
+                            .snap_to_window_with_margin(px(SPACE_M))
+                            .child(documentation),
+                    )
+                    .with_priority(1)
+                    .into_any_element(),
+                );
+            }
         }
         if let Some(list) = &lsp.navigation_list
             && let Some((position, anchor)) = self.popup_position(
@@ -7549,6 +7682,7 @@ impl Render for EditorView {
                 let crumbs = self.render_crumbs(cx);
                 let widget = self.render_problem_widget(cx);
                 let file_bar = self.file_bar(window, cx);
+                let deleted = self.deleted_bar(cx);
                 let text = match bundle {
                     Some(bundle) => bundle,
                     None => {
@@ -7570,6 +7704,7 @@ impl Render for EditorView {
                     .children(bar)
                     .children(toolbar)
                     .children(bundle_toolbar)
+                    .children(deleted)
                     .children(file_bar)
                     .child(text)
                     .children(crumbs)

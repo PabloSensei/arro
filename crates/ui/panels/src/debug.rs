@@ -29,16 +29,18 @@ use ui_kit::base::InteractiveElementExt;
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
-use workspace::{DEBUG_TOOL, Workspace};
+use workspace::{DEBUG_TOOL, RUN_TOOL, Workspace};
 
 use crate::ansi::{self, OutputBuffers};
 use crate::console_follow::ConsoleFollow;
 use crate::console_input::{ConsoleInput, ConsoleKey};
 use crate::console_links;
 use crate::console_search::{ConsoleSearch, SearchToggle};
+use crate::debug_values::{self, Holder, Piece, Tone};
 use crate::mcp_debug::{Answer as ToolAnswer, DebugBridge, Job as ToolJob, Request as ToolRequest};
 use crate::navigation;
 use crate::prompt::Prompt;
+use crate::run::{RunPanel, TestsChanged};
 
 const CONTEXT: &str = "DebugPanel";
 
@@ -789,6 +791,10 @@ pub struct DebugPanel {
     console_scroll: ConsoleFollow,
     scroll_variables: ScrollHandle,
     scroll_watch: ScrollHandle,
+    /// The run of the tests this session debugs. The Debugger tab shows its result once the
+    /// session has ended; the subscription redraws the tab when the result changes.
+    tests_run: Option<Entity<RunPanel>>,
+    tests_follow: Option<Subscription>,
     /// The values of the frame at the last stop, by name, for the colour of changed ones.
     stop_values: BTreeMap<String, (i64, String, String)>,
     /// The names whose value differs from the previous stop.
@@ -918,6 +924,8 @@ impl DebugPanel {
             console_scroll: ConsoleFollow::new(),
             scroll_variables: ScrollHandle::new(),
             scroll_watch: ScrollHandle::new(),
+            tests_run: None,
+            tests_follow: None,
             stop_values: BTreeMap::new(),
             changed_values: BTreeSet::new(),
             values_stop: 0,
@@ -1405,7 +1413,13 @@ impl DebugPanel {
                     DebugControlAction::StepOut => Command::StepOut,
                     _ => Command::Continue,
                 };
-                self.send(command, cx);
+                if matches!(query.action, DebugControlAction::StepOver)
+                    && let Some(groups) = self.step_over_lines()
+                {
+                    self.send(Command::StepOver { groups }, cx);
+                } else {
+                    self.send(command, cx);
+                }
                 let kind = if matches!(
                     query.action,
                     DebugControlAction::StepInto
@@ -2585,6 +2599,89 @@ impl DebugPanel {
         }
     }
 
+    /// The value of a variable or a watch in the pieces the rows draw: its identity in
+    /// braces, and the label of the object when the user marked it.
+    fn value_pieces_of(&self, reference: i64, type_name: &str, value: &str) -> Vec<Piece> {
+        let mut pieces = debug_values::value_pieces(value, type_name, reference);
+        if let Some(label) = self.label(reference, type_name) {
+            pieces.push(Piece::new(format!(" ({label}_DebugLabel)"), Tone::Muted));
+        }
+        pieces
+    }
+
+    /// Makes the Debugger tab show the result of the tests this session debugs, once the
+    /// session has ended. The run is read when the tab is drawn, and a change of its result
+    /// redraws the tab.
+    pub(crate) fn follow_tests(&mut self, runs: Entity<RunPanel>, cx: &mut Context<Self>) {
+        let follow = cx.subscribe(&runs, |_, _, _: &TestsChanged, cx| cx.notify());
+        self.tests_run = Some(runs);
+        self.tests_follow = Some(follow);
+        cx.notify();
+    }
+
+    /// The result of the tests of this session, as the Run window writes it: its text and
+    /// the icon of its verdict.
+    fn tests_result(&self, cx: &App) -> Option<(String, &'static str)> {
+        let runs = self.tests_run.as_ref()?;
+        runs.read(cx).test_summary()
+    }
+
+    /// The Debugger tab once the session has ended: `Finished`, and for a debug of tests the
+    /// result of the run with a link to its Test Results in the Run window.
+    fn render_finished(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let Some((summary, verdict)) = self.tests_result(cx) else {
+            return empty_pane("debug-empty", "Finished", theme);
+        };
+        let workspace = self.workspace.clone();
+        let show = cx.listener(move |_, _, window, cx| {
+            let workspace = workspace.clone();
+            window.defer(cx, move |window, cx| {
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_tool(RUN_TOOL, window, cx)
+                    })
+                    .ok();
+            });
+        });
+        div()
+            .debug_selector(|| "debug-finished".to_owned())
+            .flex()
+            .flex_col()
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(SPACE_S))
+            .text_size(px(TEXT_SMALL))
+            .text_color(theme.text_secondary)
+            .child("Finished")
+            .child(
+                div()
+                    .debug_selector(|| "debug-tests-summary".to_owned())
+                    .flex()
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .text_color(theme.text)
+                    .child(icon(verdict, theme))
+                    .child(summary),
+            )
+            .child(
+                div()
+                    .id("debug-tests-results")
+                    .debug_selector(|| "debug-tests-results".to_owned())
+                    .cursor_pointer()
+                    .text_color(theme.link)
+                    .child("Test Results")
+                    .on_click(show),
+            )
+            .into_any_element()
+    }
+
+    /// The result the Debugger tab shows for the tests of this session, for tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn tests_summary_for_test(&self, cx: &App) -> Option<String> {
+        self.tests_result(cx).map(|(summary, _)| summary)
+    }
+
     /// The label of the object a handle names at this stop, when that object was marked.
     /// The identity the program gave for the handle is the key; the type guards against
     /// two objects of different types with the same number.
@@ -3117,6 +3214,8 @@ impl DebugPanel {
 
     fn reset_session(&mut self) {
         self.debugger = None;
+        self.tests_run = None;
+        self.tests_follow = None;
         self.snapshot = Snapshot::default();
         self.shown_breakpoints.clear();
         self.shown_function_breakpoints.clear();
@@ -4389,6 +4488,22 @@ impl DebugPanel {
         });
     }
 
+    /// A debug start of tests that failed before the debugger attached: the Console shows
+    /// what the build printed and the reason after it, in place of the output of an earlier
+    /// session, and stays in front.
+    pub(crate) fn show_start_failure(
+        &mut self,
+        message: &str,
+        output: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.local_console.clear();
+        self.seen_console.clear();
+        self.front = Front::Console;
+        self.push_output(output.to_owned(), false, cx);
+        self.push_output(message.to_owned(), true, cx);
+    }
+
     /// Output that comes from the process of a test run, forwarded by the Run panel.
     pub fn push_output(&mut self, text: impl Into<String>, error: bool, cx: &mut Context<Self>) {
         let text = text.into();
@@ -4776,8 +4891,37 @@ impl DebugPanel {
     }
 
     pub fn step_over(&mut self, _cx: &mut Context<Self>) {
+        if let Some(groups) = self.step_over_lines() {
+            self.run_away(_cx);
+            self.send(Command::StepOver { groups }, _cx);
+            return;
+        }
         self.run_away(_cx);
         self.send(Command::Next, _cx);
+    }
+
+    /// The lines the language gives for a step over of the frames the step may return
+    /// to. A language that cannot name them gets the step request of the adapter.
+    fn step_over_lines(&self) -> Option<Vec<(PathBuf, Vec<u32>)>> {
+        let service = self.service.as_ref()?;
+        let mut groups: BTreeMap<PathBuf, BTreeSet<u32>> = BTreeMap::new();
+        for frame in self.snapshot.frames.iter().take(3) {
+            let Some(file) = frame.source.clone() else {
+                continue;
+            };
+            if let Some(lines) = service.step_over_lines(frame) {
+                groups.entry(file).or_default().extend(lines);
+            }
+        }
+        // A step request of the adapter is cheaper than flooding it with breakpoints.
+        if groups.values().map(BTreeSet::len).sum::<usize>() > 600 {
+            return None;
+        }
+        let groups: Vec<(PathBuf, Vec<u32>)> = groups
+            .into_iter()
+            .map(|(file, lines)| (file, lines.into_iter().collect()))
+            .collect();
+        (!groups.is_empty()).then_some(groups)
     }
 
     pub fn step_into(&mut self, _cx: &mut Context<Self>) {
@@ -5516,7 +5660,7 @@ impl DebugPanel {
                 .child(self.render_variables(theme, window, cx))
                 .into_any_element()
         } else if matches!(self.snapshot.state, DebugState::Terminated) {
-            empty_pane("debug-empty", "Finished", theme)
+            self.render_finished(theme, cx)
         } else if let Some(name) = selected_configuration(cx) {
             self.debug_idle_body(name, theme, cx)
         } else {
@@ -5918,8 +6062,9 @@ impl DebugPanel {
             empty_pane("debug-empty-variables", "No variables", theme)
         } else {
             let mut rows: Vec<AnyElement> = Vec::new();
+            let headers = debug_values::shows_scope_headers(&scopes);
             for scope in &scopes {
-                self.push_scope(scope, theme, 0, &mut rows, cx);
+                self.push_scope(scope, headers, theme, 0, &mut rows, cx);
             }
             div()
                 .flex()
@@ -5969,25 +6114,35 @@ impl DebugPanel {
     ) -> AnyElement {
         let mut rows: Vec<AnyElement> = Vec::new();
         for watch in &self.snapshot.watch {
-            let text = match &watch.error {
-                Some(error) => format!("{} = <{error}>", watch.expression),
-                None => format!(
-                    "{} = {}",
-                    watch.expression,
-                    self.display_value(watch.reference, &watch.type_name, &watch.value)
+            let (head, pieces) = match &watch.error {
+                Some(error) => (
+                    format!("{} = ", watch.expression),
+                    vec![Piece::new(format!("<{error}>"), Tone::Plain)],
+                ),
+                None => (
+                    format!("{} = ", watch.expression),
+                    self.value_pieces_of(watch.reference, &watch.type_name, &watch.value),
                 ),
             };
             let expression = watch.expression.clone();
             let selected = self.selected_watch.as_deref() == Some(expression.as_str());
             let clicked = expression.clone();
             rows.push(
-                row(format!("watch-{expression}"), &text, selected, theme)
-                    .debug_selector(move || format!("watch-{expression}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_watch = Some(clicked.clone());
-                        cx.notify();
-                    }))
-                    .into_any_element(),
+                value_row(
+                    format!("watch-{expression}"),
+                    "",
+                    None,
+                    &head,
+                    &pieces,
+                    selected,
+                    theme,
+                )
+                .debug_selector(move || format!("watch-{expression}"))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.selected_watch = Some(clicked.clone());
+                    cx.notify();
+                }))
+                .into_any_element(),
             );
         }
         let mut list = div().flex().flex_col().flex_none().min_h_0();
@@ -6486,15 +6641,22 @@ impl DebugPanel {
             .into_any_element()
     }
 
+    /// A scope of the frame: its header, which opens and closes its variables, and the
+    /// variables. Without headers (one scope in the frame) the variables are the list.
     fn push_scope(
         &self,
         scope: &Scope,
+        headers: bool,
         theme: &Theme,
         depth: usize,
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
         let reference = scope.reference;
+        if !headers {
+            self.push_scope_variables(scope, theme, depth, rows, cx);
+            return;
+        }
         let arrow = if self.expanded.contains(&reference) {
             "▾ "
         } else {
@@ -6514,23 +6676,48 @@ impl DebugPanel {
         if !self.expanded.contains(&reference) {
             return;
         }
-        let Some(variables) = self.snapshot.variables.get(&reference) else {
-            return;
-        };
-        for variable in variables {
-            self.push_variable(variable, reference, theme, depth + 1, rows, cx);
-        }
+        self.push_scope_variables(scope, theme, depth + 1, rows, cx);
     }
 
-    fn push_variable(
+    /// The variables of a scope, at `depth`.
+    fn push_scope_variables(
         &self,
-        variable: &Variable,
-        parent: i64,
+        scope: &Scope,
         theme: &Theme,
         depth: usize,
         rows: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
+        let Some(variables) = self.snapshot.variables.get(&scope.reference) else {
+            return;
+        };
+        for variable in variables {
+            self.push_variable(
+                variable,
+                Holder::Scope {
+                    reference: scope.reference,
+                    hint: &scope.hint,
+                },
+                theme,
+                depth,
+                rows,
+                cx,
+            );
+        }
+    }
+
+    /// One variable: its row with the icon of its role, its value in colours and the type on
+    /// hover, then its children when it is open.
+    fn push_variable(
+        &self,
+        variable: &Variable,
+        holder: Holder,
+        theme: &Theme,
+        depth: usize,
+        rows: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        let parent = holder.reference();
         let reference = variable.reference;
         let open = reference != 0 && self.expanded.contains(&reference);
         let arrow = if reference == 0 {
@@ -6540,19 +6727,9 @@ impl DebugPanel {
         } else {
             "▸ "
         };
-        let type_name = if variable.type_name.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", variable.type_name)
-        };
-        let text = format!(
-            "{}{}{}{} = {}",
-            indent(depth),
-            arrow,
-            variable.name,
-            type_name,
-            self.display_value(reference, &variable.type_name, &variable.value)
-        );
+        let role = debug_values::role_of(&variable.name, &variable.hint, holder);
+        let pieces = self.value_pieces_of(reference, &variable.type_name, &variable.value);
+        let lead = format!("{}{arrow}", indent(depth));
         let name = variable.name.clone();
         let target = VariableTarget {
             reference: parent,
@@ -6601,23 +6778,36 @@ impl DebugPanel {
             let click_target = target.clone();
             let menu_target = target.clone();
             let selector_name = name.clone();
-            let row = row(format!("var-{name}"), &text, selected, theme)
-                .debug_selector(move || format!("var-{selector_name}"))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.selected_variable = Some(click_target.clone());
-                    if reference != 0 {
-                        this.toggle_expanded(reference, cx);
-                    }
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                        this.selected_variable = Some(menu_target.clone());
-                        this.variable_menu(menu_target.clone(), event.position, cx);
-                        cx.stop_propagation();
-                    }),
-                );
+            let declared = variable.type_name.clone();
+            let row = value_row(
+                format!("var-{name}"),
+                &lead,
+                Some(role.icon()),
+                &format!("{name} = "),
+                &pieces,
+                selected,
+                theme,
+            )
+            .debug_selector(move || format!("var-{selector_name}"))
+            .when(!declared.is_empty(), |row| {
+                row.tooltip(move |_, cx| tooltip(format!("Type: {declared}"), None, cx))
+                    .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.selected_variable = Some(click_target.clone());
+                if reference != 0 {
+                    this.toggle_expanded(reference, cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.selected_variable = Some(menu_target.clone());
+                    this.variable_menu(menu_target.clone(), event.position, cx);
+                    cx.stop_propagation();
+                }),
+            );
             rows.push(row.into_any_element());
         }
         if let Some(error) = self
@@ -6644,7 +6834,14 @@ impl DebugPanel {
             return;
         };
         for child in children {
-            self.push_variable(child, reference, theme, depth + 1, rows, cx);
+            self.push_variable(
+                child,
+                Holder::Object { reference },
+                theme,
+                depth + 1,
+                rows,
+                cx,
+            );
         }
     }
 
@@ -7904,12 +8101,31 @@ fn archive_or_image(source: &Path) -> bool {
 /// debuggee itself.
 fn is_library_frame(frame: &Frame, root: &Path) -> bool {
     let Some(source) = &frame.source else {
-        return false;
+        // A hidden or lambda class has no source and no line: the adapter names it by
+        // an address or a generated name. It belongs to the libraries it runs for.
+        return frame.line == 0 && is_hidden_class(&frame.name);
     };
     if path_under(source, root) {
         return false;
     }
     archive_or_image(source)
+}
+
+/// Whether a frame name names a class the runtime hides from the sources: a lambda, a
+/// proxy, a generated reflective accessor or a class shown only by its address.
+fn is_hidden_class(name: &str) -> bool {
+    let head = name.split_once('(').map_or(name, |(head, _)| head).trim();
+    let owner = head.rsplit_once('.').map_or(head, |(owner, _)| owner);
+    owner.contains("$$Lambda")
+        || owner.contains("$Proxy")
+        || owner.contains("jdk.internal.reflect.Generated")
+        || is_address(owner)
+}
+
+/// Whether the text is a runtime address, `0x0000024bad112448`.
+fn is_address(text: &str) -> bool {
+    text.strip_prefix("0x")
+        .is_some_and(|digits| !digits.is_empty() && digits.chars().all(|ch| ch.is_ascii_hexdigit()))
 }
 
 /// Whether `path` is in the directory of `root`, ignoring the case on Windows.
@@ -8041,6 +8257,62 @@ fn row(id: impl Into<ElementId>, text: &str, selected: bool, theme: &Theme) -> S
         .when(selected, |row| row.bg(theme.selection))
         .hover(|row| row.bg(theme.caret_row))
         .child(div().flex_1().min_w_0().truncate().child(text.to_owned()))
+}
+
+/// A row of a variable or a watch: `lead` (the indent and the arrow), the icon of the role
+/// when there is one, then `head` (the name and ` = `) and the pieces of the value, each in
+/// the colour of its tone.
+fn value_row(
+    id: impl Into<ElementId>,
+    lead: &str,
+    icon_name: Option<&'static str>,
+    head: &str,
+    pieces: &[Piece],
+    selected: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let mut text = head.to_owned();
+    let mut highlights = Vec::with_capacity(pieces.len());
+    for piece in pieces {
+        let start = text.len();
+        text.push_str(&piece.text);
+        let color = match piece.tone {
+            Tone::Plain => theme.text,
+            Tone::Muted => theme.text_secondary,
+            Tone::Text => theme.string,
+            Tone::Number => theme.number,
+            Tone::Keyword => theme.keyword,
+        };
+        highlights.push((
+            start..text.len(),
+            HighlightStyle {
+                color: Some(color),
+                ..HighlightStyle::default()
+            },
+        ));
+    }
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .h(px(ROW_HEIGHT))
+        .min_w_0()
+        .px(px(ROW_PADDING_X))
+        .cursor_pointer()
+        .text_size(px(CODE_SIZE))
+        .text_color(theme.text)
+        .when(selected, |row| row.bg(theme.selection))
+        .hover(|row| row.bg(theme.caret_row))
+        .child(div().flex_none().child(lead.to_owned()))
+        .children(icon_name.map(|name| icon(name, theme)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .child(StyledText::new(text).with_highlights(highlights)),
+        )
 }
 
 /// A toolbar button that shows an icon and names itself, with its key, in a tooltip.
@@ -10746,6 +11018,8 @@ mod tests {
                 console_scroll: ConsoleFollow::new(),
                 scroll_variables: ScrollHandle::new(),
                 scroll_watch: ScrollHandle::new(),
+                tests_run: None,
+                tests_follow: None,
                 stop_values: BTreeMap::new(),
                 changed_values: BTreeSet::new(),
                 values_stop: 0,
@@ -10907,3 +11181,7 @@ mod depth_tests;
 #[cfg(test)]
 #[path = "debug_frame_tests.rs"]
 mod frame_tests;
+
+#[cfg(test)]
+#[path = "debug_step_tests.rs"]
+mod step_tests;

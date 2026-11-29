@@ -17,7 +17,8 @@ use crate::model::{
     Breakpoint, BreakpointKind, BreakpointSpec, Capabilities, Command, ConsoleLine,
     DataBreakpointSpec, DebugState, Evaluation, ExceptionFilter, Frame, FunctionBreakpointSpec,
     IdentityAnswer, OutputLine, Scope, Snapshot, StepTarget, Thread, TypeRenderer, Variable,
-    VariableError, WatchValue, children_expression, line_of, object_expression, source_path,
+    VariableError, VariableHint, WatchValue, children_expression, line_of, object_expression,
+    source_path,
 };
 
 /// How many answers to identity questions a snapshot keeps. The window asks for the
@@ -104,6 +105,9 @@ pub async fn run_with_output(
         function_breakpoints: launch.function_breakpoints.clone(),
         data_breakpoints: launch.data_breakpoints.clone(),
         muted: false,
+        step_over: None,
+        step_pending: false,
+        step_cancelled: false,
         inline_watch: Vec::new(),
         renderers: Vec::new(),
         rendered_children: HashMap::new(),
@@ -143,6 +147,34 @@ async fn output_line(output: &mut Option<UnboundedReceiver<OutputLine>>) -> Opti
     }
 }
 
+/// A step over of the window that runs to the lines of the frames it may return to as
+/// breakpoints of the session. A step request of the adapter would run the whole program
+/// interpreted.
+struct StepOver {
+    /// The lines of each file of the frames the step may return to.
+    lines: BTreeMap<PathBuf, BTreeSet<u32>>,
+    /// The thread of the stop the step started at; a stop of another thread is not it.
+    thread: Option<i64>,
+    /// The depth of the stack of that thread when the step started, `None` when the
+    /// adapter did not tell it. A stop of that thread in a deeper frame is the method
+    /// called again, not the end of the step.
+    depth: Option<usize>,
+}
+
+impl StepOver {
+    /// Whether `frame` is the place of one of the lines of the step.
+    fn covers(&self, frame: &Frame) -> bool {
+        self.lines.iter().any(|(file, lines)| {
+            frame.source.as_deref() == Some(file.as_path()) && lines.contains(&frame.line)
+        })
+    }
+
+    /// Whether a stack of `depth` frames is deeper than the one the step started in.
+    fn deeper_than_start(&self, depth: Option<usize>) -> bool {
+        matches!((depth, self.depth), (Some(now), Some(start)) if now > start)
+    }
+}
+
 struct Session {
     client: Client,
     state: Snapshot,
@@ -155,6 +187,13 @@ struct Session {
     data_breakpoints: Vec<DataBreakpointSpec>,
     /// The window muted the breakpoints: the settings stay, the adapter hears none.
     muted: bool,
+    /// A step over that waits for one of its lines as a breakpoint.
+    step_over: Option<StepOver>,
+    /// A step request of the adapter is on its way.
+    step_pending: bool,
+    /// The window resumed while a step was on its way: its stop is not a stop for the
+    /// user, and the program continues.
+    step_cancelled: bool,
     /// Inline watch expressions, as the window set them.
     inline_watch: Vec<String>,
     /// How values of some types are shown.
@@ -357,7 +396,7 @@ impl Session {
 
     /// Sends the breakpoints of one file and records what the adapter made of them.
     async fn send_breakpoints(&mut self, file: &Path) {
-        let settings: Vec<BreakpointSpec> = if self.muted {
+        let mut settings: Vec<BreakpointSpec> = if self.muted {
             Vec::new()
         } else {
             self.breakpoints
@@ -371,6 +410,24 @@ impl Session {
                 })
                 .unwrap_or_default()
         };
+        // A step over runs to its lines as breakpoints. They stay out of the settings of
+        // the window and out of its snapshot, and go away with the step.
+        let step_lines: BTreeSet<u32> = self
+            .step_over
+            .as_ref()
+            .and_then(|step| step.lines.get(file))
+            .cloned()
+            .unwrap_or_default();
+        for line in &step_lines {
+            if !settings.iter().any(|spec| spec.line == *line) {
+                settings.push(BreakpointSpec {
+                    file: file.to_path_buf(),
+                    line: *line,
+                    enabled: true,
+                    ..BreakpointSpec::default()
+                });
+            }
+        }
         let requested = settings
             .iter()
             .map(|spec| {
@@ -392,6 +449,22 @@ impl Session {
             })
             .collect::<Vec<_>>();
         let lines: Vec<u32> = settings.iter().map(|spec| spec.line).collect();
+        let user_lines: BTreeSet<u32> = self
+            .breakpoints
+            .get(file)
+            .map(|lines| {
+                lines
+                    .values()
+                    .filter(|spec| spec.enabled && spec.line > 0)
+                    .map(|spec| spec.line)
+                    .collect()
+            })
+            .unwrap_or_default();
+        // A step line the user also marked keeps the breakpoint of the user, unless the
+        // window muted the breakpoints.
+        let muted = self.muted;
+        let temporary =
+            move |line: u32| step_lines.contains(&line) && (muted || !user_lines.contains(&line));
         let arguments = json!({
             "source": {"path": file.to_string_lossy()},
             "breakpoints": requested,
@@ -410,12 +483,12 @@ impl Session {
                     .cloned()
                     .unwrap_or_default();
                 for (index, item) in listed.iter().enumerate() {
+                    let requested_line = lines.get(index).copied().unwrap_or(0);
+                    if temporary(requested_line) {
+                        continue;
+                    }
                     let line = line_of(item);
-                    let line = if line == 0 {
-                        lines.get(index).copied().unwrap_or(0)
-                    } else {
-                        line
-                    };
+                    let line = if line == 0 { requested_line } else { line };
                     let message = item
                         .get("message")
                         .and_then(Value::as_str)
@@ -438,6 +511,9 @@ impl Session {
                 // An adapter that answers with nothing still has the breakpoints set.
                 if listed.is_empty() {
                     for line in lines {
+                        if temporary(line) {
+                            continue;
+                        }
                         self.state.breakpoints.push(Breakpoint {
                             file: file.to_path_buf(),
                             line,
@@ -453,6 +529,9 @@ impl Session {
                 let message = format!("{}: {error}", file.display());
                 self.console(message, true);
                 for line in lines {
+                    if temporary(line) {
+                        continue;
+                    }
                     self.state.breakpoints.push(Breakpoint {
                         file: file.to_path_buf(),
                         line,
@@ -467,7 +546,10 @@ impl Session {
     }
 
     async fn send_all_breakpoints(&mut self) {
-        let files: Vec<PathBuf> = self.breakpoints.keys().cloned().collect();
+        let mut files: BTreeSet<PathBuf> = self.breakpoints.keys().cloned().collect();
+        if let Some(step) = &self.step_over {
+            files.extend(step.lines.keys().cloned());
+        }
         for file in files {
             self.send_breakpoints(&file).await;
         }
@@ -625,8 +707,44 @@ impl Session {
     async fn event(&mut self, event: Event) -> Result<bool, crate::client::Error> {
         match event {
             Event::Stopped {
-                reason, thread_id, ..
+                reason,
+                thread_id,
+                all_threads,
             } => {
+                // Resume cancels a step request that the adapter did not cancel: its stop
+                // is not a stop of the window, and the program runs on.
+                if reason == "step" && self.step_cancelled {
+                    self.step_pending = false;
+                    self.step_cancelled = false;
+                    let arguments =
+                        json!({"threadId": thread_id.or(self.state.current_thread).unwrap_or(0)});
+                    let _ = self.client.request("continue", arguments).await;
+                    self.state.state = DebugState::Running;
+                    self.publish();
+                    return Ok(false);
+                }
+                // A stop on a line of the step over can pass the step: a stop of another
+                // thread, or of the stepping thread in a deeper frame. The thread goes on and
+                // the window sees nothing, so the stop is read before the state changes.
+                let thread = thread_id.or(self.state.current_thread);
+                let probe = match thread {
+                    Some(thread) if self.step_over.is_some() => {
+                        Some(self.stack_probe(thread).await)
+                    }
+                    _ => None,
+                };
+                if let (Some(thread), Some((top, depth))) = (thread, probe.as_ref())
+                    && self.step_over_passes(thread, top.as_ref(), *depth, &reason)
+                {
+                    self.resume_passed_stop(thread, all_threads).await;
+                    return Ok(false);
+                }
+                // A pause leaves a step request of the adapter in place; every other stop
+                // ends it.
+                if reason != "pause" {
+                    self.step_pending = false;
+                    self.step_cancelled = false;
+                }
                 self.state.state = DebugState::Stopped {
                     reason: reason.clone(),
                 };
@@ -634,13 +752,28 @@ impl Session {
                 self.state.step_targets = None;
                 self.state.evaluation = None;
                 self.rendered_children.clear();
-                self.console(format!("Stopped: {reason}"), false);
                 self.refresh_threads().await;
                 let thread = thread_id.or(self.state.current_thread);
                 self.state.current_thread = thread;
                 if let Some(thread) = thread {
                     self.stack(thread).await;
                 }
+                let (top, depth) = match probe.as_ref() {
+                    Some((top, depth)) => (top.as_ref(), *depth),
+                    None => (None, None),
+                };
+                let stepped = self.take_step_over_stop(thread, top, depth).await;
+                let reason = if stepped {
+                    "step".to_owned()
+                } else {
+                    reason.clone()
+                };
+                if stepped {
+                    self.state.state = DebugState::Stopped {
+                        reason: reason.clone(),
+                    };
+                }
+                self.console(format!("Stopped: {reason}"), false);
                 self.evaluate_watch().await;
                 self.evaluate_inline_watch().await;
             }
@@ -742,6 +875,117 @@ impl Session {
         }
     }
 
+    /// Whether the stop of `thread` reached one of the lines of the step over of the
+    /// window in the frame the step started in. The step and its breakpoints go away with
+    /// this stop, whether it reached them or something else stopped the program first.
+    async fn take_step_over_stop(
+        &mut self,
+        thread: Option<i64>,
+        top: Option<&Frame>,
+        depth: Option<usize>,
+    ) -> bool {
+        let Some(step) = &self.step_over else {
+            return false;
+        };
+        let same_thread = step.thread.is_none_or(|own| thread == Some(own));
+        let reached = same_thread
+            && !step.deeper_than_start(depth)
+            && top.is_some_and(|frame| step.covers(frame));
+        let files: Vec<PathBuf> = step.lines.keys().cloned().collect();
+        self.step_over = None;
+        for file in files {
+            self.send_breakpoints(&file).await;
+        }
+        reached
+    }
+
+    /// Whether a stop of `thread` passes the step over: a breakpoint stop on a line of the
+    /// step, which belongs to another thread or to a deeper frame of the stepping thread.
+    fn step_over_passes(
+        &self,
+        thread: i64,
+        top: Option<&Frame>,
+        depth: Option<usize>,
+        reason: &str,
+    ) -> bool {
+        let Some(step) = &self.step_over else {
+            return false;
+        };
+        reason == "breakpoint"
+            && self.on_step_line(top)
+            && (step.thread.is_some_and(|own| own != thread) || step.deeper_than_start(depth))
+    }
+
+    /// Whether the top frame of a stop is on a line of the step over, and no breakpoint of
+    /// the user is on that line: the stop is the step's own, not one the user asked for.
+    fn on_step_line(&self, top: Option<&Frame>) -> bool {
+        let (Some(step), Some(frame)) = (&self.step_over, top) else {
+            return false;
+        };
+        step.covers(frame) && !self.user_breakpoint_at(frame)
+    }
+
+    /// Whether an enabled breakpoint of the user is set on the line of `frame`. A muted
+    /// session has its breakpoints kept but not sent, so none of them stops the program.
+    fn user_breakpoint_at(&self, frame: &Frame) -> bool {
+        !self.muted
+            && frame
+                .source
+                .as_ref()
+                .and_then(|file| self.breakpoints.get(file))
+                .and_then(|lines| lines.get(&frame.line))
+                .is_some_and(|spec| spec.enabled)
+    }
+
+    /// The top frame of `thread` and the depth of its stack. The probe asks for one frame
+    /// and takes the total the adapter gives with it; only an adapter that gives no total
+    /// makes it count the whole stack. It changes nothing the window reads.
+    async fn stack_probe(&self, thread: i64) -> (Option<Frame>, Option<usize>) {
+        let Ok(body) = self
+            .client
+            .request(
+                "stackTrace",
+                json!({"threadId": thread, "startFrame": 0, "levels": 1}),
+            )
+            .await
+        else {
+            return (None, None);
+        };
+        let top = frames_of(&body).into_iter().next();
+        if let Some(total) = total_frames_of(&body) {
+            return (top, Some(total));
+        }
+        let Ok(body) = self
+            .client
+            .request("stackTrace", json!({"threadId": thread, "startFrame": 0}))
+            .await
+        else {
+            return (top, None);
+        };
+        (top, Some(frames_of(&body).len()))
+    }
+
+    /// Resumes the thread of a stop that passes the step over. The step keeps its lines,
+    /// so the stepping thread still stops on them. A stop that stopped every thread
+    /// resumes every thread; any other stop resumes its own thread only.
+    async fn resume_passed_stop(&self, thread: i64, all_threads: bool) {
+        let arguments = if all_threads {
+            json!({"threadId": thread})
+        } else {
+            json!({"threadId": thread, "singleThread": true})
+        };
+        let _ = self.client.request("continue", arguments).await;
+    }
+
+    /// Takes the step over of the window away with its breakpoints.
+    async fn clear_step_over(&mut self) {
+        if let Some(step) = self.step_over.take() {
+            for file in step.lines.keys() {
+                self.send_breakpoints(file).await;
+            }
+        }
+    }
+
     fn clear_stop(&mut self) {
         self.state.frames.clear();
         self.state.scopes.clear();
@@ -764,8 +1008,50 @@ impl Session {
     async fn command(&mut self, command: Command) -> Result<bool, crate::client::Error> {
         match command {
             Command::Continue => {
+                // Resume cancels the step over of the window and the step request the
+                // adapter may still have on its way.
+                self.clear_step_over().await;
+                if self.step_pending {
+                    self.step_cancelled = true;
+                }
                 let arguments = json!({"threadId": self.thread_or_zero()});
                 let _ = self.client.request("continue", arguments).await;
+                self.state.state = DebugState::Running;
+                self.clear_stop();
+            }
+            Command::StepOver { groups } => {
+                self.clear_step_over().await;
+                let mut lines: BTreeMap<PathBuf, BTreeSet<u32>> = BTreeMap::new();
+                for (file, wanted) in groups {
+                    let found: BTreeSet<u32> =
+                        wanted.into_iter().filter(|line| *line > 0).collect();
+                    if !found.is_empty() {
+                        lines.entry(file).or_default().extend(found);
+                    }
+                }
+                if lines.is_empty() {
+                    let arguments = json!({"threadId": self.thread_or_zero()});
+                    let _ = self.client.request("next", arguments).await;
+                    self.step_pending = true;
+                    self.step_cancelled = false;
+                } else {
+                    let files: Vec<PathBuf> = lines.keys().cloned().collect();
+                    // The depth the step starts in is read the way every stop reads it.
+                    let depth = match self.state.current_thread {
+                        Some(thread) => self.stack_probe(thread).await.1,
+                        None => None,
+                    };
+                    self.step_over = Some(StepOver {
+                        lines,
+                        thread: self.state.current_thread,
+                        depth,
+                    });
+                    for file in files {
+                        self.send_breakpoints(&file).await;
+                    }
+                    let arguments = json!({"threadId": self.thread_or_zero()});
+                    let _ = self.client.request("continue", arguments).await;
+                }
                 self.state.state = DebugState::Running;
                 self.clear_stop();
             }
@@ -774,6 +1060,7 @@ impl Session {
                 let _ = self.client.request("pause", arguments).await;
             }
             Command::Next | Command::StepIn | Command::ForceStepIn | Command::StepOut => {
+                self.clear_step_over().await;
                 let command = match command {
                     Command::Next => "next",
                     Command::StepIn | Command::ForceStepIn => "stepIn",
@@ -781,6 +1068,8 @@ impl Session {
                 };
                 let arguments = json!({"threadId": self.thread_or_zero()});
                 let _ = self.client.request(command, arguments).await;
+                self.step_pending = true;
+                self.step_cancelled = false;
                 self.state.state = DebugState::Running;
                 self.clear_stop();
             }
@@ -801,6 +1090,8 @@ impl Session {
                     "targetId": target,
                 });
                 let _ = self.client.request("stepIn", arguments).await;
+                self.step_pending = true;
+                self.step_cancelled = false;
                 self.state.state = DebugState::Running;
                 self.state.step_targets = None;
                 self.clear_stop();
@@ -1288,6 +1579,13 @@ fn threads_of(body: &Value) -> Vec<Thread> {
         .unwrap_or_default()
 }
 
+/// The number of frames of a stack the adapter gives in total, when it gives one.
+fn total_frames_of(body: &Value) -> Option<usize> {
+    body.get("totalFrames")
+        .and_then(Value::as_u64)
+        .and_then(|total| usize::try_from(total).ok())
+}
+
 fn frames_of(body: &Value) -> Vec<Frame> {
     body.get("stackFrames")
         .and_then(Value::as_array)
@@ -1352,10 +1650,39 @@ fn scopes_of(body: &Value) -> Vec<Scope> {
                         .get("expensive")
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
+                    hint: item
+                        .get("presentationHint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The `presentationHint` of a variable: its kind and its attributes.
+fn presentation_hint_of(item: &Value) -> VariableHint {
+    let Some(hint) = item.get("presentationHint") else {
+        return VariableHint::default();
+    };
+    VariableHint {
+        kind: hint
+            .get("kind")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        attributes: hint
+            .get("attributes")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    }
 }
 
 fn variables_of(body: &Value) -> Vec<Variable> {
@@ -1388,6 +1715,7 @@ fn variables_of(body: &Value) -> Vec<Variable> {
                         .and_then(Value::as_str)
                         .filter(|name| !name.trim().is_empty())
                         .map(str::to_owned),
+                    hint: presentation_hint_of(item),
                 })
                 .collect()
         })
@@ -1511,6 +1839,35 @@ mod tests {
     }
 
     #[test]
+    fn the_presentation_hints_of_variables_and_scopes_are_read() {
+        let body = json!({
+            "scopes": [
+                {"name": "Local", "presentationHint": "locals", "variablesReference": 1000},
+                {"name": "Static", "variablesReference": 2000}
+            ],
+            "variables": [
+                {
+                    "name": "mockMvc",
+                    "value": "MockMvc@71",
+                    "type": "MockMvc",
+                    "variablesReference": 71,
+                    "presentationHint": {"kind": "property", "attributes": ["static", "constant"]}
+                },
+                {"name": "count", "value": "3", "type": "int", "variablesReference": 0}
+            ]
+        });
+
+        let scopes = scopes_of(&body);
+        assert_eq!(scopes[0].hint, "locals");
+        assert_eq!(scopes[1].hint, "");
+
+        let variables = variables_of(&body);
+        assert_eq!(variables[0].hint.kind, "property");
+        assert!(variables[0].hint.is_static());
+        assert_eq!(variables[1].hint, VariableHint::default());
+    }
+
+    #[test]
     fn the_capabilities_name_the_requests_of_methods_and_fields() {
         let capabilities = capabilities_of(&json!({
             "supportsFunctionBreakpoints": true,
@@ -1586,6 +1943,88 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the session did not stop");
+    }
+
+    async fn wait_reason(debugger: &crate::model::Debugger, reason: &str) -> Arc<Snapshot> {
+        for _ in 0..400 {
+            if let Some(snapshot) = debugger.poll()
+                && matches!(&snapshot.state, DebugState::Stopped { reason: found } if found == reason)
+            {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session did not stop with the reason {reason}");
+    }
+
+    async fn wait_stops(debugger: &crate::model::Debugger, stops: u64) -> Arc<Snapshot> {
+        for _ in 0..400 {
+            if let Some(snapshot) = debugger.poll()
+                && snapshot.stops >= stops
+                && matches!(snapshot.state, DebugState::Stopped { .. })
+            {
+                return snapshot;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session did not make {stops} stops");
+    }
+
+    async fn wait_running(debugger: &crate::model::Debugger) {
+        for _ in 0..400 {
+            if let Some(snapshot) = debugger.poll()
+                && snapshot.state == DebugState::Running
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the session did not run");
+    }
+
+    /// Resume cancels a step the adapter keeps on its way: its delayed stop is not a
+    /// stop of the window, and the program runs on to the next real stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resume_cancels_a_pending_step() {
+        let server = lang_fixture::MockDap::start_with_pending_step().unwrap();
+        let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
+        let (snapshots, incoming) = std::sync::mpsc::channel();
+        let launch = launch_at(server.address().to_owned());
+        let running = tokio::spawn(run(launch, receiver, snapshots));
+        let debugger = crate::model::Debugger::new(commands, incoming);
+
+        let stopped = wait_stopped(&debugger).await;
+        assert_eq!(stopped.stops, 1);
+        debugger.send(Command::Next);
+        wait_running(&debugger).await;
+        // Pause leaves the step of the adapter on its way.
+        debugger.send(Command::Pause);
+        let paused = wait_stops(&debugger, 2).await;
+        assert_eq!(
+            paused.state,
+            DebugState::Stopped {
+                reason: "pause".into()
+            }
+        );
+        debugger.send(Command::Continue);
+        let resumed = wait_reason(&debugger, "breakpoint").await;
+        assert_eq!(
+            resumed.stops, 3,
+            "the delayed step stop is not a stop of the window"
+        );
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request["command"] == "continue")
+                .count(),
+            2,
+            "the cancelled step is continued once more by the session"
+        );
+
+        debugger.send(Command::Disconnect);
+        running.await.unwrap().unwrap();
+        server.join();
     }
 
     /// The three requests of this kind reach the adapter, with the fields it reads.

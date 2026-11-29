@@ -1314,8 +1314,11 @@ impl EditorState {
         self.edit(|buffer| commands::insert(buffer, &text, EditSource::User))
     }
 
-    /// Ctrl+V: like typing, but the lines after the first take the indent of the caret
-    /// line, and the indentation of the pasted block keeps its own shape above that.
+    /// Ctrl+V: a block pasted at the start of a line takes the indent of the block the
+    /// caret stands in, as IDEA does with "Indent each line": the first line gets that
+    /// indent and the others keep their place relative to it. After text of a line, the lines
+    /// after the first take the indent of the line. The plain paste of Ctrl+Alt+Shift+V
+    /// comes in as it is.
     pub fn paste(&mut self, text: &str) -> Option<Change> {
         self.catch_up();
         if self.is_read_only() || text.is_empty() {
@@ -1326,14 +1329,57 @@ impl EditorState {
             let change = self.block_insert(&text, EditKind::Command);
             return self.finish(change);
         }
-        if !text.contains(['\n', '\r']) {
-            return self.type_text(text);
-        }
         let text = normalize_newlines(text);
+        let selections = self.buffer.selections().clone();
+        let single = selections.len() == 1 && selections.primary().is_empty();
+        if !single {
+            // A selection or several carets keep the rule they had: a single line goes in
+            // as it is, and the lines of a block follow the indent of the primary line.
+            if !text.contains('\n') {
+                return self.type_text(&text);
+            }
+            let store = self.buffer.snapshot();
+            let base = line_indent(&store, selections.primary().head);
+            let pasted = reindent_paste(&text, &base, false);
+            return self.edit(|buffer| commands::insert(buffer, &pasted, EditSource::User));
+        }
         let store = self.buffer.snapshot();
-        let head = self.buffer.selections().primary().head;
-        let base = line_indent(&store, head);
-        let pasted = reindent_paste(&text, &base);
+        let head = selections.primary().head;
+        let line = store.offset_to_line(head);
+        let line_start = store.line_to_offset(line);
+        let line_end = store.line_end(line);
+        let before = store.slice(line_start..head);
+        // A paste after text of a line: the lines after the first take the indent of the
+        // line, and the block keeps its own shape above it.
+        if !before.trim().is_empty() {
+            if !text.contains('\n') {
+                return self.type_text(&text);
+            }
+            let pasted = reindent_paste(&text, &line_indent(&store, head), false);
+            return self.edit(|buffer| commands::insert(buffer, &pasted, EditSource::User));
+        }
+        let at_start = before.is_empty();
+        if !at_start && !text.contains('\n') {
+            // A single line after the indent of a line goes in as it always did.
+            return self.type_text(&text);
+        }
+        let empty_line = store.slice(line_start..line_end).trim().is_empty();
+        let base = if at_start {
+            // The caret starts the line: the block takes the indent the line itself would
+            // get, which the same rule as Enter gives from the line above.
+            let (parsed, unit) = self.take_parsed();
+            let base = indent_of_line(&store, parsed.as_ref(), line, &unit);
+            self.parsed = parsed;
+            base
+        } else {
+            line_indent(&store, head)
+        };
+        let pasted = reindent_paste(&text, &base, at_start);
+        if empty_line && at_start {
+            // An empty line of the body is replaced by the block at the indent of the
+            // caret: the indent an empty line already has goes with it.
+            return self.replace_range(Some(line_start..line_end), &pasted, false);
+        }
         self.edit(|buffer| commands::insert(buffer, &pasted, EditSource::User))
     }
 
@@ -1444,24 +1490,7 @@ impl EditorState {
         let (parsed, unit) = self.take_parsed();
         let change = editing::reindent(
             &mut self.buffer,
-            |store, line| {
-                if line == 0 {
-                    return String::new();
-                }
-                let mut above = line - 1;
-                while above > 0 && store.line_text(above).trim().is_empty() {
-                    above -= 1;
-                }
-                let mut indent = indent_for(store, parsed.as_ref(), store.line_end(above), &unit);
-                let closes = store
-                    .line_text(line)
-                    .trim_start()
-                    .starts_with(['}', ')', ']']);
-                if closes && indent.ends_with(&unit) {
-                    indent.truncate(indent.len() - unit.len());
-                }
-                indent
-            },
+            |store, line| indent_of_line(store, parsed.as_ref(), line, &unit),
             EditSource::User,
         );
         self.parsed = parsed;
@@ -3149,14 +3178,32 @@ fn tab_spaces(store: &RopeStore, heads: &[usize], tab_width: usize, step: usize)
     spaces
 }
 
-/// The lines of a pasted text after the first take `base`, and the piece of indentation
-/// that all of them share is dropped first, so a block keeps its own shape. A block
-/// copied from the first character of `if (x) {` to its `}` has a first line with no
-/// indentation of its own: when the first line is not indented and the last one closes a
-/// bracket, the first line does not count for the shared indentation. A block copied from
-/// the start of its line, as `one` and `  two`, keeps its shape.
-fn reindent_paste(text: &str, base: &str) -> String {
+/// The lines of a pasted text take `base`, and the piece of indentation that all of them
+/// share is dropped first, so a block keeps its own shape. With `first`, the block starts
+/// at the caret on a line of its own: every line takes `base` and the lines after the
+/// first keep their place relative to it. Without it, the caret stands after the indent of
+/// the line, which the first line keeps. A block copied from the first character of
+/// `if (x) {` to its `}` has a first line with no indentation of its own: when that line
+/// is not indented and the last one closes a bracket, it does not count for the shared
+/// indentation. A block copied from the start of its line, as `one` and `  two`, keeps its
+/// shape.
+fn reindent_paste(text: &str, base: &str, first: bool) -> String {
     let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::with_capacity(text.len() + base.len() * lines.len());
+    if first {
+        let offset = indent_prefix(lines.first().copied().unwrap_or(""));
+        for (index, line) in lines.iter().enumerate() {
+            if index > 0 {
+                out.push('\n');
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            out.push_str(base);
+            out.push_str(line.strip_prefix(offset).unwrap_or(line));
+        }
+        return out;
+    }
     let closes = lines
         .iter()
         .rev()
@@ -3168,7 +3215,6 @@ fn reindent_paste(text: &str, base: &str) -> String {
     } else {
         common_indent(&lines)
     };
-    let mut out = String::with_capacity(text.len() + base.len() * lines.len());
     for (index, line) in lines.iter().enumerate() {
         if index > 0 {
             out.push('\n');
@@ -3181,6 +3227,34 @@ fn reindent_paste(text: &str, base: &str) -> String {
         out.push_str(line.strip_prefix(&common).unwrap_or(line));
     }
     out
+}
+
+/// The spaces or tabs `line` starts with.
+fn indent_prefix(line: &str) -> &str {
+    &line[..line.len() - line.trim_start_matches([' ', '\t']).len()]
+}
+
+/// The indent of a line of the block that starts under `line`, from the line above it and
+/// the parse of the language: the same rule the editor uses for the line a new one starts
+/// on, one step deeper after a line that opens a block and one step less on a line that
+/// starts with a closing bracket.
+fn indent_of_line(store: &RopeStore, parsed: Option<&Parsed>, line: usize, unit: &str) -> String {
+    if line == 0 {
+        return String::new();
+    }
+    let mut above = line - 1;
+    while above > 0 && store.line_text(above).trim().is_empty() {
+        above -= 1;
+    }
+    let mut indent = indent_for(store, parsed, store.line_end(above), unit);
+    let closes = store
+        .line_text(line)
+        .trim_start()
+        .starts_with(['}', ')', ']']);
+    if closes && indent.ends_with(unit) {
+        indent.truncate(indent.len() - unit.len());
+    }
+    indent
 }
 
 /// The indentation every non-empty line starts with.

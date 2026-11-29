@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use editor_view::EditorView;
 use lang_api::Severity;
@@ -20,7 +21,7 @@ use crate::git::{CommitOutcome, GitState, Kind, relative_of, short_commit};
 use crate::inspect::ActiveInspect;
 use crate::project_state::project_key;
 use crate::prompt::{Prompt, TextField};
-use crate::shelf::{Shelf, ShelfStore, UnshelveDialog};
+use crate::shelf::{Shelf, ShelfRow, ShelfStore, UnshelveDialog, created_label, shelf_rows};
 
 const GROUP: &str = "left-panel";
 const ROW_MARGIN: f32 = SPACE_L;
@@ -268,43 +269,6 @@ struct ShelfPreview {
     base: String,
     current: String,
     hunks: Vec<vcs::Hunk>,
-}
-
-/// One row of the tree of a shelf: a folder or one of its files.
-struct ShelfEntry {
-    depth: usize,
-    label: String,
-    file: Option<usize>,
-}
-
-/// The files of a shelf as a tree: folders first, then the files inside them.
-fn shelf_entries(files: &[String]) -> Vec<ShelfEntry> {
-    let mut paths: Vec<(usize, Vec<&str>)> = files
-        .iter()
-        .enumerate()
-        .map(|(index, file)| (index, file.split('/').collect()))
-        .collect();
-    paths.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut shown: HashSet<String> = HashSet::new();
-    let mut entries = Vec::new();
-    for (index, parts) in paths {
-        for depth in 1..parts.len() {
-            let folder = parts[..depth].join("/");
-            if shown.insert(folder) {
-                entries.push(ShelfEntry {
-                    depth: depth - 1,
-                    label: parts[depth - 1].to_string(),
-                    file: None,
-                });
-            }
-        }
-        entries.push(ShelfEntry {
-            depth: parts.len().saturating_sub(1),
-            label: parts.last().unwrap_or(&"").to_string(),
-            file: Some(index),
-        });
-    }
-    entries
 }
 
 /// How the ticks under a row add up.
@@ -562,7 +526,6 @@ pub struct CommitPanel {
     collapsed: HashSet<String>,
     scroll_files: ScrollHandle,
     scroll_shelves: ScrollHandle,
-    scroll_shelf_files: ScrollHandle,
     scroll_shelf_diff: ScrollHandle,
     /// The keys go to the list of files rather than to the message field.
     files_focused: bool,
@@ -582,6 +545,10 @@ pub struct CommitPanel {
     shelf_selected: Option<usize>,
     shelf_file: Option<usize>,
     shelf_preview: Option<ShelfPreview>,
+    /// The keys of the shelves and folders of the Shelf tree whose rows are closed.
+    shelf_collapsed: HashSet<String>,
+    /// Whether the files of the Shelf tree are grouped by their folders.
+    shelf_grouped: bool,
     /// The serial of the shelf list read in the background, so a late one is dropped.
     shelves_serial: u64,
     /// The serial of the preview read in the background, so a late one is dropped.
@@ -652,7 +619,6 @@ impl CommitPanel {
                 collapsed: HashSet::new(),
                 scroll_files: ScrollHandle::new(),
                 scroll_shelves: ScrollHandle::new(),
-                scroll_shelf_files: ScrollHandle::new(),
                 scroll_shelf_diff: ScrollHandle::new(),
                 files_focused: false,
                 amend,
@@ -667,6 +633,8 @@ impl CommitPanel {
                 shelf_selected: None,
                 shelf_file: None,
                 shelf_preview: None,
+                shelf_collapsed: HashSet::new(),
+                shelf_grouped: false,
                 shelves_serial: 0,
                 preview_serial: 0,
                 analyzing: None,
@@ -1144,8 +1112,10 @@ impl CommitPanel {
         cx.notify();
     }
 
-    fn select_shelf_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.shelf_file = Some(index);
+    /// Selects a file of a shelf and reads its diff. A file of another shelf selects that shelf.
+    fn select_shelf_file(&mut self, shelf: usize, file: usize, cx: &mut Context<Self>) {
+        self.shelf_selected = Some(shelf);
+        self.shelf_file = Some(file);
         self.refresh_shelf_preview(cx);
         cx.notify();
     }
@@ -2288,6 +2258,7 @@ impl CommitPanel {
                             .map_or(0, |index| index.saturating_sub(1)),
                     );
                     self.shelf_file = None;
+                    self.refresh_shelf_preview(cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -2299,6 +2270,7 @@ impl CommitPanel {
                             .map_or(0, |index| (index + 1).min(count)),
                     );
                     self.shelf_file = None;
+                    self.refresh_shelf_preview(cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -3097,36 +3069,328 @@ impl CommitPanel {
             )
     }
 
-    fn shelf_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let shelf = &self.shelves[index];
-        let selected = self.shelf_selected == Some(index);
-        let name = shelf.name.clone();
-        let files = shelf.files.len();
+    /// The icons above the Shelf tree: Unshelve, Delete, Show Diff, Group By Directory, Expand
+    /// All and Collapse All. Unshelve, Delete and Show Diff act as their menus do.
+    fn shelf_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let grouped = self.shelf_grouped;
         div()
-            .id(("shelf-row", index))
-            .debug_selector(move || format!("shelf-row-{index}"))
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(SPACE_S))
             .flex_none()
-            .h(px(ROW_HEIGHT))
-            .mx(px(ROW_MARGIN))
-            .px(px(ROW_PADDING_X))
-            .rounded(px(ROW_RADIUS))
-            .when(selected, |this| this.bg(theme.selection_inactive))
-            .when(!selected, |this| {
-                let hover = theme.selection_hover;
-                this.hover(move |style| style.bg(hover))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_shelf(index, cx)))
-            .child(div().flex_1().min_w_0().truncate().child(name))
+            .px(px(ROW_MARGIN))
+            .pt(px(SPACE_S))
             .child(
-                div()
-                    .text_color(theme.text_secondary)
-                    .child(format!("{files} file(s)")),
+                tree_button(
+                    "shelf-unshelve",
+                    "general/download",
+                    "Unshelve",
+                    Some("Ctrl+Shift+U".into()),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.ask_unshelve(window, cx))),
+            )
+            .child(
+                tree_button("shelf-delete", "general/delete", "Delete", None, theme)
+                    .on_click(cx.listener(|this, _, window, cx| this.delete_shelf(window, cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-show-diff",
+                    "general/diff",
+                    "Show Diff",
+                    Some("Ctrl+D".into()),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.show_diff(window, cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-group",
+                    "nodes/folder",
+                    "Group By Directory",
+                    None,
+                    theme,
+                )
+                .when(grouped, |this| this.bg(theme.selection_inactive))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.shelf_grouped = !this.shelf_grouped;
+                    cx.notify();
+                })),
+            )
+            .child(
+                tree_button(
+                    "shelf-expand",
+                    "general/expandAll",
+                    "Expand All",
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.expand_all_shelves(cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-collapse",
+                    "general/collapseAll",
+                    "Collapse All",
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.collapse_all_shelves(cx))),
             )
     }
 
+    /// Opens every shelf and folder of the Shelf tree.
+    fn expand_all_shelves(&mut self, cx: &mut Context<Self>) {
+        self.shelf_collapsed.clear();
+        cx.notify();
+    }
+
+    /// Closes every shelf and folder of the Shelf tree.
+    fn collapse_all_shelves(&mut self, cx: &mut Context<Self>) {
+        self.shelf_collapsed = shelf_rows(&self.shelves, &HashSet::new(), true)
+            .into_iter()
+            .filter(|row| row.node.file.is_none())
+            .map(|row| row.node.key)
+            .collect();
+        cx.notify();
+    }
+
+    /// Opens a closed shelf or folder of the Shelf tree, or closes an open one.
+    fn toggle_shelf_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.shelf_collapsed.remove(key) {
+            self.shelf_collapsed.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// One row of the Shelf tree. A shelf is a heading with its icon, its name and its creation
+    /// time. A folder has its arrow and its icon. A file has its icon, its name in the colour of
+    /// its change and, when the files are not grouped, its folder in grey.
+    fn shelf_tree_row(
+        &self,
+        position: usize,
+        row: &ShelfRow,
+        icons: &FileIcons,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let node = &row.node;
+        let shelf_index = row.shelf;
+        let shelf = &self.shelves[shelf_index];
+        let file = node.file;
+        // A shelf or a file can be selected; a folder is only opened and closed.
+        let selected = node.kind != NodeKind::Folder
+            && self.shelf_selected == Some(shelf_index)
+            && match file {
+                Some(index) => self.shelf_file == Some(index),
+                None => self.shelf_file.is_none(),
+            };
+        let hover = theme.selection_hover;
+        let indent = node.depth as f32 * change_tree::INDENT;
+        let selector = match node.kind {
+            NodeKind::Folder => format!("shelf-folder-{shelf_index}-{}", node.path),
+            NodeKind::File => format!("shelf-file-{shelf_index}-{}", file.unwrap_or_default()),
+            _ => format!("shelf-row-{shelf_index}"),
+        };
+        let arrow_selector = format!("{selector}-arrow");
+        let icon_selector = format!("{selector}-icon");
+        let name_selector = format!("{selector}-name");
+        let date_selector = format!("{selector}-date");
+        let path_selector = format!("{selector}-path");
+
+        let arrow = match node.kind {
+            NodeKind::File => div().size(px(16.)).flex_none().into_any_element(),
+            _ => {
+                let key = node.key.clone();
+                let (label, arrow_icon): (SharedString, &'static str) = if node.open {
+                    ("Collapse".into(), "general/chevronDown")
+                } else {
+                    ("Expand".into(), "general/chevronRight")
+                };
+                div()
+                    .id(("shelf-arrow", position))
+                    .debug_selector(move || arrow_selector.clone())
+                    .size(px(16.))
+                    .flex_none()
+                    .tooltip(move |_, cx| tooltip(label.clone(), None, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The arrow opens or closes the row; the row itself only selects it.
+                        cx.stop_propagation();
+                        this.toggle_shelf_node(&key, cx);
+                    }))
+                    .child(icon(arrow_icon, theme))
+                    .into_any_element()
+            }
+        };
+        let (icon_name, name_color) = match (node.kind, file) {
+            (NodeKind::Folder, _) => (Some(FOLDER_ICON), theme.text),
+            (NodeKind::File, Some(_)) => (
+                Some(icons.icon_for(Path::new(&node.path))),
+                shelf
+                    .kinds
+                    .get(&node.path)
+                    .copied()
+                    .unwrap_or(Kind::Modified)
+                    .color(theme),
+            ),
+            _ => (Some("general/stash"), theme.text),
+        };
+        let date = match node.kind {
+            NodeKind::Group => shelf_created_text(shelf),
+            _ => None,
+        };
+        // Grouped files sit under their folder rows; flat files show their folder in grey.
+        let folder = match node.kind {
+            NodeKind::File if !self.shelf_grouped => node
+                .path
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_owned()),
+            _ => None,
+        };
+        let heading = node.kind == NodeKind::Group;
+        let base = div()
+            .id(("shelf-tree-row", position))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(indent + ROW_PADDING_X))
+            .pr(px(ROW_PADDING_X))
+            .rounded(px(ROW_RADIUS))
+            .when(selected, |this| this.bg(theme.selection_inactive))
+            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+            .child(arrow)
+            .children(icon_name.map(|name| {
+                div()
+                    .flex_none()
+                    .ml(px(SPACE_S))
+                    .debug_selector(move || icon_selector.clone())
+                    .child(icon(name, theme))
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .when(icon_name.is_some(), |this| this.ml(px(TREE_ICON_GAP)))
+                    .debug_selector(move || name_selector.clone())
+                    .text_color(name_color)
+                    .when(heading, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(node.label.clone()),
+            )
+            .children(date.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || date_selector.clone())
+                    .child(text)
+            }))
+            .children(folder.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || path_selector.clone())
+                    .child(text)
+            }));
+        let base = match (node.kind, file) {
+            (NodeKind::File, Some(index)) => {
+                let open_diff = cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.select_shelf_file(shelf_index, index, cx);
+                    if event.click_count() >= 2 {
+                        this.open_shelf_diff(index, window, cx);
+                    }
+                });
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_shelf_file_menu(shelf_index, index, event.position, cx)
+                });
+                base.on_click(open_diff)
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+            (NodeKind::Folder, _) => {
+                let key = node.key.clone();
+                base.on_click(cx.listener(move |this, _, _, cx| this.toggle_shelf_node(&key, cx)))
+            }
+            _ => {
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_shelf_menu(shelf_index, event.position, cx)
+                });
+                base.on_click(cx.listener(move |this, _, _, cx| this.select_shelf(shelf_index, cx)))
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+        };
+        div()
+            .id(("shelf-row-wrap", position))
+            .w_full()
+            .px(px(ROW_MARGIN))
+            .child(base)
+            .into_any_element()
+    }
+
+    /// The diff of the selected file of the shelf, under the tree. With no file selected the
+    /// pane says how to select one.
+    fn shelf_preview_pane(
+        &self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut lines: Vec<AnyElement> = Vec::new();
+        match (self.shelf_file, &self.shelf_preview) {
+            (None, _) => lines.push(
+                div()
+                    .debug_selector(|| "shelf-hint".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("Select a file to see its changes")
+                    .into_any_element(),
+            ),
+            // The diff of the file is read in the background, so the pane waits for it.
+            (Some(_), None) => {}
+            (Some(_), Some(preview)) if preview.hunks.is_empty() => lines.push(
+                div()
+                    .debug_selector(|| "shelf-no-changes".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("No changes")
+                    .into_any_element(),
+            ),
+            (Some(_), Some(preview)) => {
+                for hunk in &preview.hunks {
+                    let rows = crate::diff_view::code_hunk_lines(
+                        &preview.base,
+                        &preview.current,
+                        hunk,
+                        theme,
+                    );
+                    lines.push(rows.into_any_element());
+                }
+            }
+        }
+        scrollable(
+            "shelf-diff",
+            &self.scroll_shelf_diff,
+            div()
+                .id("shelf-diff")
+                .debug_selector(|| "shelf-diff".to_owned())
+                .flex()
+                .flex_col()
+                .px(px(SPACE_M))
+                .pt(px(SPACE_S))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_shelf_diff)
+                .children(lines),
+            theme,
+            window,
+            cx,
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    /// The Shelf tab: the icons, the tree of the shelves and their files, and the diff of the
+    /// selected file under the tree, which share the height of the tab.
     fn shelf_body(
         &mut self,
         theme: &Theme,
@@ -3134,102 +3398,25 @@ impl CommitPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.shelves.is_empty() {
-            return div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_color(theme.text_secondary)
-                .child("No shelves")
-                .into_any_element();
+            return shelf_empty(theme).into_any_element();
         }
-        let rows: Vec<AnyElement> = (0..self.shelves.len())
-            .map(|index| self.shelf_row(index, theme, cx).into_any_element())
+        let icons = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.icons().clone())
+            .unwrap_or_default();
+        let rows = shelf_rows(&self.shelves, &self.shelf_collapsed, self.shelf_grouped);
+        let elements: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| self.shelf_tree_row(position, row, &icons, theme, cx))
             .collect();
-        let selected = self
-            .shelf_selected
-            .and_then(|index| self.shelves.get(index));
-        let mut files: Vec<AnyElement> = Vec::new();
-        let mut diff: Vec<AnyElement> = Vec::new();
-        if let Some(shelf) = selected {
-            let names = shelf.files.clone();
-            for (row, entry) in shelf_entries(&names).into_iter().enumerate() {
-                match entry.file {
-                    Some(index) => {
-                        let chosen = self.shelf_file == Some(index);
-                        let name = entry.label.clone();
-                        let indent = ROW_PADDING_X + entry.depth as f32 * SPACE_L;
-                        files.push(
-                            div()
-                                .id(("shelf-file", index))
-                                .debug_selector(move || format!("shelf-file-{index}"))
-                                .flex()
-                                .items_center()
-                                .flex_none()
-                                .h(px(ROW_HEIGHT))
-                                .mx(px(ROW_MARGIN))
-                                .pl(px(indent))
-                                .pr(px(ROW_PADDING_X))
-                                .rounded(px(ROW_RADIUS))
-                                .when(chosen, |this| this.bg(theme.selection_inactive))
-                                .hover({
-                                    let hover = theme.selection_hover;
-                                    move |style| style.bg(hover)
-                                })
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        this.select_shelf_file(index, cx);
-                                        if event.click_count() >= 2 {
-                                            this.open_shelf_diff(index, window, cx);
-                                        }
-                                    },
-                                ))
-                                .child(name)
-                                .into_any_element(),
-                        );
-                    }
-                    None => {
-                        let name = entry.label.clone();
-                        let indent = ROW_PADDING_X + entry.depth as f32 * SPACE_L;
-                        files.push(
-                            div()
-                                .id(("shelf-folder", row))
-                                .debug_selector(move || format!("shelf-folder-{row}"))
-                                .flex()
-                                .items_center()
-                                .flex_none()
-                                .h(px(ROW_HEIGHT))
-                                .mx(px(ROW_MARGIN))
-                                .pl(px(indent))
-                                .pr(px(ROW_PADDING_X))
-                                .text_color(theme.text_secondary)
-                                .child(name)
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-            if let Some(preview) = &self.shelf_preview {
-                for hunk in &preview.hunks {
-                    let rows =
-                        crate::diff_view::hunk_lines(&preview.base, &preview.current, hunk, theme);
-                    diff.push(rows.into_any_element());
-                }
-            }
-            if diff.is_empty() {
-                diff.push(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child("No changes")
-                        .into_any_element(),
-                );
-            }
-        }
+        let preview = self.shelf_preview_pane(theme, window, cx);
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(self.shelf_toolbar(theme, cx))
             .child(
                 scrollable(
                     "shelf-list",
@@ -3238,121 +3425,177 @@ impl CommitPanel {
                         .id("shelf-list")
                         .flex()
                         .flex_col()
-                        .max_h(px(220.))
                         .pt(px(SPACE_S))
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll_shelves)
-                        .children(rows),
+                        .children(elements),
                     theme,
                     window,
                     cx,
                 )
-                .flex_none(),
+                .flex_1()
+                .min_h_0(),
             )
-            .when(selected.is_some(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .flex_none()
-                        .px(px(ROW_MARGIN))
-                        .h(px(24.))
-                        .text_color(theme.text_secondary)
-                        .child("Files")
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("shelf-unshelve")
-                                        .debug_selector(|| "shelf-unshelve".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Unshelve...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.ask_unshelve(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("shelf-rename")
-                                        .debug_selector(|| "shelf-rename".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Rename...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.ask_rename_shelf(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("shelf-delete")
-                                        .debug_selector(|| "shelf-delete".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Delete...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.delete_shelf(window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    scrollable(
-                        "shelf-files",
-                        &self.scroll_shelf_files,
-                        div()
-                            .id("shelf-files")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_shelf_files)
-                            .children(files),
-                        theme,
-                        window,
-                        cx,
-                    )
-                    .flex_none(),
-                )
-                .child(
-                    scrollable(
-                        "shelf-diff",
-                        &self.scroll_shelf_diff,
-                        div()
-                            .id("shelf-diff")
-                            .debug_selector(|| "shelf-diff".to_owned())
-                            .flex()
-                            .flex_col()
-                            .px(px(SPACE_M))
-                            .pt(px(SPACE_S))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_shelf_diff)
-                            .children(diff),
-                        theme,
-                        window,
-                        cx,
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                )
-            })
+            .child(div().h(px(1.)).flex_none().bg(theme.popup_border))
+            .child(preview)
             .into_any_element()
     }
+
+    /// The menu of a shelf: Unshelve, Rename and Delete. The row is selected first, as the menu
+    /// acts on the selected shelf.
+    fn show_shelf_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select_shelf(index, cx);
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Unshelve...", move |window, cx| {
+                    me.update(cx, |this, cx| this.ask_unshelve(window, cx)).ok();
+                })
+                .icon("general/download"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(MenuEntry::new("Rename...", move |window, cx| {
+                me.update(cx, |this, cx| this.ask_rename_shelf(window, cx))
+                    .ok();
+            }));
+        }
+        entries.push(MenuEntry::separator());
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Delete", move |window, cx| {
+                    me.update(cx, |this, cx| this.delete_shelf(window, cx)).ok();
+                })
+                .icon("general/delete"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// The menu of a file of a shelf: Show Diff, Unshelve and Delete.
+    fn show_shelf_file_menu(
+        &mut self,
+        shelf: usize,
+        file: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_shelf_file(shelf, file, cx);
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Show Diff", move |window, cx| {
+                    me.update(cx, |this, cx| this.show_diff(window, cx)).ok();
+                })
+                .icon("general/diff")
+                .keys("ctrl-d"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Unshelve...", move |window, cx| {
+                    me.update(cx, |this, cx| this.ask_unshelve(window, cx)).ok();
+                })
+                .icon("general/download"),
+            );
+        }
+        entries.push(MenuEntry::separator());
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Delete", move |window, cx| {
+                    me.update(cx, |this, cx| this.delete_shelf_file(file, window, cx))
+                        .ok();
+                })
+                .icon("general/delete"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Takes one file out of the selected shelf after a question. The other files stay in the
+    /// shelf, and the shelf goes away with its last file.
+    fn delete_shelf_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shelf) = self.selected_shelf() else {
+            return;
+        };
+        let Some(path) = shelf.files.get(index).cloned() else {
+            return;
+        };
+        let id = shelf.id.clone();
+        let store = self.shelf_store.clone();
+        let me = cx.weak_entity();
+        let question = format!("Delete {path} from shelf {}?", shelf.name);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                Prompt::ask(
+                    "Delete File",
+                    &question,
+                    move |cx| {
+                        if let Err(error) = store.remove_applied(&id, std::slice::from_ref(&path)) {
+                            eprintln!("file is not deleted from the shelf: {error}");
+                        }
+                        me.update(cx, |this, cx| this.reload_shelves(false, cx))
+                            .ok();
+                    },
+                    workspace,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    }
+}
+
+/// The Shelf tab without shelves: the title and a hint, in the middle of the tab.
+fn shelf_empty(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_S))
+        .child(
+            div()
+                .debug_selector(|| "shelf-empty".to_owned())
+                .child("No shelved changes"),
+        )
+        .child(
+            div()
+                .text_color(theme.text_secondary)
+                .child("Shelve changes from the Commit tab"),
+        )
+}
+
+/// The creation time of a shelf for its heading, such as `Today 15:40`. When the system cannot
+/// give the zone of the time, the heading shows the date alone, in UTC.
+fn shelf_created_text(shelf: &Shelf) -> Option<String> {
+    let seconds = shelf.created_seconds()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    Some(match ::platform::zone_minutes_at(seconds) {
+        Some(zone) => created_label(seconds, zone, now),
+        None => ui_kit::time::date_of(seconds),
+    })
 }
 
 /// The question after Inspect Code found errors: look at them, or commit anyway.
@@ -3529,12 +3772,14 @@ impl Render for CommitPanel {
         let message_empty = self.message.text.is_empty();
         let message_shown = !self.files_focused;
         let head = self.tab_row(&theme, cx);
-        let commit_button = self.button("commit-go", "Commit", true, &theme);
+        // A primary button that cannot act is drawn as a plain one with grey text, not as a
+        // faded accent.
+        let commit_button = self.button("commit-go", "Commit", can_commit, &theme);
         let commit_button = if can_commit {
             commit_button.on_click(cx.listener(|this, _, _, cx| this.commit(false, cx)))
         } else {
             commit_button
-                .opacity(0.4)
+                .text_color(theme.text_secondary)
                 .tooltip(move |_, cx| tooltip(idle_hint, None, cx))
                 .child(
                     div()
@@ -3547,7 +3792,7 @@ impl Render for CommitPanel {
             push_button.on_click(cx.listener(|this, _, _, cx| this.commit(true, cx)))
         } else {
             push_button
-                .opacity(0.4)
+                .text_color(theme.text_secondary)
                 .tooltip(move |_, cx| tooltip(idle_hint, None, cx))
         };
         let body = if self.tab == Tab::Shelf {

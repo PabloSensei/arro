@@ -169,6 +169,44 @@ pub(crate) fn click_menu_row(
     cx.run_until_parked();
 }
 
+/// Opens the submenus on the way to a row and clicks it: the rows below a separator move
+/// the index of every row under them, so the tests name the path instead of counting.
+pub(crate) fn click_menu_path(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    labels: &[&str],
+) {
+    let path = window
+        .read_with(cx, |workspace, _| {
+            let mut level = workspace.menu_entries()?.to_vec();
+            let mut path = Vec::new();
+            for label in labels {
+                let index = level
+                    .iter()
+                    .position(|entry| entry.label.as_ref() == *label)?;
+                path.push(index);
+                level = level[index].submenu.clone();
+            }
+            Some(path)
+        })
+        .unwrap()
+        .unwrap_or_else(|| panic!("the menu has no path {labels:?}"));
+    for depth in 1..=path.len() {
+        let parts: Vec<String> = path[..depth].iter().map(usize::to_string).collect();
+        let selector: &'static str =
+            Box::leak(format!("menu-{}", parts.join("-")).into_boxed_str());
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("no element {selector} on screen"))
+            .center();
+        visual.simulate_click(bounds, Modifiers::default());
+        drop(visual);
+        cx.run_until_parked();
+        draw(cx, window);
+    }
+}
+
 /// Opens a bottom tool window and lets its slide finish: the pointer can only reach a
 /// row that is not clipped by a half-open dock.
 fn show_problems(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
@@ -208,7 +246,9 @@ pub(crate) fn drag_row(
 fn the_editor_menu_cuts_copies_pastes_and_puts_the_caret_at_the_click(cx: &mut TestAppContext) {
     let (_root, window, view) = open_editor(cx, "menu-edit", "alpha\nbeta\n");
 
-    // Cut the line at the caret: the menu runs the same action as Ctrl+X.
+    // Cut the line at the caret: the menu runs the same action as Ctrl+X. Cut and Copy
+    // are rows of a selection, as IDEA shows them.
+    press(cx, window, "shift-down");
     right_click_text(cx, window, 0, 0);
     click_menu_row(cx, window, "Cut");
     assert_eq!(buffer_of(cx, &view), "beta\n");
@@ -274,7 +314,7 @@ fn the_editor_menu_finds_usages_and_renames_with_the_language(cx: &mut TestAppCo
     });
 
     right_click_text(cx, window, 0, 0);
-    click_menu_row(cx, window, "Rename...");
+    click_menu_path(cx, window, &["Refactor", "Rename..."]);
     draw(cx, window);
     assert!(
         bounds_of(cx, window, "rename-popup").size.height > px(0.),

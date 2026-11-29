@@ -435,11 +435,12 @@ fn the_gutter_menu_of_line_five_has_no_editor_rows_and_places_the_breakpoint_the
         has_menu_row(cx, window, "Add Breakpoint")
     });
     for row in [
+        "Show Context Actions",
         "Cut",
         "Copy",
         "Paste",
-        "Paste from History...",
-        "Go to Declaration",
+        "Copy / Paste Special",
+        "Go To",
     ] {
         assert!(
             !has_menu_row(cx, window, row),
@@ -504,7 +505,9 @@ fn the_annotate_row_follows_the_column_and_the_text_keeps_its_own_menu(cx: &mut 
     press(cx, window, "escape");
     let at = text_point(cx, window, 0);
     right_click_at(cx, window, at);
-    wait_for(cx, "the editor menu", |cx| has_menu_row(cx, window, "Cut"));
+    wait_for(cx, "the editor menu", |cx| {
+        has_menu_row(cx, window, "Show Context Actions")
+    });
     assert!(!has_menu_row(cx, window, "✓ Annotate with Git Blame"));
 }
 
@@ -535,7 +538,13 @@ fn a_right_click_on_a_label_opens_the_column_menu_only(cx: &mut TestAppContext) 
     ] {
         assert!(has_menu_row(cx, window, row), "the blame menu holds {row}");
     }
-    for row in ["Cut", "Copy", "Paste", "Go to Declaration"] {
+    for row in [
+        "Show Context Actions",
+        "Cut",
+        "Copy",
+        "Paste",
+        "Copy / Paste Special",
+    ] {
         assert!(
             !has_menu_row(cx, window, row),
             "the blame menu must not hold the editor row {row}"

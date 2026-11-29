@@ -24,9 +24,9 @@ pub use diagram::{
 };
 pub use edit::{
     Deletion, DeletionKind, SuppressTarget, SuppressionEdit, TestableMethod, UnwrapEdit, deletion,
-    enclosing_type_at, first_type_name, first_type_offset, method_at, superclass_name,
-    suppression_edit, testable_method_signatures, testable_methods, type_declares_method,
-    unwrap_edits,
+    enclosing_type_at, first_type_name, first_type_offset, method_at, method_body_at,
+    superclass_name, suppression_edit, testable_method_signatures, testable_methods,
+    type_declares_method, unwrap_edits,
 };
 pub use endpoints::endpoints;
 pub use expressions::{ExpressionShape, LiteralKind, expression_shape, expressions_at};

@@ -193,6 +193,13 @@ impl SettingsPage {
         }
     }
 
+    /// Whether this page is a group of the tree: it has pages under it, and an arrow opens them.
+    pub fn is_group(self) -> bool {
+        SettingsPage::ALL
+            .iter()
+            .any(|page| page.parent() == Some(self))
+    }
+
     /// The group row above this page in the tree, when it has one.
     pub fn parent(self) -> Option<SettingsPage> {
         match self {
@@ -1443,6 +1450,17 @@ pub fn shown_pages(kept: &[SettingsPage]) -> Vec<SettingsPage> {
         .copied()
         .filter(|page| opened_by(*page, kept) == *page)
         .collect()
+}
+
+/// The groups above `page` in the tree, the nearest first. The tree opens them to list the page.
+pub fn groups_above(page: SettingsPage) -> Vec<SettingsPage> {
+    let mut groups = Vec::new();
+    let mut at = page.parent();
+    while let Some(group) = at {
+        groups.push(group);
+        at = group.parent();
+    }
+    groups
 }
 
 /// The pages with a setting that matches `query`, in the order of the tree. A page that is only
