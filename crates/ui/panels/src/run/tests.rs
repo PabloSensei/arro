@@ -705,7 +705,8 @@ impl RunPanel {
     }
 
     /// The title of the current run, for the window tests.
-    #[cfg(test)]
+    // Only the window tests of Windows read it.
+    #[cfg(all(test, windows))]
     pub(crate) fn run_title(&self) -> String {
         self.title.to_string()
     }

@@ -4937,7 +4937,8 @@ impl RunPanel {
     }
 
     /// Whether the console wraps its lines, for the window tests.
-    #[cfg(test)]
+    // Only the window tests of Windows read it.
+    #[cfg(all(test, windows))]
     pub(crate) fn wraps(&self) -> bool {
         self.wrap
     }
