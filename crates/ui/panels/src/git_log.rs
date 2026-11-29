@@ -12,7 +12,7 @@ use vcs::{
     Branch, Change, CommandRecord, Commit, CommitDetails, RebaseAction, RebasePlan, RefKind,
     RefLabel, Repository, ResetMode,
 };
-use workspace::{FileIcons, LOG_TOOL, Workspace};
+use workspace::{FileIcons, LOG_TOOL, Settings, Workspace};
 
 use crate::ansi::AnsiParser;
 use crate::commit::CommitPanel;
@@ -74,6 +74,10 @@ actions!(
 pub enum GitTab {
     /// The changed files of the working tree, in place of the Commit window.
     LocalChanges,
+    /// The shelves of the project, as the Commit window shows them.
+    Shelf,
+    /// The stashes of the repository, as the Commit window shows them.
+    Stash,
     /// The branches, the commits and the details of one of them.
     #[default]
     Log,
@@ -388,6 +392,20 @@ impl GitLogPanel {
                     cx.notify();
                 }
             });
+            // The tabs of Local Changes, Shelf and Stash belong to the Git window only while
+            // the non-modal commit interface is off, and the switch applies at once.
+            cx.observe_global::<Settings>(|this: &mut Self, cx| {
+                if !this.commit_tabs_shown(cx)
+                    && matches!(
+                        this.tab,
+                        GitTab::LocalChanges | GitTab::Shelf | GitTab::Stash
+                    )
+                {
+                    this.tab = GitTab::Log;
+                }
+                cx.notify();
+            })
+            .detach();
             Self {
                 git,
                 workspace,
@@ -469,13 +487,40 @@ impl GitLogPanel {
         self.commit.clone()
     }
 
-    /// Switches the tab of the Git window, as a click on it does.
+    /// Switches the tab of the Git window, as a click on it does. The three tabs of the
+    /// changes pick the tab of the Commit window they embed.
     pub fn set_tab(&mut self, tab: GitTab, cx: &mut Context<Self>) {
         if self.tab == tab {
             return;
         }
         self.tab = tab;
+        let commit_tab = match tab {
+            GitTab::LocalChanges => Some(crate::commit::Tab::Commit),
+            GitTab::Shelf => Some(crate::commit::Tab::Shelf),
+            GitTab::Stash => Some(crate::commit::Tab::Stash),
+            GitTab::Log | GitTab::Console => None,
+        };
+        if let (Some(commit), Some(commit_tab)) = (self.commit.clone(), commit_tab) {
+            commit.update(cx, |commit, cx| commit.set_tab(commit_tab, cx));
+        }
         cx.notify();
+    }
+
+    /// Whether the Git window holds the tabs of the changes: Local Changes, Shelf and Stash,
+    /// which the Commit window holds while the non-modal commit interface is on.
+    fn commit_tabs_shown(&self, cx: &App) -> bool {
+        !cx.try_global::<Settings>()
+            .is_some_and(|settings| settings.git_non_modal_commit)
+    }
+
+    /// Ctrl+K without the Commit window: the Git window opens on Local Changes.
+    pub fn show_local_changes(&mut self, cx: &mut Context<Self>) {
+        self.set_tab(GitTab::LocalChanges, cx);
+        if let Some(commit) = self.commit.clone() {
+            commit.update(cx, |commit, cx| {
+                commit.set_tab(crate::commit::Tab::Commit, cx)
+            });
+        }
     }
 
     /// The log of the current branch, as Alt+9 opens the window. The answer says whether
@@ -3649,12 +3694,16 @@ impl GitLogPanel {
             .items_center()
             .gap(px(SPACE_XS))
             .flex_none()
-            .child(tab(
-                "git-tab-local",
-                "Local Changes",
-                GitTab::LocalChanges,
-                theme,
-            ))
+            .when(self.commit_tabs_shown(cx), |this| {
+                this.child(tab(
+                    "git-tab-local",
+                    "Local Changes",
+                    GitTab::LocalChanges,
+                    theme,
+                ))
+                .child(tab("git-tab-shelf", "Shelf", GitTab::Shelf, theme))
+                .child(tab("git-tab-stash", "Stash", GitTab::Stash, theme))
+            })
             .child(tab("git-tab-log", "Log", GitTab::Log, theme))
             .child(tab("git-tab-console", "Console", GitTab::Console, theme))
             .into_any_element()
@@ -5104,7 +5153,10 @@ impl Render for GitLogPanel {
             .debug_selector(|| "log-header".to_owned());
         let body: AnyElement = if self.tab == GitTab::Console {
             self.console_panel(&theme, window, cx)
-        } else if self.tab == GitTab::LocalChanges {
+        } else if matches!(
+            self.tab,
+            GitTab::LocalChanges | GitTab::Shelf | GitTab::Stash
+        ) {
             self.commit.clone().map_or_else(
                 || {
                     div()

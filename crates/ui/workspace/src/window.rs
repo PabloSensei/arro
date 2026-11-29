@@ -107,6 +107,7 @@ actions!(
         UpdateProject,
         RevertChange,
         ShowBranches,
+        AddToVcs,
         ShowSearch,
         Dismiss,
         NextTab,
@@ -316,6 +317,7 @@ window_keys![
     ("ctrl-f5", RerunInspection, Some("InspectionResults"), None, Some("cmd-f5")),
     ("ctrl-alt-shift-s", ProjectStructure, None, Some("ShowProjectStructureSettings"), None),
     ("ctrl-shift-`", ShowBranches, None, None, Some("cmd-shift-`")),
+    ("ctrl-alt-a", AddToVcs, None, None, Some("cmd-alt-a")),
     ("ctrl-alt-shift-left", ResizeToolWindowLeft, Some("ToolWindow"), Some("ResizeToolWindowLeft"), None),
     ("ctrl-alt-shift-right", ResizeToolWindowRight, Some("ToolWindow"), Some("ResizeToolWindowRight"), None),
     ("ctrl-alt-shift-up", ResizeToolWindowUp, Some("ToolWindow"), Some("ResizeToolWindowUp"), None),
@@ -2407,6 +2409,14 @@ impl Workspace {
 
     /// Opens the dock of the tool window on it, and focuses it.
     pub fn show_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The Commit window exists only with the non-modal commit interface of the settings.
+        if id == COMMIT_TOOL
+            && cx
+                .try_global::<Settings>()
+                .is_some_and(|settings| !settings.git_non_modal_commit)
+        {
+            return;
+        }
         let Some((side, index)) = self.find_tool(id) else {
             return;
         };
@@ -3636,11 +3646,17 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return vec![self.name.to_string()];
         };
-        let scratches = self.state_dir.join("scratches");
-        crate::chrome::path_crumbs(&self.root, &scratches, &self.name, &tab.path, tab.icon)
-            .into_iter()
-            .map(|crumb| crumb.label)
-            .collect()
+        crate::chrome::path_crumbs(
+            &self.root,
+            &self.state_dir,
+            &self.name,
+            &tab.path,
+            &tab.title,
+            tab.icon,
+        )
+        .into_iter()
+        .map(|crumb| crumb.label)
+        .collect()
     }
 
     /// The state database of the application, when it opened.
@@ -3732,6 +3748,19 @@ impl Workspace {
             ::platform::MemoryPressure::configure(settings.memory_thresholds());
         }
         cx.set_global(settings.clone());
+        // The Commit window goes away with the non-modal commit interface, which leaves
+        // Local Changes to the Git window.
+        if before.git_non_modal_commit
+            && !settings.git_non_modal_commit
+            && let Some((side, index)) = self.find_tool(COMMIT_TOOL)
+        {
+            let dock = self.dock_mut(side);
+            if dock.slide.is_open() && dock.active == index {
+                dock.slide.toggle();
+                dock.slide.finish();
+                self.layout_changed(cx);
+            }
+        }
         if scale_changed {
             self.apply_ui_scale(ui_scale, cx);
         }

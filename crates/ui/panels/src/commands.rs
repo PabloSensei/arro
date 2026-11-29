@@ -778,19 +778,24 @@ fn commit_content(cx: &App) -> Vec<MenuEntry> {
     else {
         return Vec::new();
     };
-    [crate::commit::Tab::Commit, crate::commit::Tab::Shelf]
-        .into_iter()
-        .map(|tab| {
-            let panel = panel.clone();
-            let label = match tab {
-                crate::commit::Tab::Commit => "Commit",
-                crate::commit::Tab::Shelf => "Shelf",
-            };
-            MenuEntry::new(label, move |_, cx| {
-                panel.update(cx, |panel, cx| panel.set_tab(tab, cx));
-            })
+    [
+        crate::commit::Tab::Commit,
+        crate::commit::Tab::Shelf,
+        crate::commit::Tab::Stash,
+    ]
+    .into_iter()
+    .map(|tab| {
+        let panel = panel.clone();
+        let label = match tab {
+            crate::commit::Tab::Commit => "Commit",
+            crate::commit::Tab::Shelf => "Shelf",
+            crate::commit::Tab::Stash => "Stash",
+        };
+        MenuEntry::new(label, move |_, cx| {
+            panel.update(cx, |panel, cx| panel.set_tab(tab, cx));
         })
-        .collect()
+    })
+    .collect()
 }
 
 fn with_usages(cx: &mut Context<Workspace>, change: fn(&mut workspace::Settings)) {
@@ -1682,6 +1687,15 @@ fn register_git_commands(workspace: &mut Workspace) {
             git.update(cx, |git, cx| git.show_stashes(position, cx));
         },
     );
+    workspace.register_command("git.add_to_vcs", "Add to VCS", |workspace, window, cx| {
+        let Some(path) = current_path(workspace, window, cx) else {
+            return;
+        };
+        let Some(git) = cx.try_global::<ActiveGit>().map(|git| git.0.clone()) else {
+            return;
+        };
+        git.update(cx, |git, cx| git.add_to_vcs(vec![path], cx));
+    });
     workspace.register_command("git.fetch", "Fetch", |_, _, cx| {
         let Some(git) = cx.try_global::<ActiveGit>().map(|git| git.0.clone()) else {
             return;

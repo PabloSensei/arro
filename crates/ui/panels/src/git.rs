@@ -114,7 +114,7 @@ impl Kind {
             Self::Added => theme.success,
             Self::Deleted => theme.text_muted,
             Self::Conflicted => theme.error,
-            Self::Untracked => theme.accent,
+            Self::Untracked => untracked_color(theme),
         }
     }
 }
@@ -133,6 +133,17 @@ fn ignored_hex(dark: bool) -> u32 {
 /// The colour of an ignored name in the tree, see `ignored_hex`.
 pub(crate) fn ignored_color(theme: &Theme) -> Hsla {
     ui_kit::gpui::rgb(ignored_hex(theme.dark)).into()
+}
+
+/// The colour of an unversioned name, the `FILESTATUS_UNKNOWN` of the New UI colour schemes
+/// of IntelliJ IDEA: a red-brown, unlike the blue of the accent.
+fn untracked_hex(dark: bool) -> u32 {
+    if dark { 0xC77D55 } else { 0xB26B00 }
+}
+
+/// The colour of an unversioned name in the trees, see `untracked_hex`.
+pub(crate) fn untracked_color(theme: &Theme) -> Hsla {
+    ui_kit::gpui::rgb(untracked_hex(theme.dark)).into()
 }
 
 /// One root of the project: the repository itself, or a submodule with its own.
@@ -1359,6 +1370,37 @@ impl GitState {
         );
     }
 
+    /// `git add` of files or folders Git does not track yet, without a commit. Paths are
+    /// absolute; a file of the project becomes an ordinary change of the index.
+    pub fn add_to_vcs(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let relative: Vec<String> = paths
+            .iter()
+            .filter(|path| path.starts_with(repo.root()))
+            .map(|path| relative_of(repo.root(), path))
+            .collect();
+        if relative.is_empty() {
+            return;
+        }
+        let shown = if relative.len() == 1 {
+            relative[0].clone()
+        } else {
+            format!("{} files", relative.len())
+        };
+        let saved = relative.clone();
+        self.run(
+            "Add to VCS",
+            move |repo| repo.add_paths(&saved),
+            move |this, (), cx| {
+                this.reload_everything_from_disk(cx);
+                this.tell("Add to VCS", format!("Added {shown}"), cx)
+            },
+            cx,
+        );
+    }
+
     /// The stashes as a menu at `position`: Apply and Pop each one, Drop asks first.
     pub fn show_stashes(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(repo) = self.repo.clone() else {
@@ -1471,6 +1513,16 @@ impl GitState {
             "Drop stash",
             move |repo| repo.stash_drop(index),
             move |this, (), cx| this.tell("Unstash", format!("Dropped stash@{{{index}}}"), cx),
+            cx,
+        );
+    }
+
+    /// Drops every stash of the repository, after the question of the window.
+    pub fn clear_stashes(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            "Clear Stashes",
+            |repo| repo.stash_clear(),
+            |this, (), cx| this.tell("Unstash", "Cleared every stash", cx),
             cx,
         );
     }
@@ -3159,11 +3211,31 @@ impl GitState {
     }
 
     pub fn show_commit_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let non_modal = cx
+            .try_global::<Settings>()
+            .is_none_or(|settings| settings.git_non_modal_commit);
+        if non_modal {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_tool(COMMIT_TOOL, window, cx)
+                })
+                .ok();
+            return;
+        }
+        // Without the Commit window Ctrl+K opens Local Changes of the Git window.
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.show_tool(COMMIT_TOOL, window, cx)
+                workspace.show_tool(workspace::LOG_TOOL, window, cx)
             })
             .ok();
+        if let Some(panel) = cx
+            .try_global::<crate::git_log::ActiveGitLog>()
+            .map(|panel| panel.0.clone())
+        {
+            panel.update(cx, |panel, cx| {
+                panel.show_local_changes(cx);
+            });
+        }
     }
 
     /// The active editor that shows text, for the actions that act on its column.
@@ -3488,6 +3560,12 @@ mod tests {
     fn ignored_names_take_the_colour_of_the_new_ui_schemes() {
         assert_eq!(super::ignored_hex(true), 0xD69A6B);
         assert_eq!(super::ignored_hex(false), 0x8C4F00);
+    }
+
+    #[test]
+    fn unversioned_names_take_the_red_brown_of_the_new_ui_schemes() {
+        assert_eq!(super::untracked_hex(true), 0xC77D55);
+        assert_eq!(super::untracked_hex(false), 0xB26B00);
     }
 
     #[cfg(windows)]

@@ -71,7 +71,7 @@ pub use settings::{
 pub use settings_file::{resume_settings_writes, save_settings_changes, stop_settings_writes};
 pub use split::SplitLayout;
 pub use window::{
-    AI_CLIENTS, AI_TOOL, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
+    AI_CLIENTS, AI_TOOL, AddToVcs, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
     CALL_HIERARCHY_TOOL, CHECK_LANGUAGE_SETUP, COMMIT_TOOL, COVERAGE_TOOL, CloseTab, CommandFn,
     DATABASE_TOOL, DEBUG_TOOL, DOCUMENTATION_TOOL, Debug, Dismiss, DockSide, ENDPOINTS_TOOL,
     Evaluate, FILE_NEW_COMMANDS, HTTP_TOOL, INSPECTION_TOOL, JSHELL_TOOL, LOG_TOOL,

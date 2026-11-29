@@ -22,25 +22,26 @@ use crate::editor::{ENCODINGS, IndentChoice, LINE_ENDS};
 use crate::settings::Settings;
 use crate::split::SplitNode;
 use crate::window::{
-    AI_CLIENTS, AI_TOOL, AboutApp, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction, BringAllToFront,
-    BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp, ChooseDebugConfiguration,
-    ChooseRunConfiguration, CloseTab, Compile, CopyElement, DATABASE_TOOL, DEBUG_TOOL, Debug,
-    Dismiss, DockSide, EditBreakpoint, Evaluate, FILE_NEW_COMMANDS, FocusNextGroup,
-    FocusPreviousGroup, ForceRunToCursor, ForceStepInto, ForceStepOver, FullyExpandTreeNode,
-    GenerateSources, GotoRelated, HTTP_TOOL, HideApp, HideCoverage, HideOtherApps, HideToolWindow,
-    LOG_TOOL, MenuRow, MinimizeWindow, MoveToOtherGroup, NewElementSamePlace, NextProblem,
-    NextProjectWindow, NextTab, OpenFolder, Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab,
-    PreviousProblem, PreviousProjectWindow, ProjectStructure, PushChanges, QuickEvaluate, QuitApp,
-    RUN_TOOL, RebuildProject, ReopenTab, Rerun, RerunTests, ResizeStep, ResizeToolWindowDown,
-    ResizeToolWindowLeft, ResizeToolWindowRight, ResizeToolWindowUp, Resume, Run,
-    RunTestsWithCoverage, RunTestsWithProfiler, RunToCursor, RunWithCoverage, SERVICES_TOOL,
-    STRUCTURE_TOOL, SaveAll, SelectInProject, ShowAllApps, ShowBranches, ShowCommit,
-    ShowExecutionPoint, ShowSearch, ShowSettings, SmartStepInto, SplitDown, SplitRight, StepInto,
-    StepOut, StepOver, Stop, StopBackgroundProcesses, Synchronize, TASKS_TOOL, TERMINAL_TOOL,
-    TabLeft, TabRight, ToggleAi, ToggleBookmarks, ToggleBreakpoint, ToggleCommit, ToggleCoverage,
-    ToggleDatabase, ToggleDebug, ToggleFullScreen, ToggleLog, ToggleProject, ToggleRun,
-    ToggleServices, ToggleStructure, ToggleTemporaryLineBreakpoint, ToggleTerminal, ToggleTheme,
-    ToggleUsages, USAGES_TOOL, UpdateProject, VcsQuickList, ViewBreakpoints, Workspace, ZoomWindow,
+    AI_CLIENTS, AI_TOOL, AboutApp, AddToVcs, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction,
+    BringAllToFront, BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp,
+    ChooseDebugConfiguration, ChooseRunConfiguration, CloseTab, Compile, CopyElement,
+    DATABASE_TOOL, DEBUG_TOOL, Debug, Dismiss, DockSide, EditBreakpoint, Evaluate,
+    FILE_NEW_COMMANDS, FocusNextGroup, FocusPreviousGroup, ForceRunToCursor, ForceStepInto,
+    ForceStepOver, FullyExpandTreeNode, GenerateSources, GotoRelated, HTTP_TOOL, HideApp,
+    HideCoverage, HideOtherApps, HideToolWindow, LOG_TOOL, MenuRow, MinimizeWindow,
+    MoveToOtherGroup, NewElementSamePlace, NextProblem, NextProjectWindow, NextTab, OpenFolder,
+    Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab, PreviousProblem, PreviousProjectWindow,
+    ProjectStructure, PushChanges, QuickEvaluate, QuitApp, RUN_TOOL, RebuildProject, ReopenTab,
+    Rerun, RerunTests, ResizeStep, ResizeToolWindowDown, ResizeToolWindowLeft,
+    ResizeToolWindowRight, ResizeToolWindowUp, Resume, Run, RunTestsWithCoverage,
+    RunTestsWithProfiler, RunToCursor, RunWithCoverage, SERVICES_TOOL, STRUCTURE_TOOL, SaveAll,
+    SelectInProject, ShowAllApps, ShowBranches, ShowCommit, ShowExecutionPoint, ShowSearch,
+    ShowSettings, SmartStepInto, SplitDown, SplitRight, StepInto, StepOut, StepOver, Stop,
+    StopBackgroundProcesses, Synchronize, TASKS_TOOL, TERMINAL_TOOL, TabLeft, TabRight, ToggleAi,
+    ToggleBookmarks, ToggleBreakpoint, ToggleCommit, ToggleCoverage, ToggleDatabase, ToggleDebug,
+    ToggleFullScreen, ToggleLog, ToggleProject, ToggleRun, ToggleServices, ToggleStructure,
+    ToggleTemporaryLineBreakpoint, ToggleTerminal, ToggleTheme, ToggleUsages, USAGES_TOOL,
+    UpdateProject, VcsQuickList, ViewBreakpoints, Workspace, ZoomWindow,
 };
 use crate::window::{
     ENDPOINTS_TOOL, RunWithProfiler, TODO_TOOL, ToggleEndpoints, ToggleHttp, ToggleProblems,
@@ -425,16 +426,36 @@ fn absolute_parts(path: &Path) -> Vec<String> {
 }
 
 /// The crumbs of the path of the active file in the status bar: `Scratches and Consoles`
-/// and the file name for a scratch file, the folders of the project under its name, or the
-/// whole path from its disk for a file that belongs to no project.
+/// and the file name for a scratch file, `Scratches and Consoles` and the title of its tab
+/// for a console the IDE keeps in its state folder, the folders of the project under its
+/// name, or the whole path from its disk for a file that belongs to no project.
 pub(crate) fn path_crumbs(
     root: &Path,
-    scratches: &Path,
+    state_dir: &Path,
     name: &str,
     path: &Path,
+    title: &str,
     icon: &'static str,
 ) -> Vec<PathCrumb> {
+    let scratches = state_dir.join("scratches");
     let mut crumbs = Vec::new();
+    if !path.starts_with(&scratches) && !path.starts_with(root) && path.starts_with(state_dir) {
+        // A console of a data source or of a shell lives in the state folder, whose path
+        // means nothing to the user.
+        return vec![
+            PathCrumb {
+                label: SCRATCHES.to_owned(),
+                folder: None,
+                icon: None,
+            },
+            PathCrumb {
+                label: title.to_owned(),
+                folder: None,
+                icon: Some(icon),
+            },
+        ];
+    }
+    let scratches = scratches.as_path();
     let (base, parts) = if path.starts_with(scratches) {
         crumbs.push(PathCrumb {
             label: SCRATCHES.to_owned(),
@@ -700,6 +721,9 @@ impl Workspace {
         let project_open = self.tool_open(PROJECT_TOOL);
         let run_open = self.tool_open(RUN_TOOL);
         let commit_open = self.tool_open(COMMIT_TOOL);
+        let non_modal_commit = cx
+            .try_global::<Settings>()
+            .is_none_or(|settings| settings.git_non_modal_commit);
         let log_open = self.tool_open(LOG_TOOL);
         let structure_open = self.tool_open(STRUCTURE_TOOL);
         let terminal_open = self.tool_open(TERMINAL_TOOL);
@@ -732,17 +756,19 @@ impl Workspace {
                         )
                         .on_click(toggle(PROJECT_TOOL)),
                     )
-                    .child(
-                        button(
-                            "s-commit",
-                            "toolwindows/commit",
-                            "Commit",
-                            Some("workspace::ToggleCommit"),
-                            commit_open,
-                            theme,
+                    .when(non_modal_commit, |this| {
+                        this.child(
+                            button(
+                                "s-commit",
+                                "toolwindows/commit",
+                                "Commit",
+                                Some("workspace::ToggleCommit"),
+                                commit_open,
+                                theme,
+                            )
+                            .on_click(toggle(COMMIT_TOOL)),
                         )
-                        .on_click(toggle(COMMIT_TOOL)),
-                    )
+                    })
                     .child(separator())
                     .child(
                         button(
@@ -2308,6 +2334,7 @@ impl Workspace {
                 command("git.fetch", "Fetch"),
                 self.action_row("Branches...", ShowBranches),
                 MenuEntry::separator(),
+                self.action_row("Add to VCS", AddToVcs),
                 command("git.stash", "Stash Changes..."),
                 command("git.unstash", "Unstash Changes..."),
                 command("git.conflicts", "Conflicts..."),
@@ -3631,8 +3658,19 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleEndpoints, window, cx| {
                 this.toggle_tool(ENDPOINTS_TOOL, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &AddToVcs, window, cx| {
+                // Ctrl+Alt+A outside the tree of changes adds the current file to Git.
+                this.run_command("git.add_to_vcs", window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleCommit, window, cx| {
-                this.toggle_tool(COMMIT_TOOL, window, cx)
+                // With the non-modal commit interface off the Commit window does not exist,
+                // and Alt+0 leaves the window as it is.
+                if cx
+                    .try_global::<Settings>()
+                    .is_none_or(|settings| settings.git_non_modal_commit)
+                {
+                    this.toggle_tool(COMMIT_TOOL, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleLog, window, cx| {
                 let moved = this.activate_tool(LOG_TOOL, cx);
@@ -4339,7 +4377,7 @@ impl Render for StatusBarView {
                 workspace.state_dir().to_path_buf(),
                 workspace
                     .active_tab()
-                    .map(|tab| (tab.path.clone(), tab.icon)),
+                    .map(|tab| (tab.path.clone(), tab.title.to_string(), tab.icon)),
                 workspace.language_status.clone(),
                 workspace.language_details.is_some(),
                 workspace.language_action,
@@ -4373,9 +4411,8 @@ impl Render for StatusBarView {
             .flex_1()
             .min_w_0()
             .overflow_hidden();
-        let scratches = state_dir.join("scratches");
         let crumbs = match &active {
-            Some((file, icon)) => path_crumbs(&root, &scratches, &name, file, icon),
+            Some((file, title, icon)) => path_crumbs(&root, &state_dir, &name, file, title, icon),
             // A window without a file names the project alone.
             None => vec![PathCrumb {
                 label: name.to_string(),

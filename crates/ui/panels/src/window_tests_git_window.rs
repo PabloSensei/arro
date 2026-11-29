@@ -11,7 +11,7 @@ use ui_kit::gpui;
 use ui_kit::gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, WindowHandle};
 use ui_kit::{point, px};
 use vcs::GitRunner;
-use workspace::{LOG_TOOL, Workspace};
+use workspace::{COMMIT_TOOL, LOG_TOOL, Workspace};
 
 use crate::git_log::{ActiveGitLog, GitTab};
 use crate::script::ActiveCommitPanel;
@@ -391,11 +391,23 @@ fn a_double_click_on_a_file_of_the_commit_opens_its_diff(cx: &mut TestAppContext
     });
 }
 
+/// The non-modal commit interface off: the Commit window is gone and the Git window holds
+/// Local Changes, Shelf and Stash.
+pub(crate) fn use_git_window_tabs(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
+    window
+        .update(cx, |workspace, _, cx| {
+            workspace.update_settings(|settings| settings.git_non_modal_commit = false, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
 #[ui_kit::gpui::test]
 fn the_local_changes_and_log_tabs_switch(cx: &mut TestAppContext) {
     let (root, _git) = repository("git-window-tabs");
     let window = open_window(cx, root);
     cx.run_until_parked();
+    use_git_window_tabs(cx, window);
     let state = git_state(cx);
     wait_for_repository(cx, &state);
     open_log(cx, window);
@@ -422,6 +434,7 @@ fn alt_9_opens_the_log_tab(cx: &mut TestAppContext) {
     let (root, _git) = repository("git-window-alt-9");
     let window = open_window(cx, root);
     cx.run_until_parked();
+    use_git_window_tabs(cx, window);
     let state = git_state(cx);
     wait_for_repository(cx, &state);
     open_log(cx, window);
@@ -556,6 +569,16 @@ fn the_commit_window_and_the_local_changes_tab_share_the_draft(cx: &mut TestAppC
         "the Commit window keeps the typed message"
     );
 
+    // The switch applies at once: the Commit window goes away and the Git window takes the
+    // tab, with the same draft under it.
+    use_git_window_tabs(cx, window);
+    draw(cx, window);
+    assert!(
+        !window
+            .update(cx, |workspace, _, _| workspace.tool_open(COMMIT_TOOL))
+            .unwrap(),
+        "the Commit window is gone with the non-modal commit interface"
+    );
     open_log(cx, window);
     click(cx, window, "git-tab-local");
     wait_for(cx, "the Local Changes tab", |cx| {
@@ -569,10 +592,6 @@ fn the_commit_window_and_the_local_changes_tab_share_the_draft(cx: &mut TestAppC
     assert!(
         has_selector(cx, window, "commit-panel-local"),
         "the tab draws its own view of the commit"
-    );
-    assert!(
-        has_selector(cx, window, "commit-panel"),
-        "the Commit window keeps its own element id, so a window with both never repeats one"
     );
     let (message, checked) = local.read_with(cx, |panel, _| {
         (panel.message().to_owned(), panel.is_checked("src/main.txt"))

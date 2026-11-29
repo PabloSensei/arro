@@ -163,9 +163,20 @@ fn eight_tool_windows_share_one_header_row_with_options_and_hide(cx: &mut TestAp
 #[ui_kit::gpui::test]
 fn the_tabs_of_git_sit_in_the_header_row(cx: &mut TestAppContext) {
     let (_, window) = open_sample_window(cx, "tool-headers-git");
+    window
+        .update(cx, |workspace, _, cx| {
+            workspace.update_settings(|settings| settings.git_non_modal_commit = false, cx)
+        })
+        .unwrap();
     show_tool(cx, window, LOG_TOOL);
     let row = bounds_of(cx, window, "log-header");
-    for tab in ["git-tab-local", "git-tab-log", "git-tab-console"] {
+    for tab in [
+        "git-tab-local",
+        "git-tab-shelf",
+        "git-tab-stash",
+        "git-tab-log",
+        "git-tab-console",
+    ] {
         let bounds = bounds_of(cx, window, tab);
         assert!(
             row.contains(&bounds.center()),
@@ -319,7 +330,7 @@ fn the_tabs_of_commit_sit_in_the_header_row(cx: &mut TestAppContext) {
     let (_, window) = open_sample_window(cx, "tool-headers-commit-tabs");
     show_tool(cx, window, COMMIT_TOOL);
     let row = bounds_of(cx, window, "commit-header");
-    for tab in ["commit-tab", "shelf-tab"] {
+    for tab in ["commit-tab", "shelf-tab", "stash-tab"] {
         let bounds = bounds_of(cx, window, tab);
         assert!(
             row.contains(&bounds.center()),

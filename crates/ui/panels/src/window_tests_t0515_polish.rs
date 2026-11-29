@@ -318,6 +318,40 @@ fn the_status_bar_names_a_scratch_file_by_its_folder(cx: &mut TestAppContext) {
 }
 
 #[ui_kit::gpui::test]
+fn a_console_of_the_state_folder_is_named_as_a_console_not_by_its_disk_path(
+    cx: &mut TestAppContext,
+) {
+    let root = sample_project("t0515-console-crumbs");
+    let state_dir = scratch("t0515-console-crumbs-state");
+    let window = open_window_with_state(
+        cx,
+        root.clone(),
+        project_setup(scratch("t0515-console-crumbs-cache")),
+        state_dir.clone(),
+    );
+    cx.run_until_parked();
+    draw(cx, window);
+
+    let console = state_dir
+        .join("database")
+        .join("console")
+        .join("local")
+        .join("console.sql");
+    fs::create_dir_all(console.parent().unwrap()).unwrap();
+    fs::write(&console, "select 1;\n").unwrap();
+    open_path(cx, window, &console);
+    let labels = window
+        .read_with(cx, |workspace, _| workspace.status_path_labels())
+        .unwrap();
+    assert_eq!(
+        labels.len(),
+        2,
+        "a console is named by Scratches and Consoles and its tab: {labels:?}"
+    );
+    assert_eq!(labels[0], "Scratches and Consoles", "{labels:?}");
+}
+
+#[ui_kit::gpui::test]
 fn a_file_of_no_project_names_its_disk_as_one_segment(cx: &mut TestAppContext) {
     let root = sample_project("t0515-outside-crumbs");
     let window = open_window(cx, root.clone());
@@ -436,4 +470,38 @@ fn the_rows_of_file_new_carry_the_icons_of_their_kinds(cx: &mut TestAppContext) 
             "the row {label} carries the icon of its kind"
         );
     }
+}
+
+#[ui_kit::gpui::test]
+fn a_jump_from_a_list_to_a_line_above_the_editor_puts_it_in_the_middle(cx: &mut TestAppContext) {
+    let root = sample_project("t0515-list-jump");
+    let window = crate::window_tests::open_window(cx, root.clone());
+    cx.run_until_parked();
+    draw(cx, window);
+    let file = root.join("Long.txt");
+    let text: String = (1..=300).map(|line| format!("line {line}\n")).collect();
+    fs::write(&file, text).unwrap();
+    let jump = |cx: &mut TestAppContext, line: usize| {
+        let path = file.clone();
+        window
+            .update(cx, |workspace, window, cx| {
+                crate::items::open_at(workspace, path, line, 0, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        draw(cx, window);
+    };
+    jump(cx, 250);
+    jump(cx, 120);
+    let view = crate::window_tests::editor_of(cx, window, &file);
+    let top = view.read_with(cx, |view, _| view.scroll_top());
+    let height = crate::window_tests::line_height(cx);
+    // As a row of Problems does in IDEA: the line is not left at the top edge, where a
+    // pinned declaration or a comment opening above it would hide it.
+    assert!(
+        top <= (120. - 3.) * height,
+        "line 120 sits in the middle, not at the top edge: top {top}, line {}",
+        120. * height
+    );
+    assert!(top > 0., "the editor scrolled to the line: {top}");
 }

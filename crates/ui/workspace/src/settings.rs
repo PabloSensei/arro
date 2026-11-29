@@ -610,6 +610,9 @@ pub struct Settings {
     pub git_warn_crlf: bool,
     /// The commit window starts with code analysis.
     pub git_analyze_before_commit: bool,
+    /// The Commit window is the only place of Local Changes, with Shelf and Stash tabs of
+    /// its own. Off, the Git window shows Local Changes, Shelf and Stash beside its Log.
+    pub git_non_modal_commit: bool,
     /// The blame column shows the author of a line.
     pub annotate_author: bool,
     /// The blame column shows the date of the commit of a line.
@@ -780,6 +783,7 @@ impl Default for Settings {
             git_update_submodules: true,
             git_warn_crlf: true,
             git_analyze_before_commit: false,
+            git_non_modal_commit: true,
             annotate_author: true,
             annotate_date: true,
             annotate_commit: false,
@@ -1047,6 +1051,20 @@ mod tests {
         CompletionCase, DEFAULT_LINE_SPACING, MAX_COMPLETION_DELAY_MS, MAX_INDENT_SIZE,
         MIN_LINE_SPACING, Settings, TrimTrailingWhitespace,
     };
+
+    #[test]
+    fn an_old_settings_file_uses_the_non_modal_commit_interface() {
+        let dir = test_support::scratch("settings-non-modal-commit");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"font_size": 15.0}"#).unwrap();
+
+        let old = Settings::load_with_theme_choice(&file, true);
+        assert!(
+            old.git_non_modal_commit,
+            "a file without the switch keeps Local Changes in the Commit window"
+        );
+        assert_eq!(old.font_size, 15.);
+    }
 
     #[test]
     fn an_old_settings_file_keeps_the_theme_the_installation_chose() {

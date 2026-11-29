@@ -121,6 +121,7 @@ mod spring_data;
 mod stack_trace_dialog;
 mod stack_traces;
 mod start;
+mod stash;
 mod structural;
 mod structure;
 mod term_grid;
@@ -2703,3 +2704,6 @@ mod window_tests_shelf_code_font;
 
 #[cfg(test)]
 mod window_tests_editor_menu_idea;
+
+#[cfg(test)]
+mod window_tests_t0520;

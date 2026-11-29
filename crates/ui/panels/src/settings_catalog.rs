@@ -304,6 +304,7 @@ pub enum SettingField {
     GitUpdateSubmodules,
     GitWarnCrlf,
     GitAnalyzeBeforeCommit,
+    GitNonModalCommit,
     TerminalShell,
     TerminalStartDirectory,
     TerminalEnvironment,
@@ -858,6 +859,14 @@ pub const SETTINGS: &[Setting] = &[
         kind: SettingKind::Toggle,
         field: SettingField::GitAnalyzeBeforeCommit,
         keywords: "analyze inspection commit version control",
+    },
+    Setting {
+        id: "git_non_modal_commit",
+        title: "Use non-modal commit interface",
+        page: SettingsPage::Git,
+        kind: SettingKind::Toggle,
+        field: SettingField::GitNonModalCommit,
+        keywords: "commit interface non-modal window local changes shelf stash version control",
     },
     Setting {
         id: "terminal_shell",
@@ -1545,6 +1554,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         SettingField::GitUpdateSubmodules => Some(settings.git_update_submodules),
         SettingField::GitWarnCrlf => Some(settings.git_warn_crlf),
         SettingField::GitAnalyzeBeforeCommit => Some(settings.git_analyze_before_commit),
+        SettingField::GitNonModalCommit => Some(settings.git_non_modal_commit),
         SettingField::DebugShowValuesInline => Some(settings.debug_show_values_inline),
         SettingField::TerminalConfirmMultilinePaste => {
             Some(settings.terminal_confirm_multiline_paste)
@@ -1745,6 +1755,9 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
         Some(SettingField::GitWarnCrlf) => settings.git_warn_crlf = !settings.git_warn_crlf,
         Some(SettingField::GitAnalyzeBeforeCommit) => {
             settings.git_analyze_before_commit = !settings.git_analyze_before_commit;
+        }
+        Some(SettingField::GitNonModalCommit) => {
+            settings.git_non_modal_commit = !settings.git_non_modal_commit;
         }
         Some(SettingField::DebugShowValuesInline) => {
             settings.debug_show_values_inline = !settings.debug_show_values_inline;

@@ -156,8 +156,12 @@ pub fn open_at(
     let view = workspace
         .active_editor()
         .and_then(|(_, view)| view.downcast::<editor_view::EditorView>().ok());
+    // A jump from a list puts the line in the middle of the editor, as a navigation does,
+    // and brings back the text of a rendered comment around it.
     if let Some(view) = view {
-        view.update(cx, |view, cx| view.restore_caret(line, column, cx));
+        view.update(cx, |view, cx| {
+            view.go_to(editor_view::Spot::Line { line, column }, cx)
+        });
     }
 }
 

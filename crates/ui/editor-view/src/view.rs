@@ -1969,6 +1969,7 @@ impl EditorView {
             Spot::Line { line, column } => state.offset_at(line, column),
         };
         state.select_range(offset..offset);
+        self.reveal_rendered_doc(offset..offset, cx);
         self.autoscroll = true;
         self.reveal_center = true;
         self.caret_on = true;
@@ -3077,6 +3078,10 @@ impl EditorView {
         match &mut self.state {
             Some(state) => {
                 state.set_caret(line, column);
+                let head = state.selections().primary().head;
+                // A place inside a rendered comment brings its text back, so the caret
+                // stands on a line the window shows.
+                self.reveal_rendered_doc(head..head, cx);
                 self.autoscroll = true;
                 self.caret_on = true;
                 // The status line shows the caret and redraws only on this event.

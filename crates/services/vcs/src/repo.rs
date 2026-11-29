@@ -163,7 +163,12 @@ pub struct FileDiff {
 pub struct Stash {
     /// The number in `stash@{0}`.
     pub index: usize,
+    /// The message git wrote, with the branch it names.
     pub message: String,
+    /// The branch the changes were stashed on, when the message names it.
+    pub branch: Option<String>,
+    /// When the stash was made, as git words it: `2 hours ago`.
+    pub date: String,
 }
 
 /// A command that git left unfinished and that the user has to end or abort.
@@ -940,7 +945,11 @@ impl Repository {
 
     /// The stashes with the ids of their commits, newest first.
     fn stash_entries(&self) -> io::Result<Vec<(String, Stash)>> {
-        let output = self.run(["stash", "list", "--format=%gd%x1f%H%x1f%s%x1e"])?;
+        let output = self.run([
+            "stash",
+            "list",
+            "--format=%gd%x1f%H%x1f%s%x1f%cr%x1f%gs%x1e",
+        ])?;
         let mut entries = Vec::new();
         for record in output.split(RECORD) {
             let mut fields = record.trim_start_matches('\n').split(FIELD);
@@ -953,6 +962,8 @@ impl Repository {
             let Some(message) = fields.next() else {
                 continue;
             };
+            let date = fields.next().unwrap_or_default();
+            let reflog = fields.next().unwrap_or_default();
             let Some(index) = stash_index(reference) else {
                 continue;
             };
@@ -961,6 +972,8 @@ impl Repository {
                 Stash {
                     index,
                     message: message.to_owned(),
+                    branch: stash_branch(reflog),
+                    date: date.to_owned(),
                 },
             ));
         }
@@ -1009,6 +1022,26 @@ impl Repository {
     pub fn stash_drop(&self, index: usize) -> io::Result<()> {
         let reference = stash_ref(index);
         self.run(["stash", "drop", reference.as_str()]).map(drop)
+    }
+
+    /// Drops every stash of the repository.
+    pub fn stash_clear(&self) -> io::Result<()> {
+        self.run(["stash", "clear"]).map(drop)
+    }
+
+    /// The files a stash holds, against the commit it was made on.
+    pub fn stash_changes(&self, index: usize) -> io::Result<Vec<CommitChange>> {
+        self.commit_changes(&stash_ref(index))
+    }
+
+    /// The text of one file of a stash against the commit it was made on.
+    pub fn stash_file_diff(
+        &self,
+        blobs: &mut BlobReader,
+        index: usize,
+        path: &str,
+    ) -> io::Result<FileDiff> {
+        self.commit_file_diff(blobs, &stash_ref(index), path)
     }
 
     /// Whether git is holding local changes it puts back when the operation ends.
@@ -1079,6 +1112,17 @@ impl Repository {
     /// `git add`: the user edited the file by hand.
     pub fn mark_resolved(&self, path: &str) -> io::Result<()> {
         self.git.run(&self.root, ["add", "--", path]).map(drop)
+    }
+
+    /// `git add` of files and folders Git does not track yet: they join the index without a
+    /// commit. Paths are relative to the root.
+    pub fn add_paths(&self, paths: &[String]) -> io::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["add", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        self.git.run(&self.root, args).map(drop)
     }
 
     /// The three versions of a conflicted file from the index stages, see
@@ -1976,6 +2020,17 @@ fn track_counts(track: &str) -> (u32, u32) {
 
 fn stash_ref(index: usize) -> String {
     format!("stash@{{{index}}}")
+}
+
+/// The branch of a stash, from the reflog message git writes: `WIP on main: 1234abcd base`
+/// or `On main: my work`. None when the message names no branch.
+fn stash_branch(reflog: &str) -> Option<String> {
+    let rest = reflog
+        .strip_prefix("WIP on ")
+        .or_else(|| reflog.strip_prefix("On "))?;
+    let (branch, _) = rest.split_once(':')?;
+    let branch = branch.trim();
+    (!branch.is_empty()).then(|| branch.to_owned())
 }
 
 /// The text of `current` with only `selected` hunks of `base`: the lines of the other

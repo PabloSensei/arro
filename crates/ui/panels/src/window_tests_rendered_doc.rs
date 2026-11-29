@@ -426,3 +426,35 @@ fn an_edit_next_to_a_rendered_comment_keeps_it_rendered(cx: &mut TestAppContext)
         "an edit above the comments leaves them rendered"
     );
 }
+
+#[ui_kit::gpui::test]
+fn a_jump_into_a_rendered_comment_brings_its_text_back(cx: &mut TestAppContext) {
+    let root = project("rendered-doc-jump", &[("src/Main.txt", TEXT)]);
+    let (path, comments) = documented(&root);
+    let window = open_window_with(cx, root.clone(), DocLanguage::new(comments));
+    draw(cx, window);
+    open_path(cx, window, &path);
+    let view = editor_of(cx, window, &path);
+    settle(cx);
+    view.update(cx, |view, cx| view.restore_caret(2, 8, cx));
+    press(cx, window, "ctrl-alt-q");
+    assert!(
+        view.read_with(cx, |view, _| view.rendered_doc_icons())
+            .contains(&(1, true)),
+        "the comment is rendered"
+    );
+
+    // A jump to a line of the comment, as a row of Problems makes.
+    view.update(cx, |view, cx| view.restore_caret(2, 8, cx));
+    draw(cx, window);
+    assert!(
+        view.read_with(cx, |view, _| view.rendered_doc_icons())
+            .contains(&(1, false)),
+        "the comment shows its text again"
+    );
+    assert_eq!(
+        caret_line(cx, &view),
+        Some(2),
+        "the caret is on the line of the jump"
+    );
+}
