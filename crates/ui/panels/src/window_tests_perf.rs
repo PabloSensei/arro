@@ -9,7 +9,9 @@ use ui_kit::gpui::TestAppContext;
 use workspace::PERFORMANCE_TOOL;
 
 use crate::performance::ActivePerformance;
-use crate::window_tests::{click, draw, open_palette, open_path, open_sample_window, type_text};
+use crate::window_tests::{
+    click_header_button, draw, open_palette, open_path, open_sample_window, type_text,
+};
 
 /// How long a test waits for the panel timer.
 const LIMIT: Duration = Duration::from_secs(20);
@@ -71,7 +73,7 @@ fn find_action_shows_the_performance_panel_and_copy_writes_the_table(cx: &mut Te
         .expect("the row has a count");
     assert!(events > 0, "the row counts the key that was typed");
 
-    click(cx, window, "perf-copy");
+    click_header_button(cx, window, "performance-header", "perf-copy");
     let copied = cx
         .read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
         .expect("Copy as Text writes the clipboard");

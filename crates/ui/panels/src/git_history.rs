@@ -466,16 +466,22 @@ impl Render for SelectionHistoryPanel {
             crate::tool_menu::options_menu(workspace, SELECTION_HISTORY_TOOL, |_| Vec::new());
         let header = tool_header(
             div()
-                .font_weight(FontWeight::MEDIUM)
-                .debug_selector(|| "selection-history-title".to_owned())
-                .child(title),
+                .flex()
+                .items_center()
+                .gap(px(SPACE_S))
+                .child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .debug_selector(|| "selection-history-title".to_owned())
+                        .child(title),
+                )
+                .when(self.loading, |this| {
+                    this.child(div().text_color(theme.text_secondary).child("Loading..."))
+                }),
             div()
                 .flex()
                 .items_center()
                 .gap(px(SPACE_S))
-                .when(self.loading, |this| {
-                    this.child(div().text_color(theme.text_secondary).child("Loading..."))
-                })
                 .when(can_open_log, |this| {
                     this.child(
                         div()

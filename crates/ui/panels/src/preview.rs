@@ -6,7 +6,7 @@
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use editor_view::{EditorOptions, EditorStyle, EditorView, PaneDecor, Spot};
+use editor_view::{EditorOptions, EditorView, PaneDecor, Spot};
 use serde::{Deserialize, Serialize};
 use store::Store;
 use text_core::{FileFormat, TextStore};
@@ -226,6 +226,24 @@ impl FilePreview {
         self.path.as_deref()
     }
 
+    /// The text and the colour each run of the preview paints, for a test of its syntax.
+    #[cfg(test)]
+    pub(crate) fn coloured_runs(&self, cx: &App) -> Vec<(String, Hsla)> {
+        let (Some(text), Some(editor)) = (&self.text, &self.editor) else {
+            return Vec::new();
+        };
+        let style = crate::editor_tab::style_of(cx);
+        editor
+            .read(cx)
+            .highlight_spans()
+            .iter()
+            .filter_map(|span| {
+                let word = text.get(span.start as usize..span.end as usize)?;
+                Some((word.to_owned(), style.color_of(span.kind)))
+            })
+            .collect()
+    }
+
     /// The text of the match the preview paints, for a test.
     #[cfg(test)]
     pub(crate) fn highlight_text(&self) -> Option<String> {
@@ -273,7 +291,7 @@ impl FilePreview {
             cx.notify();
             return;
         };
-        let style = EditorStyle::from_theme(cx.global::<Theme>());
+        let style = crate::editor_tab::style_of(cx);
         let shape = text.clone();
         let editor = cx.new(move |cx| {
             let mut view =
@@ -353,7 +371,7 @@ impl Render for FilePreview {
                 .into_any_element();
         };
         let mut decor = PaneDecor::default();
-        let style = EditorStyle::from_theme(&theme);
+        let style = crate::editor_tab::style_of(cx);
         decor.ranges.extend(
             self.matches
                 .iter()

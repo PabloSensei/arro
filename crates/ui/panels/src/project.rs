@@ -356,7 +356,8 @@ fn test_package(roots: &[PathBuf], folder: &Path) -> Option<String> {
     })
 }
 
-/// A button of the toolbar of the tree: an icon button with its name as a debug selector.
+/// A button of the header of the tree: an icon button that does not occlude the hover of the
+/// window, with its name as a debug selector.
 fn tool_button(
     id: &'static str,
     icon: &'static str,
@@ -364,7 +365,7 @@ fn tool_button(
     shortcut: Option<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
-    icon_button(id, icon, label, shortcut, theme).debug_selector(move || id.to_owned())
+    header_icon_button(id, icon, label, shortcut, theme).debug_selector(move || id.to_owned())
 }
 
 /// The panel of the window, for scripts.
@@ -432,6 +433,28 @@ pub fn bind_commands(workspace: &mut Workspace, panel: Entity<ProjectPanel>, cx:
     }
 }
 
+/// The keys the rows of the code group of the tree menu show, as the window has them.
+/// The menu may open while the window is being updated, so the panel reads these once
+/// while the window is free.
+#[derive(Clone, Default)]
+struct MenuHints {
+    find: Option<String>,
+    replace: Option<String>,
+    reformat: Option<String>,
+    optimize: Option<String>,
+}
+
+impl MenuHints {
+    fn of(workspace: &Workspace) -> Self {
+        Self {
+            find: workspace.shortcut_of_key(keymap::workspace::FIND_IN_FILES),
+            replace: workspace.shortcut_of_key(keymap::workspace::REPLACE_IN_FILES),
+            reformat: workspace.shortcut_of_key(keymap::editor::REFORMAT),
+            optimize: workspace.shortcut_of_key(keymap::editor::OPTIMIZE_IMPORTS),
+        }
+    }
+}
+
 pub struct ProjectPanel {
     tree: FileTree,
     /// The rows selected with Ctrl and Shift, the row the menu acts on last.
@@ -441,6 +464,8 @@ pub struct ProjectPanel {
     scroll: UniformListScrollHandle,
     focus: FocusHandle,
     workspace: WeakEntity<Workspace>,
+    /// The keys the tree menu writes beside its code rows.
+    hints: MenuHints,
     icons: FileIcons,
     templates: Vec<FileTemplate>,
     /// A path to select once its folder has been read.
@@ -486,6 +511,9 @@ impl ProjectPanel {
         let selected = layout.tree_selected.clone();
         let selection: Vec<PathBuf> = selected.iter().cloned().collect();
         let icons = workspace.icons().clone();
+        // The rows of the code group name the keys of their commands; the window is free
+        // here, and not while the Menu key opens the menu.
+        let hints = MenuHints::of(workspace);
         let templates = cx
             .try_global::<FileTemplates>()
             .map_or_else(Vec::new, |known| known.0.clone());
@@ -504,6 +532,7 @@ impl ProjectPanel {
                 scroll: UniformListScrollHandle::new(),
                 focus: cx.focus_handle(),
                 workspace: weak,
+                hints,
                 icons,
                 templates,
                 pending_select: None,
@@ -2076,7 +2105,10 @@ impl ProjectPanel {
                     .flatten()
                     .and_then(|(_, view)| view.downcast::<EditorView>().ok());
                 if let Some(view) = view {
-                    view.update(cx, |view, cx| view.restore_caret(line, column, cx));
+                    view.update(cx, |view, cx| {
+                        view.restore_caret(line, column, cx);
+                        view.trim_blank_lines_on_save();
+                    });
                 }
             }
         }
@@ -2888,12 +2920,28 @@ impl ProjectPanel {
     }
 
     fn show_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.follow_keymap(cx);
         let (position, entries) = self.menu_entries(index, position, cx);
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.show_menu(position, entries, cx)
             })
             .ok();
+    }
+
+    /// Reads the keys the menu rows write from the window, which is free here.
+    pub(crate) fn follow_keymap(&mut self, cx: &App) {
+        if let Ok(hints) = self
+            .workspace
+            .read_with(cx, |workspace, _| MenuHints::of(workspace))
+        {
+            self.hints = hints;
+        }
+    }
+
+    /// The same when the caller already holds the window.
+    pub(crate) fn follow_keymap_of(&mut self, workspace: &Workspace) {
+        self.hints = MenuHints::of(workspace);
     }
 
     /// The key of a row of the tree, as its menu writes it.
@@ -2950,16 +2998,21 @@ impl ProjectPanel {
         ))
     }
 
-    /// `Run 'Tests in <name>'` and `Debug 'Tests in <name>'` for a folder or a file of
-    /// tests. Empty outside the test roots.
+    /// `Run 'Tests in 'package''` and `Debug 'Tests in 'package''` for a folder of tests, and
+    /// `Run 'Class'` and `Debug 'Class'` for a file of tests, as IDEA writes them. Empty
+    /// outside the test roots.
     fn test_entries(&self, path: &Path, is_folder: bool, cx: &App) -> Vec<MenuEntry> {
         let Some((request, name)) = self.test_request_for(path, is_folder, cx) else {
             return Vec::new();
         };
+        let target = match is_folder {
+            true => format!("Tests in '{name}'"),
+            false => name,
+        };
         let workspace = self.workspace.clone();
         let run_workspace = workspace.clone();
         let run_request = request.clone();
-        let run = MenuEntry::new(format!("Run 'Tests in {name}'"), move |window, cx| {
+        let run = MenuEntry::new(format!("Run '{target}'"), move |window, cx| {
             let request = run_request.clone();
             run_workspace
                 .update(cx, |workspace, cx| {
@@ -2967,8 +3020,9 @@ impl ProjectPanel {
                 })
                 .ok();
         })
-        .icon("run/run");
-        let debug = MenuEntry::new(format!("Debug 'Tests in {name}'"), move |window, cx| {
+        .icon("run/run")
+        .colored_icon();
+        let debug = MenuEntry::new(format!("Debug '{target}'"), move |window, cx| {
             let request = request.clone();
             workspace
                 .update(cx, |workspace, cx| {
@@ -2976,7 +3030,8 @@ impl ProjectPanel {
                 })
                 .ok();
         })
-        .icon("run/debug");
+        .icon("run/debug")
+        .colored_icon();
         vec![run, debug]
     }
 
@@ -3001,6 +3056,24 @@ impl ProjectPanel {
             .map(|path| path.display().to_string())
             .collect::<Vec<_>>()
             .join("\n");
+        let (find_hint, replace_hint) = (self.hints.find.clone(), self.hints.replace.clone());
+        let (reformat_hint, optimize_hint) =
+            (self.hints.reformat.clone(), self.hints.optimize.clone());
+        // Reformat Code and Optimize Imports are rows of the language: a window without
+        // one shows neither, and a file its language does not read keeps them greyed.
+        let semantic = cx
+            .try_global::<Semantic>()
+            .map(|semantic| semantic.0.clone());
+        let formats = semantic
+            .as_ref()
+            .is_some_and(|support| support.format().is_some());
+        let organizes = semantic
+            .as_ref()
+            .is_some_and(|support| support.actions().is_some());
+        let reads_path = is_folder
+            || semantic
+                .as_ref()
+                .is_some_and(|support| support.matches(&path));
         let panel = cx.weak_entity();
         let folder = target_folder(&self.root_path(), Some((path.as_path(), is_folder)));
         let mut entries = self.new_entries(folder, cx);
@@ -3062,6 +3135,79 @@ impl ProjectPanel {
             paste = paste.shortcut(hint);
         }
         entries.push(paste);
+        // IDEA puts the searches of the project right under Paste, then the rows that
+        // change the code of the whole file or folder.
+        let directory = match is_folder {
+            true => path.clone(),
+            false => path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.root_path()),
+        };
+        for (label, icon, replace, hint) in [
+            ("Find in Files…", "general/search", false, find_hint),
+            ("Replace in Files…", "general/replace", true, replace_hint),
+        ] {
+            let workspace = self.workspace.clone();
+            let directory = directory.clone();
+            let mut entry = MenuEntry::new(label, move |window, cx| {
+                let directory = directory.clone();
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::finder::show_in_directory(
+                            replace,
+                            directory.clone(),
+                            workspace,
+                            window,
+                            cx,
+                        )
+                    })
+                    .ok();
+            })
+            .icon(icon);
+            if let Some(hint) = hint {
+                entry = entry.shortcut(hint);
+            }
+            entries.push(entry);
+        }
+        if formats || organizes {
+            entries.push(MenuEntry::separator());
+        }
+        let code_paths = selected.clone();
+        if formats {
+            let workspace = self.workspace.clone();
+            let paths = code_paths.clone();
+            let mut entry = MenuEntry::new("Reformat Code", move |window, cx| {
+                let paths = paths.clone();
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::reformat::reformat_paths(workspace, paths, window, cx)
+                    })
+                    .ok();
+            })
+            .enabled(reads_path);
+            if let Some(hint) = reformat_hint {
+                entry = entry.shortcut(hint);
+            }
+            entries.push(entry);
+        }
+        if organizes {
+            let workspace = self.workspace.clone();
+            let paths = code_paths;
+            let mut entry = MenuEntry::new("Optimize Imports", move |window, cx| {
+                let paths = paths.clone();
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::reformat::optimize_paths(workspace, paths, window, cx)
+                    })
+                    .ok();
+            })
+            .enabled(reads_path);
+            if let Some(hint) = optimize_hint {
+                entry = entry.shortcut(hint);
+            }
+            entries.push(entry);
+        }
         entries.push(MenuEntry::separator());
         if is_folder {
             let (compare_panel, compare_left) = (panel.clone(), path.clone());
@@ -3136,7 +3282,7 @@ impl ProjectPanel {
         let copy = MenuEntry::new("Copy Path", move |_, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
         });
-        entries.push(copy.icon("general/copy"));
+        entries.push(copy.icon("general/link"));
         let reveal = path.clone();
         entries.push(MenuEntry::new("Reveal in Explorer", move |_, cx| {
             ui_kit::reveal_path(cx, &reveal)
@@ -3178,7 +3324,7 @@ impl ProjectPanel {
                 };
                 Self::later(window, log_panel.clone(), cx, open);
             });
-            entries.push(MenuEntry::submenu("Git", vec![show]));
+            entries.push(MenuEntry::submenu("Git", vec![show]).icon("toolwindows/vcs"));
         }
         (position, entries)
     }
@@ -3289,9 +3435,17 @@ impl ProjectPanel {
                     open: row.open,
                     selected,
                 };
-                let tint = cx
-                    .try_global::<crate::git::ActiveGit>()
-                    .and_then(|git| git.0.read(cx).kind_of(&row.path));
+                // A changed file takes the colour of its change; an ignored name, or a name in
+                // an ignored folder, takes the colour of an ignored file.
+                let tint = cx.try_global::<crate::git::ActiveGit>().and_then(|git| {
+                    let git = git.0.read(cx);
+                    git.kind_of(&row.path)
+                        .map(|kind| kind.color(&theme))
+                        .or_else(|| {
+                            git.is_ignored(&row.path)
+                                .then(|| crate::git::ignored_color(&theme))
+                        })
+                });
                 let issue = self.migrations.issue_of(&row.path).is_some();
                 let path = row.path.clone();
                 let folder = row.folder;
@@ -3303,7 +3457,7 @@ impl ProjectPanel {
                 let target = path.clone();
                 let row = tree_row(style, &theme)
                     .debug_selector(move || format!("tree-row-{name}"))
-                    .when_some(tint, |this, kind| this.text_color(kind.color(&theme)))
+                    .when_some(tint, |this, color| this.text_color(color))
                     .when(issue, |this| {
                         this.text_color(theme.stripe_error).underline()
                     })

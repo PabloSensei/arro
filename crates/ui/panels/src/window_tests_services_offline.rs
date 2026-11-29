@@ -237,8 +237,10 @@ fn the_branches_of_the_cluster_come_back_when_it_answers(cx: &mut TestAppContext
     click(cx, window, "kube");
     draw(cx, window);
     click(cx, window, "kube-action-refresh");
-    wait_for_process(cx, |cx| has_selector(cx, window, "kube-contexts"));
-    assert!(has_selector(cx, window, "kube-kind-pods"));
+    // The contexts and the kinds come from two answers of the cluster: both are waited for.
+    wait_for_process(cx, |cx| {
+        has_selector(cx, window, "kube-contexts") && has_selector(cx, window, "kube-kind-pods")
+    });
     let problem = panel.read_with(cx, |panel, _| panel.kube.problem());
     assert_eq!(problem, None);
 }

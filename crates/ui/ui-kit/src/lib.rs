@@ -15,6 +15,9 @@ mod embedded;
 mod floating;
 mod form;
 mod highlights;
+mod icon_raster;
+#[cfg(test)]
+mod icon_raster_tests;
 pub mod icon_sets;
 mod motions;
 mod palette;

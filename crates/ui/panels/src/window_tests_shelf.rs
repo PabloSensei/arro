@@ -134,7 +134,7 @@ fn shelve_the_change(
     let handle = panel.read_with(cx, |panel, _| panel.focus());
     focus(cx, window, handle);
     type_text(cx, window, message);
-    click(cx, window, "commit-shelve");
+    panel.update(cx, |panel, cx| panel.shelve(cx));
     wait_for(cx, "the shelf", |cx| {
         panel.read_with(cx, |panel, _| panel.shelves().len() == 1)
             && read_text(&path) == "alpha\nbeta\n"

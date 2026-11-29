@@ -933,7 +933,7 @@ impl ProfilerPanel {
             .child(
                 icon_button(
                     "profiler-heap",
-                    "general/logs",
+                    "general/heapDump",
                     "Capture Memory Snapshot",
                     None,
                     theme,

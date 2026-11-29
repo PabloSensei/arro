@@ -4699,6 +4699,24 @@ impl Workspace {
         self.active_tab().map(|tab| (tab.editor.status)(cx))
     }
 
+    /// Puts the caret of the active editor at `line` and `column`, from zero, and gives the
+    /// editor the focus. The path of the status bar jumps to a declaration this way.
+    pub(crate) fn go_to_caret(
+        &mut self,
+        line: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let restore = tab.editor.restore_caret.clone();
+        let focus = tab.editor.focus.clone();
+        restore((line, column), cx);
+        window.focus(&focus, cx);
+    }
+
     /// Paths of open tabs pane by pane, for scripts and tests.
     pub fn open_tabs(&self) -> Vec<Vec<PathBuf>> {
         let paths = |pane: &Pane| pane.tabs.iter().map(|tab| tab.path.clone()).collect();

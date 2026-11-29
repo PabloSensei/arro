@@ -21,7 +21,8 @@ use crate::items::PanelRow;
 use crate::todo::ActiveTodo;
 use crate::usages::ActiveUsages;
 use crate::window_tests::{
-    bounds_of, click, draw, open_path, press, project_setup, scratch, type_text,
+    bounds_of, click, click_header_button, draw, open_path, press, project_setup, scratch,
+    type_text,
 };
 use crate::window_tests_lang::{project, span_in, uri_of};
 use crate::window_tests_ui::wait_for;
@@ -254,7 +255,7 @@ fn usages_are_grouped_by_type_filtered_and_excluded(cx: &mut TestAppContext) {
     });
     draw(cx, window);
 
-    click(cx, window, "item-button-usage-group-type");
+    click_header_button(cx, window, "usages-header", "item-button-usage-group-type");
     draw(cx, window);
     assert!(
         cx.read(|cx| cx.global::<Settings>().usage_group_usage_type),
@@ -268,11 +269,11 @@ fn usages_are_grouped_by_type_filtered_and_excluded(cx: &mut TestAppContext) {
         );
     }
 
-    click(cx, window, "item-button-usage-filter-read");
+    click_header_button(cx, window, "usages-header", "item-button-usage-filter-read");
     draw(cx, window);
     assert_eq!(usages_counts(cx).0, 4, "Ctrl+R hides the reads");
     assert!(!usages_labels(cx).iter().any(|label| label == "Read"));
-    click(cx, window, "item-button-usage-filter-read");
+    click_header_button(cx, window, "usages-header", "item-button-usage-filter-read");
     draw(cx, window);
     assert_eq!(usages_counts(cx).0, 5, "Ctrl+R brings the reads back");
 
@@ -548,7 +549,7 @@ fn a_field_of_petclinic_is_grouped_by_read_and_write_on_the_server(cx: &mut Test
         },
     );
     draw(cx, window);
-    click(cx, window, "item-button-usage-group-type");
+    click_header_button(cx, window, "usages-header", "item-button-usage-group-type");
     draw(cx, window);
     let labels = usages_labels(cx);
     assert!(labels.iter().any(|label| label == "Read"), "{labels:?}");

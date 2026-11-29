@@ -301,6 +301,9 @@ fn show_popup_menu(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
     if let Some(panel) = panel
         && panel.read(cx).focus().is_focused(window)
     {
+        // The rows name the keys of their commands from the window, which this key still
+        // holds: the panel takes them before the rows are built.
+        panel.update(cx, |panel, _| panel.follow_keymap_of(workspace));
         let (position, entries) = panel.update(cx, |panel, cx| panel.context_menu_entries(cx));
         workspace.show_menu(position, entries, cx);
         return;

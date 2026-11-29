@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use database::{DriverKind, PasswordStore, Secret, Source, SourceId};
 use ui_kit::gpui;
-use ui_kit::gpui::{TestAppContext, WindowHandle};
+use ui_kit::gpui::{TestAppContext, VisualTestContext, WindowHandle};
 use workspace::{DATABASE_TOOL, Workspace};
 
 use crate::database_panel::{ActiveDatabase, ActivePasswords, DatabasePanel};
@@ -22,6 +22,7 @@ use crate::window_tests::{
     click, draw, open_window, press, sample_project, type_text, wait_for_settled_bounds,
     wait_for_signal,
 };
+use crate::window_tests_database_connect::project_with_h2;
 use crate::window_tests_database_sources::data_sources_of;
 
 const SERVICE: &str = "Arro/database/owners";
@@ -139,6 +140,11 @@ fn open(
         .unwrap();
     draw(cx, window);
     let panel = cx.update(|cx| cx.global::<ActiveDatabase>().0.clone());
+    // A source with a user connects only when its driver is there (T-0507): the project has one,
+    // so the connection asks the password in the dialog as before.
+    panel.update(cx, |panel, _| {
+        panel.set_support_for_test(project_with_h2(name));
+    });
     // The toolbar and the tree need a bottom dock that shows them whole, as a user
     // would drag it.
     let focus = panel.read_with(cx, |panel, _| panel.focus());
@@ -321,8 +327,10 @@ fn without_a_store_the_save_password_flag_stays_off(cx: &mut TestAppContext) {
 }
 
 /// The password of a source is drawn as dots: the typed text is never in the frame.
+/// T-0502: the password is asked in the dialog that opens when a source with a user connects
+/// without a stored password. The dialog draws dots, and never the typed text.
 #[ui_kit::gpui::test]
-fn the_password_field_draws_dots_and_no_clear_text(cx: &mut TestAppContext) {
+fn the_password_dialog_draws_dots_and_no_clear_text(cx: &mut TestAppContext) {
     let store = FakePasswords::ready();
     let (window, panel) = open(cx, "database-password-dots", store);
     wait_for_signal(cx, "the store of passwords", |cx| {
@@ -333,7 +341,11 @@ fn the_password_field_draws_dots_and_no_clear_text(cx: &mut TestAppContext) {
     });
     draw(cx, window);
 
-    click(cx, window, "database-password");
+    click(cx, window, "database-source-owners-chevron");
+    wait_for_signal(cx, "the password dialog", |cx| {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.debug_bounds("database-password-field").is_some()
+    });
     type_text(cx, window, "secret");
     draw(cx, window);
 
@@ -360,7 +372,12 @@ fn the_password_cannot_be_copied_or_cut(cx: &mut TestAppContext) {
     draw(cx, window);
     cx.write_to_clipboard(ui_kit::gpui::ClipboardItem::new_string("before".to_owned()));
 
-    click(cx, window, "database-password");
+    // T-0502: the password is typed into the dialog that a connection asks for.
+    click(cx, window, "database-source-owners-chevron");
+    wait_for_signal(cx, "the password dialog", |cx| {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.debug_bounds("database-password-field").is_some()
+    });
     type_text(cx, window, "secret");
     crate::window_tests::press(cx, window, "ctrl-a");
     crate::window_tests::press(cx, window, "ctrl-c");

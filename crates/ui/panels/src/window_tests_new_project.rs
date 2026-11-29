@@ -15,7 +15,8 @@ use ui_kit::{Theme, gpui};
 use crate::start::StartScreen;
 use crate::window_tests::{click, draw, scratch, wait_for_signal};
 
-/// A screen with the generators of the application, already in the New Project mode.
+/// The New Project window of a welcome screen with the generators of the application. New
+/// Project opens in a window of its own, and that window is returned.
 pub(crate) fn open(
     cx: &mut TestAppContext,
     name: &str,
@@ -32,8 +33,9 @@ pub(crate) fn open(
     cx.run_until_parked();
     draw(cx, screen);
     click(cx, screen, "start-new");
-    draw(cx, screen);
-    screen
+    let dialog = crate::window_tests_start_welcome::dialog_window(cx, "new");
+    draw(cx, dialog);
+    dialog
 }
 
 /// The generators of the application, with the wrapper of the build tool off: a test
@@ -117,7 +119,11 @@ fn the_wizard_writes_a_gradle_project_in_kotlin(cx: &mut TestAppContext) {
     let screen = open(cx, "gradle", generators("gradle"));
     let parent = scratch("new-project-gradle");
     let folder = parent.join("shop");
+    click(cx, screen, "new-project-choice-build");
+    draw(cx, screen);
     click(cx, screen, "new-project-choice-build-gradle");
+    draw(cx, screen);
+    click(cx, screen, "new-project-choice-dsl");
     draw(cx, screen);
     click(cx, screen, "new-project-choice-dsl-kotlin");
     draw(cx, screen);

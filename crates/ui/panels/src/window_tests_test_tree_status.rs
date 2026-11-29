@@ -91,7 +91,7 @@ impl TestProvider for Scripted {
 /// The events of a run of the class `demo.Probe` in the engine `Engine`, one test per
 /// `(case, outcome)`, where the outcome is `passed`, `failed` or `skipped`. The class and
 /// the engine end with their own outcome, which is passed, as the listener reports it.
-fn class_run(cases: &[(&str, &str)]) -> Vec<String> {
+pub(crate) fn class_run(cases: &[(&str, &str)]) -> Vec<String> {
     let mut events = vec![
         r#"{"event":"plan"}"#.to_owned(),
         r#"{"event":"started","id":"e","name":"Engine","kind":"suite"}"#.to_owned(),
@@ -141,14 +141,14 @@ fn class_failed_run() -> Vec<String> {
 
 /// A project with the class in its package, a window open on the class and the provider
 /// that plays `events` for every run.
-struct Tree {
+pub(crate) struct Tree {
     source: PathBuf,
     requests: Requests,
-    window: WindowHandle<Workspace>,
-    panel: gpui::Entity<RunPanel>,
+    pub(crate) window: WindowHandle<Workspace>,
+    pub(crate) panel: gpui::Entity<RunPanel>,
 }
 
-fn open_tree(cx: &mut TestAppContext, name: &str, events: Vec<String>) -> Tree {
+pub(crate) fn open_tree(cx: &mut TestAppContext, name: &str, events: Vec<String>) -> Tree {
     let root = sample_project(name);
     let source = root.join("src").join("demo").join("Probe.code");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -174,7 +174,7 @@ fn open_tree(cx: &mut TestAppContext, name: &str, events: Vec<String>) -> Tree {
     }
 }
 
-fn runs(tree: &Tree) -> Vec<TestRequest> {
+pub(crate) fn runs(tree: &Tree) -> Vec<TestRequest> {
     tree.requests
         .lock()
         .unwrap_or_else(|error| error.into_inner())
@@ -182,7 +182,7 @@ fn runs(tree: &Tree) -> Vec<TestRequest> {
 }
 
 /// Runs the class, waits for the run to end and shows the tests tool window.
-fn run_tree(cx: &mut TestAppContext, tree: &Tree) {
+pub(crate) fn run_tree(cx: &mut TestAppContext, tree: &Tree) {
     let request = TestRequest {
         suite: Some("demo.Probe".into()),
         ..TestRequest::default()
@@ -276,8 +276,9 @@ fn a_failed_test_turns_its_class_and_the_engine_red(cx: &mut TestAppContext) {
     assert_eq!(state_of(cx, &tree, "b()").as_deref(), Some("failed"));
     assert_eq!(state_of(cx, &tree, "c()").as_deref(), Some("passed"));
 
-    // The Failed chip keeps the failed test and the rows that lead to it.
-    click(cx, tree.window, "tests-only-failed");
+    // Hiding the passed tests keeps the failed one and the rows that lead to it, as the
+    // failed-only view of IDEA does.
+    click(cx, tree.window, "tests-show-passed");
     assert_eq!(row_names(cx, &tree), ["Engine", "Probe", "b()"]);
 }
 

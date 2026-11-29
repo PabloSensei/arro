@@ -15,6 +15,8 @@ use toml::Table;
 const METADATA_FOLDER: &str = ".arro";
 /// The stored run configurations, in the project and under git.
 const CONFIG_FILE: &str = "run.toml";
+/// Temporary configurations kept for a project: the oldest goes when another one appears.
+pub const MAX_TEMPORARY_CONFIGS: usize = 5;
 
 /// The provider of a configuration that starts several other configurations at once.
 pub const COMPOUND_PROVIDER: &str = "compound";
@@ -101,24 +103,95 @@ impl BeforeLaunchStep {
 struct ConfigFile {
     #[serde(default, rename = "run")]
     configs: Vec<RunConfig>,
+    /// The configurations of the last runs an earlier version of the window kept here. They
+    /// are read, so such a file loses nothing, and are never written: the file holds the
+    /// stored configurations only.
+    #[serde(default, skip_serializing)]
+    temporary: Vec<RunConfig>,
 }
 
-/// A missing file is an empty list, a broken one is an error: overwriting it would lose it.
+/// The run configurations of a project as `.arro/run.toml` keeps them.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ConfigStore {
+    /// The configurations the user stored, in the file order.
+    pub configs: Vec<RunConfig>,
+    /// The temporary configurations an earlier version left in the file, the oldest over
+    /// [`MAX_TEMPORARY_CONFIGS`] dropped. The window takes them into its own state, where
+    /// the temporary configurations of a project live.
+    pub temporary: Vec<RunConfig>,
+}
+
+/// The oldest temporary configurations go when there are more than the limit.
+fn cap_temporary(configs: &mut Vec<RunConfig>) {
+    let extra = configs.len().saturating_sub(MAX_TEMPORARY_CONFIGS);
+    configs.drain(..extra);
+}
+
+/// A missing file is an empty store, a broken one is an error: overwriting it would lose it.
+pub fn load_config_store(file: &Path) -> Result<ConfigStore> {
+    let text = match fs::read_to_string(file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ConfigStore::default());
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let file = toml::from_str::<ConfigFile>(&text)?;
+    let mut store = ConfigStore {
+        configs: file.configs,
+        temporary: file.temporary,
+    };
+    cap_temporary(&mut store.temporary);
+    Ok(store)
+}
+
+/// A missing file is an empty list, a broken one is an error.
 pub fn load_configs(file: &Path) -> Result<Vec<RunConfig>> {
-    match fs::read_to_string(file) {
-        Ok(text) => Ok(toml::from_str::<ConfigFile>(&text)?.configs),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(load_config_store(file)?.configs)
 }
 
+/// Writes the stored configurations. The temporary ones belong to the state of the window,
+/// not to the project, so the file never holds them and the section an earlier version left
+/// in it goes away.
 pub fn save_configs(file: &Path, configs: &[RunConfig]) -> Result {
-    let configs = configs.to_vec();
     if let Some(directory) = file.parent() {
         fs::create_dir_all(directory)?;
     }
-    fs::write(file, toml::to_string_pretty(&ConfigFile { configs })?)?;
+    let contents = ConfigFile {
+        configs: configs.to_vec(),
+        temporary: Vec::new(),
+    };
+    fs::write(file, toml::to_string_pretty(&contents)?)?;
     Ok(())
+}
+
+/// The temporary configurations as the state of the window keeps them, under the section
+/// name the file of an earlier version used.
+#[derive(Default, Serialize, Deserialize)]
+struct TemporaryFile {
+    #[serde(default)]
+    temporary: Vec<RunConfig>,
+}
+
+/// Reads the temporary configurations of a project out of the state of the window. An empty
+/// text is an empty list, a broken one is an error.
+pub fn parse_temporary_configs(text: &str) -> Result<Vec<RunConfig>> {
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut file = toml::from_str::<TemporaryFile>(text)?;
+    cap_temporary(&mut file.temporary);
+    Ok(file.temporary)
+}
+
+/// Writes the temporary configurations for the state of the window, keeping the newest
+/// [`MAX_TEMPORARY_CONFIGS`] of them.
+pub fn format_temporary_configs(configs: &[RunConfig]) -> Result<String> {
+    let mut configs = configs.to_vec();
+    cap_temporary(&mut configs);
+    Ok(toml::to_string_pretty(&TemporaryFile {
+        temporary: configs,
+    })?)
 }
 
 /// Where the stored configurations of a project live.

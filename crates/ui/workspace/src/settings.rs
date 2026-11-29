@@ -31,11 +31,12 @@ pub const MIN_UI_SCALE: f32 = 0.8;
 pub const MAX_UI_SCALE: f32 = 2.;
 pub const UI_SCALE_STEP: f32 = 0.1;
 const DEFAULT_UI_SCALE: f32 = 1.;
-/// The distance between two lines of the editor, as a share of the font size.
+/// The distance between two lines of the editor, as a share of the height of the font.
 pub const MIN_LINE_SPACING: f32 = 1.;
 pub const MAX_LINE_SPACING: f32 = 2.;
 pub const LINE_SPACING_STEP: f32 = 0.1;
-const DEFAULT_LINE_SPACING: f32 = 1.;
+/// The default is the line spacing of IntelliJ IDEA with its default font, 1.2.
+pub(crate) const DEFAULT_LINE_SPACING: f32 = 1.2;
 /// The widest tab or indentation step the Code Style page takes.
 pub const MAX_INDENT_SIZE: f32 = 16.;
 /// The longest wait before the completion list opens on its own, in milliseconds.
@@ -447,8 +448,8 @@ pub struct Settings {
     /// catalog. Empty in a file written before themes became files: the window then takes
     /// the base theme of the look.
     pub theme: String,
-    /// The set of icons of the window: `arro`, `intellij`, or the name of a folder of the
-    /// `icons` folder of the settings.
+    /// The set of icons of the window: `intellij` (the default), `arro`, or the name of a
+    /// folder of the `icons` folder of the settings.
     pub icon_set: String,
     /// Size of the text in the editor, in points.
     pub font_size: f32,
@@ -458,7 +459,7 @@ pub struct Settings {
     pub ui_scale: f32,
     /// Family of the editor text; `JetBrains Mono` by default.
     pub editor_font_family: String,
-    /// Distance between two editor lines, as a share of the font size, from 1 to 2.
+    /// Distance between two editor lines, as a share of the height of the font, from 1 to 2.
     pub line_spacing: f32,
     /// Long lines wrap at the edge of the editor, in every editor of the window.
     pub soft_wrap: bool,
@@ -479,7 +480,8 @@ pub struct Settings {
     pub debug_type_renderers: String,
     /// The thin vertical lines at the steps of the indentation.
     pub show_indent_guides: bool,
-    /// The declarations around the caret above the editor text.
+    /// The declarations around the caret above the editor text. Off by default: the path of
+    /// the status bar names them, as IntelliJ's New UI does.
     pub show_breadcrumbs: bool,
     /// The declarations that the top of the editor holds while the caret is in their body.
     pub show_sticky_lines: bool,
@@ -697,7 +699,7 @@ impl Default for Settings {
             theme_light: "light".to_owned(),
             theme_dark: "dark".to_owned(),
             theme: String::new(),
-            icon_set: "arro".to_owned(),
+            icon_set: "intellij".to_owned(),
             font_size: DEFAULT_FONT_SIZE,
             presentation_font_size: crate::appearance::DEFAULT_PRESENTATION_FONT_SIZE,
             ui_scale: DEFAULT_UI_SCALE,
@@ -712,7 +714,7 @@ impl Default for Settings {
             debug_hide_library_frames: true,
             debug_type_renderers: String::new(),
             show_indent_guides: true,
-            show_breadcrumbs: true,
+            show_breadcrumbs: false,
             show_sticky_lines: true,
             caret_blink: true,
             trim_trailing_whitespace: TrimTrailingWhitespace::None,
@@ -881,8 +883,12 @@ impl Settings {
     /// that these settings do not name. The window writes only the keys it changed, see
     /// `settings_file`. Blocks: not for the UI thread.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        settings_file::write(path, &settings_file::all_keys(self), &[])
-            .map_err(|error| std::io::Error::other(error.to_string()))
+        settings_file::write(
+            path,
+            &settings_file::all_keys(self),
+            &settings_file::named_keys(self),
+        )
+        .map_err(|error| std::io::Error::other(error.to_string()))
     }
 
     /// Takes over the leaves of `draft` that differ from `saved`. A field that another
@@ -932,7 +938,7 @@ impl Settings {
             self.editor_font_family = "JetBrains Mono".to_owned();
         }
         if self.icon_set.trim().is_empty() {
-            self.icon_set = "arro".to_owned();
+            self.icon_set = "intellij".to_owned();
         }
         if !self.line_spacing.is_finite() {
             self.line_spacing = DEFAULT_LINE_SPACING;
@@ -1038,8 +1044,8 @@ fn merge_changed(
 #[cfg(test)]
 mod tests {
     use super::{
-        CompletionCase, MAX_COMPLETION_DELAY_MS, MAX_INDENT_SIZE, MIN_LINE_SPACING, Settings,
-        TrimTrailingWhitespace,
+        CompletionCase, DEFAULT_LINE_SPACING, MAX_COMPLETION_DELAY_MS, MAX_INDENT_SIZE,
+        MIN_LINE_SPACING, Settings, TrimTrailingWhitespace,
     };
 
     #[test]
@@ -1169,7 +1175,7 @@ mod tests {
         let old = Settings::load(&file);
         assert!(old.soft_wrap);
         assert_eq!(old.editor_font_family, "JetBrains Mono");
-        assert_eq!(old.line_spacing, 1.);
+        assert_eq!(old.line_spacing, DEFAULT_LINE_SPACING);
         assert!(old.show_line_numbers);
         assert!(old.highlight_current_line);
         assert!(old.show_indent_guides);

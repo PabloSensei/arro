@@ -19,7 +19,8 @@ use workspace::{
 };
 
 use crate::window_tests::{
-    bounds_of, click, draw, editor_of, open_path, open_sample_window, press, with_window,
+    bounds_of, click, click_header_button, draw, editor_of, hover_control, open_path,
+    open_sample_window, press, with_window,
 };
 use crate::window_tests_database_sources::data_sources_of;
 use crate::window_tests_nested_splits::open_saved_window;
@@ -62,6 +63,8 @@ fn check_header(cx: &mut TestAppContext, window: WindowHandle<Workspace>, header
         header.row
     );
 
+    // Options shows under the pointer over the window, so the pointer goes over the header first.
+    hover_control(cx, window, header.row);
     let hide = bounds_of(cx, window, header.hide);
     let options = bounds_of(cx, window, header.options);
     assert!(
@@ -414,7 +417,7 @@ fn move_to_right_moves_project_and_the_layout_keeps_it_there(cx: &mut TestAppCon
     cx.update(|cx| cx.set_global(SystemAppearance { dark: true }));
     let (root, window) = open_sample_window(cx, "tool-headers-move");
     show_tool(cx, window, PROJECT_TOOL);
-    click(cx, window, "project-options");
+    click_header_button(cx, window, "project-header", "project-options");
     draw(cx, window);
 
     let (labels, right_enabled, right) = menu_action(cx, window, "Move to", "Right");

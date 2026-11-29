@@ -1162,6 +1162,18 @@ impl SettingsView {
         closed
     }
 
+    /// Whether the tree of pages holds the keys: the selected page then keeps the full
+    /// selection colour, as IDEA draws it.
+    fn pages_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) && !self.search_editing && self.editing.is_none()
+    }
+
+    /// [`Self::pages_focused`] for a test of the fill of the selected page.
+    #[cfg(test)]
+    pub(crate) fn pages_focused_for_test(&self, window: &Window) -> bool {
+        self.pages_focused(window)
+    }
+
     /// The search field over the tree of pages.
     fn search_field(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let empty = self.search.text.is_empty();
@@ -2405,15 +2417,14 @@ impl SettingsView {
 
     /// The sample text under the fields of the Editor Font page: the code in the
     /// typeface, the size and the line height of the draft, so a step shows at once.
-    fn font_sample(&self, theme: &Theme) -> Div {
-        let style = editor_view::EditorStyle::from_theme(theme);
-        let ratio = style.line_height / style.font_size;
+    fn font_sample(&self, theme: &Theme, scale: f32) -> Div {
         let size = self.draft.font_size.round().max(6.);
         let spacing = self
             .draft
             .line_spacing
             .clamp(workspace::MIN_LINE_SPACING, workspace::MAX_LINE_SPACING);
-        let line_height = (size * ratio * spacing).round();
+        // The rows of the sample are the rows of the editor at the scale of this window.
+        let line_height = editor_view::line_height_at(size, spacing, scale);
         let family = if self.draft.editor_font_family.trim().is_empty() {
             SharedString::from(MONO_FONT)
         } else {
@@ -3396,6 +3407,32 @@ pub(crate) fn first_size(window_width: f32, window_height: f32) -> (f32, f32) {
     (width, height)
 }
 
+/// The fill and the frame of a row of the page tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PageRowLook {
+    /// The fill of the selected row; `None` for a row that is not selected.
+    pub background: Option<Hsla>,
+    /// The frame around the row. The tree draws none: the keyboard focus shows on the
+    /// field that has it, as IDEA does.
+    pub border: Option<Hsla>,
+}
+
+/// A selected page is filled with the selection colour and has no frame. The fill is the
+/// inactive selection while the keyboard focus is in a field of the window.
+pub(crate) fn page_row_look(chosen: bool, focused: bool, theme: &Theme) -> PageRowLook {
+    let background = chosen.then(|| {
+        if focused {
+            theme.selection
+        } else {
+            theme.selection_inactive
+        }
+    });
+    PageRowLook {
+        background,
+        border: None,
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
@@ -3413,12 +3450,15 @@ impl Render for SettingsView {
 
         let navigation = settings_catalog::pages_matching(&query);
         let nothing_found = !query.is_empty() && navigation.is_empty();
+        // The tree has the keys while no field of the window holds them.
+        let pages_focused = self.pages_focused(window);
         let pages: Vec<_> = navigation
             .iter()
             .enumerate()
             .map(|(index, page)| {
                 let page = *page;
                 let chosen = page == self.page;
+                let look = page_row_look(chosen, pages_focused, &theme);
                 div()
                     .id(("settings-page", index))
                     .debug_selector(move || {
@@ -3436,14 +3476,8 @@ impl Render for SettingsView {
                     .pl(px(ROW_PADDING_X + page.depth() as f32 * SPACE_L))
                     .pr(px(ROW_PADDING_X))
                     .rounded(px(CONTROL_RADIUS))
-                    .border_1()
                     .overflow_hidden()
-                    .border_color(if chosen {
-                        theme.tab_selected_border
-                    } else {
-                        theme.popup_bg
-                    })
-                    .when(chosen, |this| this.bg(theme.tab_selected))
+                    .when_some(look.background, |this, color| this.bg(color))
                     .tooltip(move |_, cx| tooltip(page.title(), None, cx))
                     .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3768,7 +3802,7 @@ impl Render for SettingsView {
                 }
                 if self.page == SettingsPage::EditorFont {
                     content.push(heading("Sample", &theme));
-                    content.push(self.font_sample(&theme));
+                    content.push(self.font_sample(&theme, window.scale_factor()));
                 }
             }
         }

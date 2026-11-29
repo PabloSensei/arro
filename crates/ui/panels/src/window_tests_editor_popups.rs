@@ -608,15 +608,15 @@ fn a_tab_switch_and_a_window_without_the_focus_close_alt_enter(cx: &mut TestAppC
 fn a_click_on_a_line_number_toggles_a_breakpoint(cx: &mut TestAppContext) {
     let (path, window) = setup(cx, "gutter-number", "one\ntwo\nthree\n");
 
-    // The number of the first line, right of the debug column.
-    click_gutter_at(cx, window, 0, 38.);
+    // The number of the first line, left of its icon column.
+    click_gutter_at(cx, window, 0, 20.);
     assert_eq!(
         breakpoint_lines(cx, &path),
         vec![1],
         "a click on the number places the breakpoint of its line"
     );
 
-    click_gutter_at(cx, window, 0, 38.);
+    click_gutter_at(cx, window, 0, 20.);
     assert!(
         breakpoint_lines(cx, &path).is_empty(),
         "the second click removes the breakpoint"
@@ -628,7 +628,7 @@ fn a_drag_over_line_numbers_selects_and_places_no_breakpoint(cx: &mut TestAppCon
     let (path, window) = setup(cx, "gutter-drag", "one\ntwo\nthree\n");
     let view = editor_of(cx, window, &path);
 
-    drag_gutter(cx, window, (0, 38.), (2, 38.));
+    drag_gutter(cx, window, (0, 20.), (2, 20.));
 
     assert!(
         breakpoint_lines(cx, &path).is_empty(),

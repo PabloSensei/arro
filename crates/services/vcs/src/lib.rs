@@ -40,5 +40,5 @@ pub use repo::{
     RefKind, RefLabel, Repository, ResetMode, Stash, UpdateMode, UpdateReport,
 };
 pub use shelve::{ShelfDiff, patch_files, patch_without, patched_text};
-pub use status::{Change, FileStatus, Status, parse_status};
+pub use status::{Change, FileStatus, Status, parse_ignored, parse_status};
 pub use submodule::{RootsUpdate, Submodule, SubmoduleState, parse_submodule_status};

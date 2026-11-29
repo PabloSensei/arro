@@ -6,7 +6,7 @@ use ui_kit::gpui;
 use ui_kit::gpui::{
     AssetSource as _, Bounds, Modifiers, Pixels, TestAppContext, VisualTestContext, WindowHandle,
 };
-use ui_kit::metrics::ICON;
+use ui_kit::metrics::{ICON, STRIPE_ICON};
 use ui_kit::{ARRO, INTELLIJ, Theme, icon_file};
 use workspace::{PROJECT_TOOL, SystemAppearance, TERMINAL_TOOL, USAGES_TOOL, Workspace};
 
@@ -148,7 +148,7 @@ fn every_icon_of_the_stripes_is_a_file_of_both_sets_and_looks(_cx: &mut TestAppC
     for (id, name) in LEFT.into_iter().chain(RIGHT) {
         for set in [ARRO, INTELLIJ] {
             for dark in [false, true] {
-                let path = icon_file(set, name, dark, ICON).to_string();
+                let path = icon_file(set, name, dark, STRIPE_ICON).to_string();
                 assert!(in_binary(&path), "{id} of the {set} set has no file {path}");
             }
         }
@@ -161,7 +161,7 @@ fn the_icons_of_the_stripes_are_grey(_cx: &mut TestAppContext) {
     // window in the grey of the set.
     for (id, name) in LEFT.into_iter().chain(RIGHT) {
         for dark in [false, true] {
-            let path = icon_file(ARRO, name, dark, ICON).to_string();
+            let path = icon_file(ARRO, name, dark, STRIPE_ICON).to_string();
             let data = ui_kit::Assets.load(&path).unwrap().unwrap();
             let text = String::from_utf8_lossy(&data);
             for line in text.lines() {
@@ -187,7 +187,7 @@ fn every_button_of_the_stripes_shows_its_icon_in_both_sets_and_looks(cx: &mut Te
             set_icon_set(cx, window, set);
             draw(cx, window);
             for (id, name) in LEFT.into_iter().chain(RIGHT) {
-                let path = selector(icon_file(set, name, dark, ICON).to_string());
+                let path = selector(icon_file(set, name, dark, STRIPE_ICON).to_string());
                 icon_is_in_button(cx, window, id, path);
             }
         }
@@ -263,7 +263,8 @@ fn the_usages_window_has_its_icon_on_the_stripe_and_on_its_tab(cx: &mut TestAppC
 fn the_hide_button_shows_its_icon_under_the_pointer_and_hides_the_window(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(SystemAppearance { dark: true }));
     let (_, window) = open_sample_window(cx, "hide-button");
-    let hide = selector(icon_file(ARRO, "general/hide", true, ICON).to_string());
+    let set = cx.update(|cx| cx.global::<Theme>().icon_set());
+    let hide = selector(icon_file(set, "general/hide", true, ICON).to_string());
     assert!(
         tool_open(cx, window, PROJECT_TOOL),
         "the Project window starts open"

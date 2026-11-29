@@ -43,6 +43,9 @@ const JUNIT: &str = "5.11.4";
 const FALLBACK_JDK: u32 = 21;
 /// The values the form offers before a server answers.
 const FALLBACK_BOOT: &str = "4.0.0";
+/// The page that offers a JDK to download, as the status line of a missing JDK shows it.
+const DOWNLOAD_JDK: &str =
+    "https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk";
 
 /// What the application says about the generators it supplies.
 #[derive(Clone, Debug)]
@@ -127,7 +130,8 @@ impl Generator for PlainProject {
                 .with_hint(jdk.home.display().to_string())
             })
             .collect();
-        let mut jdk = Field::choice(JDK, "JDK", choices);
+        let mut jdk =
+            Field::choice(JDK, "JDK", choices).with_link("Download JDK\u{2026}", DOWNLOAD_JDK);
         if let Some(chosen) = self.default_jdk() {
             jdk.default = chosen.home.display().to_string();
         }
@@ -138,13 +142,14 @@ impl Generator for PlainProject {
         });
         fields.push(jdk);
         fields.push(Field::toggle(SAMPLE, "Add sample code", true));
-        fields.push(Field::text(GROUP, "GroupId", "org.example"));
+        fields.push(Field::text(GROUP, "GroupId", "org.example").advanced());
         fields.push(
             Field::text(ARTIFACT, "ArtifactId", "")
                 .with_hint("The project name in lower case, when left empty")
-                .from_name(),
+                .from_name()
+                .advanced(),
         );
-        fields.push(Field::text(VERSION, "Version", "1.0-SNAPSHOT"));
+        fields.push(Field::text(VERSION, "Version", "1.0-SNAPSHOT").advanced());
         fields
     }
 

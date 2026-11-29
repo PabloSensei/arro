@@ -1,9 +1,10 @@
 //! Search Everywhere: classes, files, symbols and actions behind one field.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::files::rank_files;
-use crate::fuzzy::{FuzzyMatcher, NameMatcher, Ranked, rank};
+use crate::fuzzy::{MatchKind, NameMatcher, Ranked, rank};
 use crate::symbols::{SymbolIndex, SymbolMatch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,8 +49,47 @@ pub fn search_everywhere(pattern: &str, tab: Tab, sources: &Sources, limit: usiz
     if pattern.trim().is_empty() {
         return Vec::new();
     }
+    if tab == Tab::All {
+        // A class shown under Classes takes its file out of Files: the All tab does not
+        // repeat the file of a class the user already sees.
+        let classes = search_tab(pattern, Tab::Classes, sources, limit);
+        let class_files: HashSet<&Path> = classes
+            .iter()
+            .filter_map(|ranked| match &ranked.item {
+                Found::Symbol(symbol) => Some(symbol.path.as_path()),
+                _ => None,
+            })
+            .collect();
+        let files = search_tab(pattern, Tab::Files, sources, limit)
+            .into_iter()
+            .filter(|ranked| match &ranked.item {
+                Found::File(path) => !class_files.contains(path.as_path()),
+                _ => true,
+            })
+            .collect();
+        let mut groups = vec![
+            Group {
+                tab: Tab::Classes,
+                items: classes,
+            },
+            Group {
+                tab: Tab::Files,
+                items: files,
+            },
+            Group {
+                tab: Tab::Symbols,
+                items: search_tab(pattern, Tab::Symbols, sources, limit),
+            },
+            Group {
+                tab: Tab::Actions,
+                items: search_tab(pattern, Tab::Actions, sources, limit),
+            },
+        ];
+        groups.retain(|group| !group.items.is_empty());
+        return groups;
+    }
     let tabs: &[Tab] = match tab {
-        Tab::All => &[Tab::Classes, Tab::Files, Tab::Symbols, Tab::Actions],
+        Tab::All => unreachable!("the All tab is answered above"),
         Tab::Classes => &[Tab::Classes],
         Tab::Files => &[Tab::Files],
         Tab::Symbols => &[Tab::Symbols],
@@ -94,16 +134,29 @@ fn search_tab(pattern: &str, tab: Tab, sources: &Sources, limit: usize) -> Vec<R
         }
         Tab::Actions => {
             let mut matcher = NameMatcher::new();
-            let matcher: &mut dyn FuzzyMatcher = &mut matcher;
+            // Letters scattered over several words, as `owner` over `Soft-Wrap in This
+            // Editor`, are no match of an action: it reads words and their beginnings.
             let actions = sources.actions.iter();
-            rank(matcher, pattern, actions, |action| &action.title, limit)
-                .into_iter()
-                .map(|ranked| Ranked {
-                    item: Found::Action(ranked.item.id),
-                    score: ranked.score,
-                    kind: ranked.kind,
-                })
-                .collect()
+            let count = sources.actions.len();
+            rank(
+                &mut matcher,
+                pattern,
+                actions,
+                |action| &action.title,
+                count,
+            )
+            .into_iter()
+            .filter(|ranked| {
+                ranked.kind != MatchKind::Scattered
+                    || matcher.scattered_in_one_word(&ranked.item.title)
+            })
+            .take(limit)
+            .map(|ranked| Ranked {
+                item: Found::Action(ranked.item.id),
+                score: ranked.score,
+                kind: ranked.kind,
+            })
+            .collect()
         }
     }
 }

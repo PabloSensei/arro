@@ -316,6 +316,28 @@ mod tests {
     }
 
     #[test]
+    fn the_sorts_of_the_intellij_set_are_the_icons_of_idea() {
+        assert_eq!(
+            icon_file(INTELLIJ, "general/sortAlpha", false, 16.),
+            "icon-sets/intellij/objectBrowser/sorted.svg",
+            "Sort Alphabetically is the a-to-z icon of IDEA, not Match Case"
+        );
+        assert_eq!(
+            icon_file(INTELLIJ, "general/sortAlpha", true, 16.),
+            "icon-sets/intellij/objectBrowser/sorted_dark.svg"
+        );
+        assert_eq!(
+            icon_file(INTELLIJ, "general/sortDuration", false, 16.),
+            "icon-sets/intellij/runConfigurations/sortbyDuration.svg",
+            "Sort by Duration is the duration icon of IDEA, not a calendar"
+        );
+        assert_eq!(
+            icon_file(INTELLIJ, "general/sortDuration", true, 16.),
+            "icon-sets/intellij/runConfigurations/sortbyDuration_dark.svg"
+        );
+    }
+
+    #[test]
     fn the_map_of_the_intellij_set_parses_and_has_no_duplicates() {
         let map = parse_map(super::INTELLIJ_MAP);
         assert!(

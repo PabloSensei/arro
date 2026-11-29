@@ -612,7 +612,7 @@ impl SequenceDiagramView {
             ))
             .child(icon(
                 "sequence-zoom-out",
-                "general/minus",
+                "general/zoomOut",
                 "Zoom Out",
                 theme,
                 cx,
@@ -623,7 +623,7 @@ impl SequenceDiagramView {
             ))
             .child(icon(
                 "sequence-zoom-in",
-                "general/add",
+                "general/zoomIn",
                 "Zoom In",
                 theme,
                 cx,

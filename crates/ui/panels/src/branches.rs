@@ -15,7 +15,7 @@ use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
 use vcs::{Branch, Operation};
-use workspace::{GitProjectSettings, Settings, Workspace};
+use workspace::{Settings, Workspace};
 
 use crate::git::GitState;
 
@@ -742,10 +742,11 @@ impl BranchPopup {
         }
         let mut favourite_branches: Vec<String> = self.favourites.iter().cloned().collect();
         favourite_branches.sort();
-        let settings = GitProjectSettings { favourite_branches };
         let root = self.root.clone();
         cx.background_executor()
             .spawn(async move {
+                let mut settings = workspace::load_git_settings(&root);
+                settings.favourite_branches = favourite_branches;
                 let _ = workspace::save_git_settings(&root, &settings);
             })
             .detach();

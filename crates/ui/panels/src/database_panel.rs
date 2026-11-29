@@ -18,7 +18,7 @@ use database::{
     Column, Command, Dialect, DownloadProgress, Driver, DriverKind, Event, ExplainNode,
     ExplainPlan, ExportFormat, Exporter, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS, Param,
     PasswordStore, ResultSet, Secret, Session, Source, SourceId, SourceStore, Suggestion, Support,
-    SystemPasswords, Table, TableRef, Value, asked_parameters, bind_parameters,
+    Table, TableKind, TableRef, Value, asked_parameters, bind_parameters,
 };
 use editor_view::{EditorView, ExtraTemplates, FileBar, RunFiles};
 use lang_api::{
@@ -36,9 +36,11 @@ use ui_kit::*;
 use workspace::{DATABASE_TOOL, Settings, Stop, Workspace};
 
 use crate::database_data::DatabaseDataView;
+use crate::database_password;
 use crate::database_sources::{
     DataSourcesDialog, Opening, Snapshot, SourceChange, SourceEdit, probe_outcome,
 };
+use crate::database_tree::{self, Fold};
 use crate::mcp_database::{DatabaseBridge, Job as DatabaseJob};
 
 /// The panel of the window, for scripts and for tests.
@@ -154,10 +156,21 @@ pub fn migration_support() -> Option<Arc<dyn MigrationSupport>> {
 const POLL: Duration = Duration::from_millis(50);
 /// How often the window reads the bytes of a driver download.
 const DOWNLOAD_TICK: Duration = Duration::from_millis(100);
+/// How often and how many times the drivers are read again when the window has none yet.
+const DRIVER_TICK: Duration = Duration::from_millis(500);
+const DRIVER_TRIES: usize = 60;
 /// The width of a cell of the result grid.
 const CELL_WIDTH: f32 = 160.;
 /// The width of the tree.
-const TREE_WIDTH: f32 = 240.;
+/// The narrowest tree: the names of the upper levels are at least this wide.
+const TREE_MIN: f32 = 240.;
+/// The narrowest console beside the tree.
+const RIGHT_MIN: f32 = 360.;
+/// The width of the divider between the tree and the console.
+const TREE_SPLIT: f32 = 5.;
+/// The width a row takes beside its name: the indent of a source, the chevron, the icon and
+/// the gaps around them, and the mark of the connection of a source.
+const TREE_ROW_CHROME: f32 = 2. * ROW_PADDING_X + 16. + SPACE_S + ICON + TREE_ICON_GAP + SPACE_S;
 /// The height of a field of the form.
 const FIELD_HEIGHT: f32 = 26.;
 /// The icons of the two copy buttons of a result: one cell and its whole row. They differ,
@@ -177,6 +190,27 @@ pub const RUN_SQL_SCRIPT: &str = "database.run_script";
 
 /// What the console asks before it runs a statement with placeholders: the value of each
 /// name, with the last value of the console already in its field.
+/// The state of a drag of the divider between the tree and the console.
+#[derive(Clone, Copy, Debug)]
+struct TreeDrag {
+    /// The x of the pointer when the drag began.
+    start: f32,
+    /// The width of the tree when the drag began.
+    value: f32,
+}
+
+/// What a source does once it has connected: the schema it reads, or the statements of a
+/// console that a run started before the connection.
+#[derive(Clone, Debug, PartialEq)]
+enum AfterConnect {
+    Schema,
+    Run {
+        text: String,
+        max_rows: Option<usize>,
+        stop_on_error: bool,
+    },
+}
+
 struct AskParameters {
     source: SourceId,
     sql: String,
@@ -351,6 +385,9 @@ struct Scripted {
     hangs: bool,
     /// The count the connection answers a count of a console result with.
     count: Option<u64>,
+    /// The tables a reading of the schema answers, once a test gives them. Without them a
+    /// reading changes nothing, as it did before.
+    schema: Option<Vec<Table>>,
 }
 
 /// One statement of the console and the tab of its result, under the console.
@@ -383,6 +420,8 @@ pub(crate) struct ConsoleResult {
     pub explain: bool,
     /// The plan of an explained statement, once its answer is read.
     pub plan: Option<ExplainPlan>,
+    /// A pinned tab stays when the console runs again; the other tabs make way for the run.
+    pub pinned: bool,
 }
 
 impl ConsoleResult {
@@ -404,6 +443,7 @@ impl ConsoleResult {
             bytes: 0,
             explain: false,
             plan: None,
+            pinned: false,
         }
     }
 
@@ -523,6 +563,24 @@ impl ConsoleResult {
     }
 }
 
+/// The tables in the order of the tree: the schemas of the user first and the product
+/// schemas after them, the tables of a schema together, and the tables of a schema by name.
+/// The tree itself is built by `database_tree`, which keeps the same order; this copy serves
+/// the window tests that read the order of the tables.
+#[cfg(test)]
+fn tree_order(mut tables: Vec<Table>) -> Vec<Table> {
+    tables.sort_by_cached_key(|table| {
+        (
+            database::is_system_schema(&table.schema),
+            table.schema.to_ascii_lowercase(),
+            table.schema.clone(),
+            table.name.to_ascii_lowercase(),
+            table.name.clone(),
+        )
+    });
+    tables
+}
+
 /// The statements of a source that wait for Commit or Rollback, as the console says them.
 fn pending_text(pending: u32) -> String {
     match pending {
@@ -632,6 +690,24 @@ pub struct DatabasePanel {
     sources: Vec<Source>,
     suggestions: Vec<Suggestion>,
     drivers: Vec<Driver>,
+    /// The drivers are read again while the window has none: see `watch_drivers`.
+    drivers_watch: bool,
+    /// The nodes of the tree that the user has folded, and the ones that the user has opened, as
+    /// `database_tree` tells: a node has its state from the first one until the user changes it.
+    folded: HashSet<Fold>,
+    unfolded: HashSet<Fold>,
+    /// Whether the system schemas are listed in the tree, the item of the options menu.
+    show_system_schemas: bool,
+    /// The filter of the tree and whether its field is open: a text the table names must contain.
+    tree_filter: TextField,
+    tree_filter_open: bool,
+    /// The width of the tree that the user dragged, kept with the sources. `None` is the width
+    /// of the longest names.
+    tree_width: Option<f32>,
+    /// The divider between the tree and the console while the user drags it.
+    tree_drag: Option<TreeDrag>,
+    /// What a source does once it has connected, by its id.
+    after_connect: HashMap<SourceId, AfterConnect>,
     selected: Option<SourceId>,
     tables: HashMap<SourceId, Vec<Table>>,
     expanded: HashSet<(SourceId, String, String)>,
@@ -648,6 +724,12 @@ pub struct DatabasePanel {
     /// The schema the console of a source resolves bare names against, chosen in its
     /// toolbar. A source without one uses the first schema of its tree.
     default_schemas: HashMap<SourceId, String>,
+    /// The sources whose console changed their structure since their schema was read.
+    schema_stale: HashSet<SourceId>,
+    /// The tables that a reading of the schema has read so far, when the reading follows a
+    /// statement that changed the structure. They replace the tree when the reading ends, so the
+    /// tree and the highlight of the console keep the old tables until the new ones are whole.
+    schema_staged: HashMap<SourceId, Vec<Table>>,
     /// The statements the user ran, newest first, for the history of the console.
     console_history: Vec<String>,
     sort: Option<(usize, bool)>,
@@ -681,6 +763,10 @@ pub struct DatabasePanel {
     /// The sources whose driver the helper could not load, so the window offers the
     /// download even when a jar is present.
     driver_failed: HashSet<SourceId>,
+    /// The sources whose last connection attempt was refused, by the helper or by the window.
+    /// The next attempt asks for the password in the dialog, and does not take the one the
+    /// window or the store holds; a connection that works clears the mark.
+    connect_refused: HashSet<SourceId>,
     queue: VecDeque<QueuedStatement>,
     /// Run SQL Script stops the queue at the first statement that fails.
     script_stop: bool,
@@ -688,8 +774,6 @@ pub struct DatabasePanel {
     script_halt: bool,
     next_id: u64,
     passwords: HashMap<SourceId, Secret>,
-    password: TextField,
-    password_field: bool,
     /// The store of the passwords of the sources, of the machine or of a window test.
     password_store: Arc<dyn PasswordStore>,
     /// The order of the write jobs of the store.
@@ -730,6 +814,9 @@ pub struct DatabasePanel {
     /// How many times the task read the answers, for the window tests.
     #[cfg(test)]
     poll_ticks: usize,
+    /// The sources the window tried to connect, in order, for the window tests.
+    #[cfg(test)]
+    connect_log: Vec<SourceId>,
     /// Set when the window goes away, so the helpers do not outlive it.
     window_closed: Arc<AtomicBool>,
     /// The flag of a scripted connection, raised when the window goes away.
@@ -756,7 +843,7 @@ impl DatabasePanel {
             let password_store: Arc<dyn PasswordStore> = cx
                 .try_global::<ActivePasswords>()
                 .map(|active| active.0.clone())
-                .unwrap_or_else(|| Arc::new(SystemPasswords));
+                .unwrap_or_else(default_passwords);
             let mut panel = Self {
                 workspace,
                 state_dir: state_dir.clone(),
@@ -765,6 +852,12 @@ impl DatabasePanel {
                 sources: Vec::new(),
                 suggestions: Vec::new(),
                 drivers: Vec::new(),
+                drivers_watch: false,
+                folded: HashSet::new(),
+                unfolded: HashSet::new(),
+                show_system_schemas: false,
+                tree_filter: TextField::default(),
+                tree_filter_open: false,
                 selected: None,
                 tables: HashMap::new(),
                 expanded: HashSet::new(),
@@ -775,6 +868,8 @@ impl DatabasePanel {
                 tabs_by_query: HashMap::new(),
                 count_ids: HashMap::new(),
                 default_schemas: HashMap::new(),
+                schema_stale: HashSet::new(),
+                schema_staged: HashMap::new(),
                 console_history: Vec::new(),
                 sort: None,
                 selected_cell: None,
@@ -793,13 +888,15 @@ impl DatabasePanel {
                 query_ids: HashMap::new(),
                 connect_ids: HashMap::new(),
                 driver_failed: HashSet::new(),
+                connect_refused: HashSet::new(),
                 queue: VecDeque::new(),
                 script_stop: false,
                 script_halt: false,
                 next_id: 1,
                 passwords: HashMap::new(),
-                password: TextField::default(),
-                password_field: false,
+                tree_width: None,
+                tree_drag: None,
+                after_connect: HashMap::new(),
                 password_store,
                 password_jobs: Arc::new(PasswordJobs::default()),
                 secrets: Secrets::Checking,
@@ -822,6 +919,8 @@ impl DatabasePanel {
                 polling: false,
                 #[cfg(test)]
                 poll_ticks: 0,
+                #[cfg(test)]
+                connect_log: Vec::new(),
                 window_closed: Arc::new(AtomicBool::new(false)),
                 scripted_closed: Arc::new(Mutex::new(None)),
                 tree_scroll: ScrollHandle::new(),
@@ -834,6 +933,7 @@ impl DatabasePanel {
             panel.load_sources(cx);
             panel.load_migrations(cx);
             panel.refresh_catalog();
+            panel.watch_drivers(cx);
             panel.check_passwords(cx);
             panel
         });
@@ -1761,6 +1861,7 @@ impl DatabasePanel {
             commands: Arc::new(Mutex::new(Vec::new())),
             hangs: false,
             count: None,
+            schema: None,
         });
         self.sync_schema(&id, cx);
         cx.notify();
@@ -1966,6 +2067,35 @@ impl DatabasePanel {
         }
     }
 
+    /// The schema a source shows by default, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn default_schema_for_test(&self, source: &SourceId) -> Option<String> {
+        self.default_schema(source)
+    }
+
+    /// The schemas of the tree of a source, each with its tables in the order the tree shows
+    /// them, for the window tests. A schema that the tree shows twice comes out twice.
+    #[cfg(test)]
+    pub(crate) fn tree_for_test(&self, source: &SourceId) -> Vec<(String, Vec<String>)> {
+        let mut groups: Vec<(String, Vec<String>)> = Vec::new();
+        for table in tree_order(self.tables.get(source).cloned().unwrap_or_default()) {
+            match groups.last_mut() {
+                Some((schema, names)) if *schema == table.schema => names.push(table.name),
+                _ => groups.push((table.schema, vec![table.name])),
+            }
+        }
+        groups
+    }
+
+    /// The tables a scripted connection answers a reading of its schema with, for the window
+    /// tests.
+    #[cfg(test)]
+    pub(crate) fn scripted_schema_for_test(&mut self, tables: Vec<Table>) {
+        if let Some(scripted) = &mut self.scripted {
+            scripted.schema = Some(tables);
+        }
+    }
+
     /// Every request the scripted connection got, with the transaction commands.
     #[cfg(test)]
     pub(crate) fn scripted_commands_for_test(&self) -> Vec<ScriptedCommand> {
@@ -2010,6 +2140,37 @@ impl DatabasePanel {
         self.suggestions = support.suggestions();
     }
 
+    /// Reads the drivers again for a while when the window has none yet. The model of the
+    /// project arrives after the window opens, so the drivers of the dependencies are not
+    /// there at first: without this the window says that the driver is missing until the
+    /// user presses Refresh.
+    fn watch_drivers(&mut self, cx: &mut Context<Self>) {
+        if self.drivers_watch || !self.drivers.is_empty() {
+            return;
+        }
+        self.drivers_watch = true;
+        cx.spawn(async move |this, cx| {
+            for _ in 0..DRIVER_TRIES {
+                cx.background_executor().timer(DRIVER_TICK).await;
+                let Ok(found) = this.update(cx, |this, cx| {
+                    this.refresh_catalog();
+                    if !this.drivers.is_empty() {
+                        this.drivers_watch = false;
+                        cx.notify();
+                    }
+                    !this.drivers.is_empty()
+                }) else {
+                    return;
+                };
+                if found {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, _| this.drivers_watch = false);
+        })
+        .detach();
+    }
+
     /// The package of a driver the language layer can download, when it has one.
     fn package_of(&self, kind: DriverKind) -> Option<database::DriverPackage> {
         self.support
@@ -2029,6 +2190,7 @@ impl DatabasePanel {
             this.update(cx, |this, cx| {
                 // A window test hands its source to a scripted connection before the file
                 // of the project arrives; the file then has nothing to say about it.
+                this.tree_width = this.tree_width.or(store.tree_width);
                 if this.scripted.is_none() {
                     this.sources = store.sources;
                 }
@@ -2047,6 +2209,7 @@ impl DatabasePanel {
         let directory = self.state_dir.clone();
         let store = SourceStore {
             sources: self.sources.clone(),
+            tree_width: self.tree_width,
         };
         let job = cx
             .background_executor()
@@ -2172,9 +2335,10 @@ impl DatabasePanel {
     fn poll(&mut self, cx: &mut Context<Self>) {
         if self.window_closed.load(Ordering::Relaxed) {
             self.sessions.clear();
+            self.connect_ids.clear();
             self.query_ids.clear();
             self.passwords.clear();
-            self.password = TextField::default();
+            self.after_connect.clear();
         }
         let mut received = Vec::new();
         let mut gone = Vec::new();
@@ -2195,6 +2359,11 @@ impl DatabasePanel {
         }
         for source in gone {
             if self.sessions.remove(&source).is_some() {
+                // A helper that went away before it answered the connect command refused the
+                // attempt, so the next one asks for the password again.
+                if self.connect_ids.remove(&source).is_some() {
+                    self.connect_refused.insert(source.clone());
+                }
                 self.errors.insert(
                     source.clone(),
                     "The connection to the helper is closed.".into(),
@@ -2237,6 +2406,7 @@ impl DatabasePanel {
             } => {
                 self.connect_ids.remove(&source);
                 self.driver_failed.remove(&source);
+                self.connect_refused.remove(&source);
                 // A connection starts in the mode the driver reports; a source opened in
                 // Manual keeps it across a reconnect.
                 self.manual.entry(source.clone()).or_insert(!auto_commit);
@@ -2316,6 +2486,8 @@ impl DatabasePanel {
                     // The helper answered the connect command: the driver or the database
                     // refused it. The text of the driver is the reason the user needs.
                     self.connect_ids.remove(&source);
+                    // The next attempt asks for the password again.
+                    self.connect_refused.insert(source.clone());
                     self.errors
                         .insert(source.clone(), format!("The connection failed: {message}"));
                     if driver_refused(&message) {
@@ -2354,7 +2526,10 @@ impl DatabasePanel {
                 }
             }
             Event::Schema { schema, .. } => {
-                let tables = self.tables.entry(source.clone()).or_default();
+                let tables = match self.schema_staged.get_mut(&source) {
+                    Some(staged) => staged,
+                    None => self.tables.entry(source.clone()).or_default(),
+                };
                 for table in schema.tables {
                     if !tables
                         .iter()
@@ -2369,6 +2544,9 @@ impl DatabasePanel {
                 truncated, partial, ..
             } => {
                 self.schema_loading.remove(&source);
+                if let Some(staged) = self.schema_staged.remove(&source) {
+                    self.tables.insert(source.clone(), staged);
+                }
                 self.sync_schema(&source, cx);
                 if truncated || partial {
                     self.status = Some(if truncated {
@@ -2388,7 +2566,10 @@ impl DatabasePanel {
                     .get(&source)
                     .and_then(|session| database::explain_output(&session.output_tail()));
                 self.sessions.remove(&source);
-                self.connect_ids.remove(&source);
+                // A helper that ends before it answers the connect command refused the attempt.
+                if self.connect_ids.remove(&source).is_some() {
+                    self.connect_refused.insert(source.clone());
+                }
                 self.errors.insert(
                     source,
                     reason.unwrap_or_else(|| {
@@ -2559,12 +2740,7 @@ impl DatabasePanel {
             return;
         };
         let tables = self.tables.get(source).cloned().unwrap_or_default();
-        let default = self.default_schemas.get(source).cloned().or_else(|| {
-            tables
-                .iter()
-                .find(|table| !table.schema.is_empty())
-                .map(|table| table.schema.clone())
-        });
+        let default = self.default_schema(source);
         language.set_source(source.clone(), tables, Dialect::of(known.kind), default);
     }
 
@@ -2580,16 +2756,21 @@ impl DatabasePanel {
                 schemas.push(table.schema.clone());
             }
         }
-        schemas.sort();
+        schemas.sort_by_key(|name| (database::is_system_schema(name), name.to_ascii_lowercase()));
         schemas
     }
 
-    /// The default schema of a source: the one the user chose, or the first of its tree.
+    /// The default schema of a source: the one the user chose, or the schema the product
+    /// opens to among the schemas of its tree.
     fn default_schema(&self, source: &SourceId) -> Option<String> {
-        self.default_schemas
-            .get(source)
-            .cloned()
-            .or_else(|| self.schemas_of(source).into_iter().next())
+        if let Some(chosen) = self.default_schemas.get(source) {
+            return Some(chosen.clone());
+        }
+        let schemas = self.schemas_of(source);
+        match self.sources.iter().find(|known| &known.id == source) {
+            Some(known) => database::default_schema(Dialect::of(known.kind), &known.url, &schemas),
+            None => schemas.into_iter().next(),
+        }
     }
 
     /// Records a statement the user ran, newest first, for the history of the console.
@@ -2610,9 +2791,25 @@ impl DatabasePanel {
     }
 
     fn request_schema(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        // A scripted connection answers with the tables its test gives it, if any.
+        let scripted = self
+            .scripted
+            .as_ref()
+            .filter(|scripted| scripted.source == source)
+            .map(|scripted| scripted.schema.clone());
+        if let Some(answer) = scripted {
+            if let Some(tables) = answer {
+                self.tables.insert(source.clone(), tables);
+                self.sync_schema(&source, cx);
+            }
+            cx.notify();
+            return;
+        }
         if !self.sessions.contains_key(&source) {
             return;
         }
+        // A reading that is asked for now replaces whatever a reading after a change has read.
+        self.schema_staged.remove(&source);
         let id = self.next();
         if let Some(session) = self.sessions.get(&source)
             && session.send(Command::Schema { id }).is_ok()
@@ -2632,6 +2829,7 @@ impl DatabasePanel {
         id
     }
 
+    #[cfg(test)]
     fn selected_source(&self) -> Option<&Source> {
         let selected = self.selected.as_ref()?;
         self.sources.iter().find(|source| &source.id == selected)
@@ -2648,7 +2846,9 @@ impl DatabasePanel {
     }
 
     fn jars_of(&self, source: &Source) -> Vec<PathBuf> {
-        if let Some(jar) = &source.driver_jar {
+        // A jar the source names serves while it is on the disk. A jar that is gone, such as one
+        // that another project named, gives way to the drivers of this project.
+        if let Some(jar) = source.driver_jar.as_ref().filter(|jar| jar.is_file()) {
             return vec![jar.clone()];
         }
         let matching: Vec<&Driver> = self
@@ -2685,21 +2885,32 @@ impl DatabasePanel {
         if self.sessions.contains_key(&source.id) || self.scripted.is_some() {
             return;
         }
+        if self.connect_ids.contains_key(&source.id) {
+            // The attempt in flight answers for this one too.
+            self.status = Some("Connecting…".into());
+            cx.notify();
+            return;
+        }
+        #[cfg(test)]
+        self.connect_log.push(source.id.clone());
         if let Some(reason) = database::running_parameter(&source.url) {
             // An address that runs code on connect is refused even when an older state file
             // kept it: the helper never sees it.
+            self.after_connect.remove(&source.id);
             self.errors.insert(source.id.clone(), reason);
             cx.notify();
             return;
         }
         if self.driver_missing(&source) {
-            // The notice above the result already names the product and offers the
-            // download; a helper started without a driver could only fail.
-            cx.notify();
+            // The notice of the source names the product and offers the download; a helper
+            // started without a driver could only fail. What the user asked for waits: the
+            // download connects the source and then does it.
+            self.show_attempt_of(&source.id, cx);
             return;
         }
         let jars = self.jars_of(&source);
         let Some(support) = self.support.clone().or_else(support) else {
+            self.after_connect.remove(&source.id);
             self.errors.insert(
                 source.id.clone(),
                 "The language support of the Database window is not ready.".into(),
@@ -2733,10 +2944,18 @@ impl DatabasePanel {
                     Ok(session) => {
                         this.sessions.insert(source.id.clone(), session);
                         this.errors.remove(&source.id);
+                        // A connected source shows its tree.
+                        this.unfolded.insert(Fold::Source(source.id.clone()));
                         this.ensure_poll(cx);
+                        if let Some(then) = this.after_connect.remove(&source.id) {
+                            this.perform_then(source.id.clone(), then, cx);
+                        }
                     }
                     Err(error) => {
                         this.connect_ids.remove(&source.id);
+                        this.after_connect.remove(&source.id);
+                        // The next attempt asks for the password again.
+                        this.connect_refused.insert(source.id.clone());
                         this.errors.insert(source.id.clone(), error);
                     }
                 }
@@ -2877,6 +3096,8 @@ impl DatabasePanel {
                     self.status = Some("The driver is downloaded.".to_owned());
                 }
                 Err(error) => {
+                    // Without the driver nothing waits for the connection any more.
+                    self.after_connect.remove(&id);
                     self.errors.insert(id, error.clone());
                     self.status = Some(error);
                 }
@@ -2958,6 +3179,7 @@ impl DatabasePanel {
         self.connect_ids.remove(&source);
         self.quotes.remove(&source);
         self.schema_loading.remove(&source);
+        self.schema_staged.remove(&source);
         // The connection is gone, so its transaction is over: the database rolled it
         // back when the helper ended.
         self.pending.remove(&source);
@@ -2997,6 +3219,7 @@ impl DatabasePanel {
         self.tables.remove(&source);
         self.errors.remove(&source);
         self.driver_failed.remove(&source);
+        self.connect_refused.remove(&source);
         self.expanded.retain(|(known, _, _)| known != &source);
         self.passwords.remove(&source);
         if self.selected.as_ref() == Some(&source) {
@@ -3053,11 +3276,16 @@ impl DatabasePanel {
                     let _ = session.send(Command::Cancel { id: active });
                 }
             } else {
-                self.errors.insert(
-                    source.clone(),
-                    "Connect the source before running its console.".into(),
+                // A console of a source that is not connected connects it, and then runs.
+                self.connect_then(
+                    source,
+                    AfterConnect::Run {
+                        text,
+                        max_rows,
+                        stop_on_error,
+                    },
+                    cx,
                 );
-                cx.notify();
                 return;
             }
         }
@@ -3065,6 +3293,14 @@ impl DatabasePanel {
         if statements.is_empty() {
             return;
         }
+        // A run replaces the result tabs of the runs before it, except the pinned tabs and the
+        // statements that still run or count.
+        self.results
+            .retain(|tab| tab.source != source || tab.pinned || tab.running() || tab.counting);
+        let kept = &self.results;
+        self.tabs_by_query
+            .retain(|_, tab| kept.iter().any(|known| known.id == *tab));
+        self.active_result = self.results.last().map(|tab| tab.id);
         self.queue.clear();
         self.script_stop = stop_on_error;
         self.script_halt = false;
@@ -3079,6 +3315,37 @@ impl DatabasePanel {
         self.run_next(cx);
     }
 
+    /// Reads the schema again of every source whose console changed its structure, once the
+    /// console has run its queue, so the tree and the highlight of the console know the table.
+    fn reload_stale_schemas(&mut self, cx: &mut Context<Self>) {
+        let stale: Vec<SourceId> = self.schema_stale.drain().collect();
+        for source in stale {
+            self.reread_schema(source, cx);
+        }
+    }
+
+    /// Reads the schema of a source again after its console changed the structure. The tables
+    /// of the tree stay until the reading is whole, so the console does not mark every table
+    /// as unknown while the helper answers.
+    fn reread_schema(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        let scripted = self
+            .scripted
+            .as_ref()
+            .is_some_and(|scripted| scripted.source == source);
+        if scripted || !self.sessions.contains_key(&source) {
+            self.request_schema(source, cx);
+            return;
+        }
+        let id = self.next();
+        if let Some(session) = self.sessions.get(&source)
+            && session.send(Command::Schema { id }).is_ok()
+        {
+            self.schema_loading.insert(source.clone());
+            self.schema_staged.insert(source, Vec::new());
+        }
+        cx.notify();
+    }
+
     /// Runs the next statement of the queue. A statement with placeholders is not sent
     /// until the user gave their values: the dialog opens and the queue waits.
     fn run_next(&mut self, cx: &mut Context<Self>) {
@@ -3087,11 +3354,13 @@ impl DatabasePanel {
                 self.queue.clear();
                 self.script_halt = false;
                 self.script_stop = false;
+                self.reload_stale_schemas(cx);
                 cx.notify();
                 return;
             }
             let Some(mut queued) = self.queue.pop_front() else {
                 self.script_stop = false;
+                self.reload_stale_schemas(cx);
                 return;
             };
             if self.scripted.is_none() && !self.sessions.contains_key(&queued.source) {
@@ -3231,6 +3500,11 @@ impl DatabasePanel {
             .as_ref()
             .and_then(|result| result.update_count)
             .is_some();
+        // A statement that changes the structure makes the tree stale: the schema is read
+        // again once the console has run its queue.
+        if tab.error.is_none() && database::changes_structure(&tab.statement) {
+            self.schema_stale.insert(source.clone());
+        }
         if explain {
             self.build_plan(index);
         }
@@ -4157,6 +4431,8 @@ impl DatabasePanel {
     }
 
     fn open_console(&mut self, source: SourceId, window: &mut Window, cx: &mut Context<Self>) {
+        // A console opens a connected source: the schema is read for the highlight and the tree.
+        self.connect_then(source.clone(), AfterConnect::Schema, cx);
         let directory = self.state_dir.clone();
         let console = source.clone();
         let job = cx
@@ -4506,6 +4782,7 @@ impl DatabasePanel {
                     // The address of a live connection is gone: the helper reads a new one on
                     // the next open, and the schema of the old address must not be shown.
                     self.sessions.remove(&id);
+                    self.connect_ids.remove(&id);
                     self.tables.remove(&id);
                     self.errors.remove(&id);
                 }
@@ -4528,6 +4805,8 @@ impl DatabasePanel {
                 self.passwords.remove(&id);
             } else {
                 self.passwords.insert(id.clone(), password.clone());
+                // The password the user typed in the window is the one the next attempt uses.
+                self.connect_refused.remove(&id);
             }
         }
         if address_moved && !typed {
@@ -4619,30 +4898,62 @@ impl DatabasePanel {
         SourceId::new(id)
     }
 
-    fn connect_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(source) = self.selected_source().cloned() else {
+    /// Connects a source and then does `then`. A source that is connected does it at once. A
+    /// source without a driver is not asked for a password: its notice offers the download, and
+    /// the download connects it. A source without a password of the window or of the store asks
+    /// for one in a dialog, when it names a user. Every attempt shows its answer in the window
+    /// of the source: the notice, the dialog, the status or the error.
+    fn connect_then(&mut self, id: SourceId, then: AfterConnect, cx: &mut Context<Self>) {
+        if self.sessions.contains_key(&id) || self.scripted.is_some() {
+            self.perform_then(id, then, cx);
+            return;
+        }
+        let Some(source) = self.sources.iter().find(|source| source.id == id).cloned() else {
             return;
         };
         self.refresh_catalog();
-        if let Some(password) = self.passwords.get(&source.id).cloned() {
-            self.connect_source(source, password, cx);
+        self.after_connect.insert(id.clone(), then);
+        self.show_attempt_of(&id, cx);
+        // The attempt in flight does the new action too, once it has connected.
+        if self.connect_ids.contains_key(&id) {
+            self.status = Some("Connecting…".into());
+            cx.notify();
             return;
         }
-        // The field of the toolbar is the question about the password, as it always was:
-        // what the user typed there wins over the store.
-        if !self.password.text.is_empty() {
-            let password = Secret::new(self.password.text.clone());
+        if let Some(reason) = database::running_parameter(&source.url) {
+            // An address that runs code on connect is refused before a password is asked.
+            self.after_connect.remove(&id);
+            self.errors.insert(id, reason);
+            cx.notify();
+            return;
+        }
+        if self.driver_missing(&source) || self.driver_failed.contains(&id) {
+            // Nothing connects without a driver: the notice names the product and offers the
+            // download, and the download connects the source and does what waits.
+            cx.notify();
+            return;
+        }
+        if self.connect_refused.contains(&id) {
+            // The last attempt was refused: the dialog asks again, whatever the window holds.
+            self.connect_or_ask(source, cx);
+            return;
+        }
+        if let Some(password) = self.passwords.get(&id).cloned() {
             self.connect_source(source, password, cx);
             return;
         }
         if !self.secrets.ready() {
-            self.connect_source(source, Secret::new(""), cx);
+            self.connect_or_ask(source, cx);
             return;
         }
         let service = database::service_of(&source.id);
         let account = source.user.clone();
         let store = self.password_store.clone();
         let jobs = self.password_jobs.clone();
+        // The store of the system answers in the background; the status shows that the attempt
+        // waits for it, so a store that does not answer is not a silent attempt.
+        self.status = Some("Connecting…".into());
+        cx.notify();
         let job = cx.background_executor().spawn(async move {
             let _gate = jobs.gate.lock().unwrap_or_else(|error| error.into_inner());
             store.load(&service, &account)
@@ -4650,8 +4961,10 @@ impl DatabasePanel {
         cx.spawn(async move |this, cx| {
             let password = job.await;
             this.update(cx, |this, cx| {
+                this.status = None;
                 // The source may have gone while the store was read.
                 if !this.sources.iter().any(|known| known.id == source.id) {
+                    cx.notify();
                     return;
                 }
                 match password {
@@ -4659,14 +4972,152 @@ impl DatabasePanel {
                         this.passwords.insert(source.id.clone(), password.clone());
                         this.connect_source(source, password, cx);
                     }
-                    // Nothing is stored: the empty field asks for the password the way
-                    // it did before the store existed.
-                    None => this.connect_source(source, Secret::new(""), cx),
+                    None => this.connect_or_ask(source, cx),
                 }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Connects a source with an empty password when it names no user; a source with a user
+    /// asks for its password in a dialog.
+    fn connect_or_ask(&mut self, source: Source, cx: &mut Context<Self>) {
+        if source.user.trim().is_empty() {
+            self.connect_source(source, Secret::new(""), cx);
+        } else {
+            self.ask_password(source, cx);
+        }
+    }
+
+    /// Shows the dialog that asks for the password of a source over the window. Its Remember
+    /// box is offered only when the store of the system can keep passwords.
+    fn ask_password(&mut self, source: Source, cx: &mut Context<Self>) {
+        let Some(handle) = self.window else {
+            self.password_unavailable(&source.id, cx);
+            return;
+        };
+        let panel = cx.weak_entity();
+        let remember = self.secrets.ready();
+        let id = source.id.clone();
+        // The window is busy with the event that asked for the password: the dialog opens
+        // once that event is done. A window that cannot take the dialog ends the attempt.
+        cx.defer(move |cx| {
+            let shown = handle.update(cx, |workspace, window, cx| {
+                database_password::PasswordDialog::show(
+                    panel.clone(),
+                    source.id,
+                    source.name,
+                    remember,
+                    workspace,
+                    window,
+                    cx,
+                )
+            });
+            if shown.is_err() {
+                let _ = panel.update(cx, |this, cx| this.password_unavailable(&id, cx));
+            }
+        });
+    }
+
+    /// The password of a source cannot be asked: the attempt ends with the reason under the
+    /// source, and the next attempt asks again.
+    fn password_unavailable(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        self.after_connect.remove(id);
+        self.errors.insert(
+            id.clone(),
+            "The password dialog could not open. Connect the source again.".into(),
+        );
+        cx.notify();
+    }
+
+    /// Selects the source whose attempt answers now, so that its notice, its status and its
+    /// error show in the window.
+    fn show_attempt_of(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        if self.selected.as_ref() == Some(id) {
+            cx.notify();
+        } else {
+            self.select(id.clone(), cx);
+        }
+    }
+
+    /// The password the dialog gave: the source connects with it. The password stays for the
+    /// session, and goes to the store of the system when the user asked for it.
+    pub(crate) fn password_answered(
+        &mut self,
+        id: SourceId,
+        password: String,
+        remember: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(source) = self.sources.iter().find(|source| source.id == id).cloned() else {
+            return;
+        };
+        let secret = Secret::new(password);
+        self.passwords.insert(id, secret.clone());
+        if remember && self.secrets.ready() {
+            self.remember_password(&source, secret.clone(), cx);
+        }
+        self.connect_source(source, secret, cx);
+    }
+
+    /// The dialog closed without a password: what waited for the connection is dropped, and the
+    /// window says so. The next attempt asks again.
+    pub(crate) fn password_cancelled(&mut self, id: &SourceId, cx: &mut Context<Self>) {
+        self.after_connect.remove(id);
+        self.status = Some("The connection was cancelled.".into());
+        cx.notify();
+    }
+
+    /// Does what a source waited for once it is connected.
+    fn perform_then(&mut self, id: SourceId, then: AfterConnect, cx: &mut Context<Self>) {
+        match then {
+            AfterConnect::Schema => self.request_schema(id, cx),
+            AfterConnect::Run {
+                text,
+                max_rows,
+                stop_on_error,
+            } => self.start_queue(id, text, max_rows, stop_on_error, cx),
+        }
+    }
+
+    /// The pointer of a drag of the divider: the tree takes the width the pointer shows, between
+    /// its narrowest and what the console leaves.
+    fn drag_tree(&mut self, event: &MouseMoveEvent, window: &Window, cx: &mut Context<Self>) {
+        let Some(drag) = self.tree_drag else {
+            return;
+        };
+        let most = (f32::from(window.viewport_size().width) - RIGHT_MIN).max(TREE_MIN);
+        let width = drag.value + f32::from(event.position.x) - drag.start;
+        self.tree_width = Some(width.clamp(TREE_MIN, most));
+        cx.notify();
+    }
+
+    /// The end of a drag of the divider: the width is kept with the sources.
+    fn end_tree_drag(&mut self, cx: &mut Context<Self>) {
+        if self.tree_drag.take().is_some() {
+            self.save_sources(cx);
+            cx.notify();
+        }
+    }
+
+    /// The width of the tree while the user has not dragged it: the longest name of a source
+    /// or of a schema, with the marks of its row, and never less than `TREE_MIN`.
+    fn default_tree_width(&self, window: &mut Window, theme: &Theme) -> f32 {
+        let longest = database_tree::entries(&self.tree_input())
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.kind,
+                    database_tree::Kind::Source | database_tree::Kind::Schema
+                )
+            })
+            .map(|entry| {
+                let indent = entry.depth as f32 * 19.;
+                text_width(window, &entry.label, theme.text) + indent + TREE_ROW_CHROME
+            })
+            .fold(0., f32::max);
+        longest.max(TREE_MIN)
     }
 
     /// The key that copies the cell, as the panel reads it: Ctrl+C, or Cmd+C on macOS.
@@ -4779,12 +5230,22 @@ impl DatabasePanel {
                 return;
             }
         }
-        if self.password_field {
-            if self.password.key_secret(event, cx) {
-                cx.stop_propagation();
-                cx.notify();
+        // The filter field of the tree takes the keys while it is open. Enter keeps its text as
+        // the filter; Escape is the Dismiss action of the render, which closes the field.
+        if self.tree_filter_open {
+            match event.keystroke.key.as_str() {
+                "enter" => {
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {
+                    if self.tree_filter.key_with_clipboard(event, false, cx) {
+                        cx.stop_propagation();
+                        cx.notify();
+                        return;
+                    }
+                }
             }
-            return;
         }
         let stroke = &event.keystroke;
         // F4 is Edit Source: the connection the tree shows selected opens in the Data Sources window.
@@ -4811,6 +5272,8 @@ impl DatabasePanel {
         }
     }
 
+    /// The tree of the window: the migrations, then the sources with their schemas, groups,
+    /// tables and the parts of the open tables, as `database_tree` builds them.
     fn tree(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut rows = Vec::new();
         rows.extend(self.migration_rows(theme, cx));
@@ -4839,193 +5302,8 @@ impl DatabasePanel {
                     .into_any_element(),
             );
         }
-        for source in &self.sources {
-            let selected = self.selected.as_ref() == Some(&source.id);
-            let id = source.id.clone();
-            let menu_source = source.clone();
-            let connected = self.sessions.contains_key(&source.id);
-            rows.push(
-                div()
-                    .id(format!("database-source-{}", source.id))
-                    .debug_selector({
-                        let name = format!("database-source-{}", source.id);
-                        move || name.clone()
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(SPACE_XS))
-                    .h(px(CONTROL_HEIGHT))
-                    .px(px(SPACE_S))
-                    .rounded(px(CONTROL_RADIUS))
-                    .when(selected, |this| this.bg(theme.tab_selected))
-                    .cursor_pointer()
-                    .child(icon("toolwindows/services", theme))
-                    .child(div().flex_1().overflow_hidden().child(source.name.clone()))
-                    .child(
-                        div()
-                            .text_color(if connected {
-                                theme.accent
-                            } else {
-                                theme.text_muted
-                            })
-                            .child(if connected { "●" } else { "○" }),
-                    )
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                        this.select(id.clone(), cx);
-                        if event.click_count() >= 2 {
-                            this.open_data_sources(Opening::Edit(id.clone()), cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                            this.select(menu_source.id.clone(), cx);
-                            this.source_menu(menu_source.clone(), event.position, cx);
-                        }),
-                    )
-                    .into_any_element(),
-            );
-            if !selected {
-                continue;
-            }
-            if self.schema_loading.contains(&source.id) {
-                rows.push(
-                    div()
-                        .pl(px(SPACE_L))
-                        .text_color(theme.text_muted)
-                        .child("Reading the schema…")
-                        .into_any_element(),
-                );
-            }
-            let tables = self.tables.get(&source.id).cloned().unwrap_or_default();
-            let mut last_schema = None;
-            for table in tables {
-                if last_schema.as_deref() != Some(table.schema.as_str()) {
-                    rows.push(
-                        div()
-                            .pl(px(SPACE_M))
-                            .pt(px(SPACE_XS))
-                            .text_color(theme.text_muted)
-                            .child(if table.schema.is_empty() {
-                                "(no schema)".to_owned()
-                            } else {
-                                table.schema.clone()
-                            })
-                            .into_any_element(),
-                    );
-                    last_schema = Some(table.schema.clone());
-                }
-                let open = self.expanded.contains(&(
-                    source.id.clone(),
-                    table.schema.clone(),
-                    table.name.clone(),
-                ));
-                let table_name = table.name.clone();
-                let open_source = source.id.clone();
-                let open_table = table.clone();
-                let menu_source = source.id.clone();
-                let menu_table = table.clone();
-                let toggle = (table.schema.clone(), table.name.clone());
-                rows.push(
-                    div()
-                        .id(format!("database-table-{}", table.name))
-                        .debug_selector({
-                            let name = format!("database-table-{}", table.name);
-                            move || name.clone()
-                        })
-                        .flex()
-                        .items_center()
-                        .gap(px(SPACE_XS))
-                        .h(px(CONTROL_HEIGHT))
-                        .pl(px(SPACE_L))
-                        .pr(px(SPACE_S))
-                        .rounded(px(CONTROL_RADIUS))
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme.hover))
-                        .child(icon(
-                            if open {
-                                "general/chevronDown"
-                            } else {
-                                "general/chevronRight"
-                            },
-                            theme,
-                        ))
-                        .child(div().flex_1().overflow_hidden().child(table_name.clone()))
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            if event.click_count() >= 2 {
-                                this.open_data(open_source.clone(), open_table.clone(), window, cx);
-                            } else {
-                                this.toggle_table(open_source.clone(), toggle.clone(), cx);
-                            }
-                        }))
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.table_menu(
-                                    menu_source.clone(),
-                                    menu_table.clone(),
-                                    event.position,
-                                    cx,
-                                );
-                            }),
-                        )
-                        .into_any_element(),
-                );
-                if !open {
-                    continue;
-                }
-                for column in &table.columns {
-                    rows.push(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(SPACE_XS))
-                            .pl(px(SPACE_XL))
-                            .py(px(SPACE_XS))
-                            .text_size(px(TEXT_SMALL))
-                            .child(div().flex_1().child(column_text(column)))
-                            .child(
-                                div()
-                                    .text_color(theme.text_muted)
-                                    .child(column.type_name.clone()),
-                            )
-                            .into_any_element(),
-                    );
-                }
-                for index in &table.indexes {
-                    rows.push(
-                        div()
-                            .pl(px(SPACE_XL))
-                            .py(px(SPACE_XS))
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(theme.text_muted)
-                            .child(format!(
-                                "index {} ({}){}",
-                                index.name,
-                                index.columns.join(", "),
-                                if index.unique { ", unique" } else { "" }
-                            ))
-                            .into_any_element(),
-                    );
-                }
-                for key in &table.foreign_keys {
-                    rows.push(
-                        div()
-                            .pl(px(SPACE_XL))
-                            .py(px(SPACE_XS))
-                            .text_size(px(TEXT_SMALL))
-                            .text_color(theme.text_muted)
-                            .child(format!(
-                                "foreign key {} ({}) → {} ({})",
-                                key.name,
-                                key.columns.join(", "),
-                                key.referenced_table,
-                                key.referenced_columns.join(", ")
-                            ))
-                            .into_any_element(),
-                    );
-                }
-            }
+        for entry in database_tree::entries(&self.tree_input()) {
+            rows.push(self.tree_row_element(entry, theme, cx));
         }
         scrollable(
             "database-tree",
@@ -5034,7 +5312,6 @@ impl DatabasePanel {
                 .id("database-tree")
                 .flex()
                 .flex_col()
-                .gap(px(SPACE_XS))
                 .px(px(SPACE_XS))
                 .overflow_y_scroll()
                 .track_scroll(&self.tree_scroll)
@@ -5044,6 +5321,345 @@ impl DatabasePanel {
             cx,
         )
         .into_any_element()
+    }
+
+    /// What the tree is built from, as the state of this window holds it.
+    fn tree_input(&self) -> database_tree::Input<'_> {
+        database_tree::Input {
+            sources: &self.sources,
+            tables: &self.tables,
+            loading: &self.schema_loading,
+            folded: &self.folded,
+            unfolded: &self.unfolded,
+            expanded: &self.expanded,
+            show_system: self.show_system_schemas,
+            filter: &self.tree_filter.text,
+        }
+    }
+
+    /// One row of the tree. The rows share the row of the tree widgets of the window, so they
+    /// have one height, one indent per level and a full-width selection.
+    fn tree_row_element(
+        &self,
+        entry: database_tree::Entry,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if entry.kind == database_tree::Kind::Notice {
+            // The line keeps the height and the indent of the rows around it.
+            return div()
+                .h(px(ROW_HEIGHT))
+                .pl(px(entry.depth as f32 * 19. + ROW_PADDING_X))
+                .flex()
+                .items_center()
+                .text_color(theme.text_muted)
+                .child(entry.label)
+                .into_any_element();
+        }
+        let selected = match &entry.action {
+            database_tree::Action::Source(source) => self.selected.as_ref() == Some(source),
+            _ => false,
+        };
+        let row = TreeRow {
+            id: entry.id.clone().into(),
+            depth: entry.depth,
+            label: entry.label.clone().into(),
+            hint: entry.hint.clone().map(Into::into),
+            icon: entry.icon,
+            expandable: entry.expandable,
+            open: entry.open,
+            selected,
+        };
+        let placement = match entry.hint_at {
+            database_tree::HintAt::AfterLabel => HintPlacement::AfterLabel,
+            database_tree::HintAt::Cut => HintPlacement::Cut,
+            database_tree::HintAt::End => HintPlacement::End,
+        };
+        // A row that can open takes a press on its chevron: the press folds or opens it.
+        let chevron = entry.expandable.then(|| {
+            let action = entry.action.clone();
+            let on_chevron: ChevronClick =
+                Rc::new(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.tree_toggle(&action, cx)
+                }));
+            on_chevron
+        });
+        let element = tree_row_placed(row, placement, chevron, theme);
+        // The state of the connection is the mark at the right edge of a source.
+        let element = match &entry.action {
+            database_tree::Action::Source(source) if entry.kind == database_tree::Kind::Source => {
+                let connected = self.sessions.contains_key(source);
+                element.child(
+                    div()
+                        .ml(px(SPACE_XS))
+                        .flex_none()
+                        // A connected source shows a green dot, as a passed state does.
+                        .text_color(if connected {
+                            theme.success
+                        } else {
+                            theme.text_muted
+                        })
+                        .child(if connected { "●" } else { "○" }),
+                )
+            }
+            _ => element,
+        };
+        let name = entry.id.clone();
+        let click = entry.action.clone();
+        let menu = entry.action;
+        element
+            .debug_selector(move || name)
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.tree_click(&click, event.click_count(), window, cx);
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.tree_menu(&menu, event.position, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// A click on a row of the tree. A source is selected, and a double click opens its
+    /// console. A folder or a schema is folded or opened. A table is opened in the tree by
+    /// a click, and a double click shows its rows.
+    fn tree_click(
+        &mut self,
+        action: &database_tree::Action,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            database_tree::Action::Source(source) => {
+                self.select(source.clone(), cx);
+                if clicks >= 2 {
+                    self.open_console(source.clone(), window, cx);
+                }
+            }
+            database_tree::Action::Fold(fold) => {
+                let open = database_tree::is_open(fold, &self.folded, &self.unfolded);
+                self.set_fold(fold.clone(), !open);
+                cx.notify();
+            }
+            database_tree::Action::Table { source, table } => {
+                if clicks >= 2 {
+                    self.open_data(source.clone(), table.clone(), window, cx);
+                } else {
+                    self.toggle_table(
+                        source.clone(),
+                        (table.schema.clone(), table.name.clone()),
+                        cx,
+                    );
+                }
+            }
+            database_tree::Action::None => {}
+        }
+    }
+
+    /// A press on the chevron of a row: the row folds or opens as a click on a folded node
+    /// does. A source that opens connects, unless it is connected already.
+    fn tree_toggle(&mut self, action: &database_tree::Action, cx: &mut Context<Self>) {
+        match action {
+            database_tree::Action::Source(source) => {
+                let fold = Fold::Source(source.clone());
+                let open = database_tree::is_open(&fold, &self.folded, &self.unfolded);
+                self.set_fold(fold, !open);
+                if !open && !self.sessions.contains_key(source) {
+                    self.connect_then(source.clone(), AfterConnect::Schema, cx);
+                }
+            }
+            database_tree::Action::Fold(fold) => {
+                let open = database_tree::is_open(fold, &self.folded, &self.unfolded);
+                self.set_fold(fold.clone(), !open);
+            }
+            database_tree::Action::Table { source, table } => self.toggle_table(
+                source.clone(),
+                (table.schema.clone(), table.name.clone()),
+                cx,
+            ),
+            database_tree::Action::None => {}
+        }
+        cx.notify();
+    }
+
+    /// The menu of a row of the tree: a source or a table.
+    fn tree_menu(
+        &mut self,
+        action: &database_tree::Action,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            database_tree::Action::Source(source) => {
+                self.select(source.clone(), cx);
+                if let Some(known) = self
+                    .sources
+                    .iter()
+                    .find(|known| known.id == *source)
+                    .cloned()
+                {
+                    self.source_menu(known, position, cx);
+                }
+            }
+            database_tree::Action::Table { source, table } => {
+                self.table_menu(source.clone(), table.clone(), position, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens or folds a node of the tree. The keys and the indexes of a table start folded,
+    /// so the sets keep what the user changed from the first state of each node.
+    fn set_fold(&mut self, fold: database_tree::Fold, open: bool) {
+        if fold.open_at_first() {
+            if open {
+                self.folded.remove(&fold);
+            } else {
+                self.folded.insert(fold);
+            }
+        } else if open {
+            self.unfolded.insert(fold);
+        } else {
+            self.unfolded.remove(&fold);
+        }
+    }
+
+    /// Folds the whole tree: the sources close, and the schemas and the groups of their tables
+    /// fold. A source opens again by its chevron.
+    fn collapse_all(&mut self, cx: &mut Context<Self>) {
+        self.expanded.clear();
+        self.unfolded.clear();
+        self.folded.clear();
+        for (source, tables) in &self.tables {
+            for table in tables {
+                self.folded.insert(database_tree::Fold::Schema {
+                    source: source.clone(),
+                    schema: table.schema.clone(),
+                });
+                let group = if table.kind == TableKind::View {
+                    "views"
+                } else {
+                    "tables"
+                };
+                self.folded.insert(database_tree::Fold::Group {
+                    source: source.clone(),
+                    schema: table.schema.clone(),
+                    group,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    /// Opens the filter field over the tree, or closes it and drops its text.
+    fn toggle_tree_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tree_filter_open {
+            self.close_tree_filter(cx);
+            return;
+        }
+        self.tree_filter_open = true;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the filter field; the tree lists every table again.
+    fn close_tree_filter(&mut self, cx: &mut Context<Self>) {
+        self.tree_filter_open = false;
+        self.tree_filter = TextField::default();
+        cx.notify();
+    }
+
+    /// The field over the tree while the filter is open: its text is the filter.
+    fn tree_filter_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.tree_filter_open {
+            return None;
+        }
+        Some(
+            div()
+                .id("database-tree-filter")
+                .debug_selector(|| "database-tree-filter".to_owned())
+                .flex()
+                .items_center()
+                .h(px(FIELD_HEIGHT))
+                .mx(px(SPACE_S))
+                .my(px(SPACE_XS))
+                .px(px(SPACE_S))
+                .rounded(px(CONTROL_RADIUS))
+                .border_1()
+                .border_color(theme.accent)
+                .cursor_text()
+                .children(text_field_children(
+                    FieldMouse::off(),
+                    &self.tree_filter,
+                    theme.text,
+                    theme.text,
+                    theme.selection,
+                    theme.caret,
+                    TEXT_SMALL,
+                    true,
+                ))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| {
+                        window.focus(&this.focus, cx);
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Lists the system schemas or hides them again: the item of the options menu.
+    pub(crate) fn toggle_system_schemas(&mut self, cx: &mut Context<Self>) {
+        self.show_system_schemas = !self.show_system_schemas;
+        cx.notify();
+    }
+
+    /// Runs a statement of a console, as Ctrl+Enter does on the statement at the caret.
+    #[cfg(test)]
+    pub(crate) fn run_statement_for_test(
+        &mut self,
+        source: SourceId,
+        sql: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_sql(source, sql, None, cx);
+    }
+
+    /// Whether something the user asked for waits for the connection of the source.
+    #[cfg(test)]
+    pub(crate) fn waits_for_connection_for_test(&self, source: &SourceId) -> bool {
+        self.after_connect.contains_key(source)
+    }
+
+    /// Keeps a password of the window for the source, as the password dialog does.
+    #[cfg(test)]
+    pub(crate) fn password_for_test(&mut self, source: SourceId, password: &str) {
+        self.passwords.insert(source, Secret::new(password));
+    }
+
+    /// The sources that the window tried to connect, in order.
+    #[cfg(test)]
+    pub(crate) fn connect_log_for_test(&self) -> Vec<SourceId> {
+        self.connect_log.clone()
+    }
+
+    /// The width the user dragged the tree to, or `None` while the width is the one of the names.
+    #[cfg(test)]
+    pub(crate) fn tree_width_for_test(&self) -> Option<f32> {
+        self.tree_width
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree_entries_for_test(&self) -> Vec<database_tree::Entry> {
+        database_tree::entries(&self.tree_input())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree_filter_open_for_test(&self) -> bool {
+        self.tree_filter_open
     }
 
     /// The rows of the migrations above the sources: the tool, its files in the order it
@@ -5212,7 +5828,28 @@ impl DatabasePanel {
                     this.selected_cell = None;
                     cx.notify();
                 }));
+            let pinned = tab.pinned;
             strip = strip.child(button);
+            strip = strip.child(
+                icon_button(
+                    ("database-result-pin", index),
+                    "general/pin",
+                    if pinned { "Unpin Result" } else { "Pin Result" },
+                    None,
+                    theme,
+                )
+                .debug_selector({
+                    let name = format!("database-result-pin-{index}");
+                    move || name.clone()
+                })
+                .when(pinned, |this| this.bg(theme.tab_selected))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(tab) = this.results.iter_mut().find(|tab| tab.id == id) {
+                        tab.pinned = !tab.pinned;
+                    }
+                    cx.notify();
+                })),
+            );
             close.push(
                 icon_button(
                     ("database-result-close", index),
@@ -6235,24 +6872,15 @@ impl DatabasePanel {
             .into_any_element()
     }
 
-    fn toolbar(
-        &mut self,
-        theme: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let selected = self.selected.clone();
-        let source = self.selected_source().cloned();
-        let connected = selected
-            .as_ref()
-            .is_some_and(|source| self.sessions.contains_key(source));
+    /// The buttons over the tree: the new source, the refresh, the jump to the console of the
+    /// selected source, Stop, and the folding of the whole tree.
+    fn tree_toolbar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut bar = div()
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
             .h(px(CONTROL_HEIGHT))
-            .pl(px(SPACE_M))
-            .pr(px(SPACE_S))
+            .px(px(SPACE_S))
             .border_b_1()
             .border_color(theme.border);
         bar = bar.child(
@@ -6272,90 +6900,89 @@ impl DatabasePanel {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.refresh_catalog();
                 if let Some(source) = this.selected.clone() {
-                    this.request_schema(source, cx);
+                    this.connect_then(source, AfterConnect::Schema, cx);
                 }
                 cx.notify();
             })),
         );
-        if let Some(source) = &selected {
-            let id = source.clone();
-            bar =
-                bar.child(
-                    icon_button(
-                        "database-console",
-                        "general/openInToolWindow",
-                        "Open Console",
-                        None,
-                        theme,
-                    )
-                    .debug_selector(|| "database-console".to_owned())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_console(id.clone(), window, cx)
-                    })),
-                );
-        }
-        if connected {
-            bar = bar.child(
-                icon_button("database-disconnect", "run/stop", "Disconnect", None, theme).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(source) = this.selected.clone() {
-                            this.disconnect_source(source, cx);
-                        }
-                    }),
-                ),
-            );
-        } else if let Some(source) = &source {
-            let id = source.id.clone();
-            // The password is drawn as dots, as the password of Data Sources is. The field takes
-            // no mouse, so the typed text is never drawn.
-            let shown = TextField::from_text("•".repeat(self.password.text.chars().count()));
-            bar = bar.child(
-                div()
-                    .id("database-password")
-                    .debug_selector(|| "database-password".to_owned())
-                    .flex()
-                    .items_center()
-                    .w(px(180.))
-                    .h(px(FIELD_HEIGHT))
-                    .px(px(SPACE_S))
-                    .rounded(px(CONTROL_RADIUS))
-                    .border_1()
-                    .border_color(if self.password_field {
-                        theme.accent
-                    } else {
-                        theme.control_border
-                    })
-                    .cursor_text()
-                    .children(text_field_children(
-                        FieldMouse::off(),
-                        &shown,
-                        theme.text,
-                        theme.text,
-                        theme.selection,
-                        theme.caret,
-                        TEXT_SMALL,
-                        self.password_field,
-                    ))
-                    .children(password_probe(&shown))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.password_field = true;
-                            window.focus(&this.focus, cx);
-                            cx.notify();
-                        }),
-                    ),
-            );
-            bar = bar.child(
-                icon_button("database-connect", "run/run", "Connect", None, theme)
-                    .debug_selector(|| "database-connect".to_owned())
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.password_field = false;
-                        this.connect_selected(cx);
-                        let _ = &id;
-                    })),
-            );
-        }
+        // The connection of the selected source: a press connects it or disconnects it, and
+        // the tooltip names what it does.
+        let selected = self.selected.clone();
+        let connected = selected
+            .as_ref()
+            .is_some_and(|id| self.sessions.contains_key(id));
+        let connect = icon_button(
+            "database-connect",
+            "general/link",
+            if connected { "Disconnect" } else { "Connect" },
+            None,
+            theme,
+        )
+        .debug_selector(|| "database-connect".to_owned());
+        bar = bar.child(match selected {
+            Some(id) => connect.on_click(cx.listener(move |this, _, _, cx| {
+                if this.sessions.contains_key(&id) {
+                    this.disconnect_source(id.clone(), cx);
+                } else {
+                    this.connect_then(id.clone(), AfterConnect::Schema, cx);
+                }
+            })),
+            None => connect.opacity(0.4),
+        });
+        let console = icon_button(
+            "database-console",
+            "general/openInToolWindow",
+            "Jump to Console",
+            None,
+            theme,
+        )
+        .debug_selector(|| "database-console".to_owned());
+        bar = bar.child(match self.selected.clone() {
+            Some(id) => console.on_click(
+                cx.listener(move |this, _, window, cx| this.open_console(id.clone(), window, cx)),
+            ),
+            None => console.opacity(0.4),
+        });
+        bar = bar.child(
+            icon_button("database-stop", "run/stop", "Stop", None, theme)
+                .debug_selector(|| "database-stop".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+        );
+        bar = bar.child(
+            icon_button("database-filter", "general/filter", "Filter", None, theme)
+                .debug_selector(|| "database-filter".to_owned())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_tree_filter(window, cx))),
+        );
+        bar = bar.child(div().flex_1());
+        bar = bar.child(
+            icon_button(
+                "database-collapse-all",
+                "general/collapseAll",
+                "Collapse All",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-collapse-all".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+        );
+        bar.into_any_element()
+    }
+
+    fn toolbar(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut bar = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .h(px(CONTROL_HEIGHT))
+            .pl(px(SPACE_M))
+            .pr(px(SPACE_S))
+            .border_b_1()
+            .border_color(theme.border);
         bar = bar.child(div().flex_1());
         for (index, action) in self.migrations.actions.clone().iter().enumerate() {
             let reason = action.unavailable.clone();
@@ -6437,10 +7064,11 @@ impl Render for DatabasePanel {
         let theme = *cx.global::<Theme>();
         self.window = window.window_handle().downcast::<Workspace>();
         let workspace = self.workspace.clone();
-        let options =
-            crate::tool_menu::options_menu(workspace.clone(), workspace::DATABASE_TOOL, |_| {
-                Vec::new()
-            });
+        let options = crate::tool_menu::options_menu(
+            workspace.clone(),
+            workspace::DATABASE_TOOL,
+            options_entries,
+        );
         let hide = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             workspace
                 .update(cx, |workspace, cx| {
@@ -6458,16 +7086,47 @@ impl Render for DatabasePanel {
         let result = self.result_table(&theme, window, cx);
         let notice = self.notice(&theme, cx);
         let clean = self.clean_dialog(&theme, cx);
+        let tree_bar = self.tree_toolbar(&theme, cx);
+        let tree_filter = self.tree_filter_row(&theme, cx);
+        let width = match self.tree_width {
+            Some(width) => width,
+            None => self.default_tree_width(window, &theme),
+        }
+        .max(TREE_MIN);
         let tree = div()
             .id("database-tree-pane")
+            .debug_selector(|| "database-tree-pane".to_owned())
             .flex()
             .flex_col()
             .flex_none()
-            .w(px(TREE_WIDTH))
+            .w(px(width))
             .h_full()
-            .border_r_1()
-            .border_color(theme.border)
-            .child(tree);
+            .child(tree_bar)
+            .children(tree_filter)
+            .child(div().flex_1().min_h_0().child(tree));
+        // The divider between the tree and the console: a drag of it sets the width of the tree.
+        let divider = div()
+            .id("database-tree-split")
+            .debug_selector(|| "database-tree-split".to_owned())
+            .flex_none()
+            .w(px(TREE_SPLIT))
+            .h_full()
+            .flex()
+            .justify_center()
+            .occlude()
+            .cursor_col_resize()
+            .child(div().w(px(1.)).h_full().bg(theme.border))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.tree_drag = Some(TreeDrag {
+                        start: f32::from(event.position.x),
+                        value: width,
+                    });
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            );
         let right = div()
             .flex()
             .flex_col()
@@ -6481,13 +7140,35 @@ impl Render for DatabasePanel {
             .child(console)
             .child(tabs)
             .child(result);
+        // The group of the header: its Options and actions show under the pointer over the window.
         island(&theme)
+            .group("bottom-panel")
             .id("database-panel")
             .debug_selector(|| "database-panel".to_owned())
             .key_context("Database ToolWindow")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.drag_tree(event, window, cx)
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_tree_drag(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_tree_drag(cx)),
+            )
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            // Escape is bound to Dismiss, which the keys of the window do not see: the filter
+            // field of the tree closes on it, and any other Dismiss goes on to the window.
+            .on_action(cx.listener(|this, _: &workspace::Dismiss, _, cx| {
+                let closed = this.tree_filter_open;
+                if closed {
+                    this.close_tree_filter(cx);
+                }
+                workspace::forward_dismiss(closed, cx);
+            }))
             .flex()
             .flex_col()
             .h_full()
@@ -6504,7 +7185,15 @@ impl Render for DatabasePanel {
             )
             .child(toolbar)
             .child(clean)
-            .child(div().flex().flex_1().min_h_0().child(tree).child(right))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(tree)
+                    .child(divider)
+                    .child(right),
+            )
     }
 }
 
@@ -6767,6 +7456,24 @@ fn download_text(run: &DriverDownload) -> String {
 }
 
 /// The message of a source that has no driver to start the helper with.
+/// The entries of the options menu of the window: whether the system schemas are listed.
+fn options_entries(cx: &mut App) -> Vec<MenuEntry> {
+    let Some(panel) = cx
+        .try_global::<ActiveDatabase>()
+        .map(|active| active.0.clone())
+    else {
+        return Vec::new();
+    };
+    let shown = panel.read(cx).show_system_schemas;
+    let mut entry = MenuEntry::new("Show system schemas", move |_, cx| {
+        panel.update(cx, |panel, cx| panel.toggle_system_schemas(cx));
+    });
+    if shown {
+        entry = entry.icon("general/check");
+    }
+    vec![entry]
+}
+
 fn driver_message(source: &Source) -> String {
     format!("No {} driver.", source.kind.title())
 }
@@ -6802,17 +7509,6 @@ pub(crate) fn small_button(id: impl Into<ElementId>, label: &str, theme: &Theme)
         .hover(move |style| style.bg(hover))
         .active(move |style| style.bg(pressed))
         .child(label.to_owned())
-}
-
-fn column_text(column: &Column) -> String {
-    let mut text = column.name.clone();
-    if column.primary_key {
-        text.push_str(" PK");
-    }
-    if !column.nullable {
-        text.push_str(" NOT NULL");
-    }
-    text
 }
 
 /// The text of a cell of a history row. A missing value is empty, so that two texts are
@@ -6965,17 +7661,59 @@ fn slug(name: &str) -> String {
 }
 
 /// The probe of the drawn password: a test reads that only dots are drawn.
-#[cfg(test)]
-fn password_probe(shown: &TextField) -> Option<AnyElement> {
-    Some(bounds_probe(
-        "database-password-text",
-        Some(shown.text.clone().into()),
-    ))
+/// The store of the passwords of a window that has none of its own: the store of the machine.
+#[cfg(not(test))]
+fn default_passwords() -> Arc<dyn PasswordStore> {
+    Arc::new(database::SystemPasswords)
 }
 
-#[cfg(not(test))]
-fn password_probe(_shown: &TextField) -> Option<AnyElement> {
-    None
+/// The store of a window of the tests that has none of its own: it keeps nothing, so that a
+/// test never reads or writes the store of the machine.
+#[cfg(test)]
+fn default_passwords() -> Arc<dyn PasswordStore> {
+    Arc::new(NoPasswords)
+}
+
+#[cfg(test)]
+struct NoPasswords;
+
+#[cfg(test)]
+impl PasswordStore for NoPasswords {
+    fn available(&self) -> Result<(), String> {
+        Err("The tests keep no passwords.".to_owned())
+    }
+
+    fn store(&self, _service: &str, _account: &str, _password: &Secret) -> Result<(), String> {
+        Err("The tests keep no passwords.".to_owned())
+    }
+
+    fn load(&self, _service: &str, _account: &str) -> Option<Secret> {
+        None
+    }
+
+    fn delete(&self, _service: &str, _account: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The width of a line of the interface text at the UI size, in logical pixels: the names
+/// of the tree are measured with it.
+fn text_width(window: &Window, text: &str, color: Hsla) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font: font(UI_FONT),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = window.text_system().shape_line(
+        text.to_owned().into(),
+        px(UI_SIZE),
+        std::slice::from_ref(&run),
+        None,
+    );
+    f32::from(line.width())
 }
 
 #[cfg(test)]
@@ -6985,6 +7723,21 @@ mod tests {
         count_statement, driver_message, driver_refused, group_digits, slug, source_name,
     };
     use std::time::Duration;
+
+    #[test]
+    fn the_sources_file_never_holds_a_password() {
+        let source = Source {
+            id: SourceId::new("owners"),
+            name: "Owners".into(),
+            kind: DriverKind::H2,
+            url: "jdbc:h2:mem:owners".into(),
+            user: "sa".into(),
+            module: None,
+            driver_jar: None,
+        };
+        let text = serde_json::to_string(&source).unwrap();
+        assert!(!text.contains("password"));
+    }
 
     #[test]
     fn a_source_name_comes_from_the_address() {
@@ -7045,21 +7798,6 @@ mod tests {
             compare_values(Some(&ten), Some(&two), false),
             std::cmp::Ordering::Less
         );
-    }
-
-    #[test]
-    fn the_password_field_is_never_a_source_field() {
-        let source = Source {
-            id: SourceId::new("owners"),
-            name: "Owners".into(),
-            kind: DriverKind::H2,
-            url: "jdbc:h2:mem:owners".into(),
-            user: "sa".into(),
-            module: None,
-            driver_jar: None,
-        };
-        let text = serde_json::to_string(&source).unwrap();
-        assert!(!text.contains("password"));
     }
 
     fn finished(update_count: Option<u64>, rows: usize, total: Option<u64>) -> ConsoleResult {

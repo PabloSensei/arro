@@ -60,6 +60,16 @@ fn walk_down(cx: &mut TestAppContext, window: WindowHandle<Workspace>, steps: us
     }
 }
 
+/// The breadcrumbs are off by default; these tests read the strip, so the window turns it on.
+fn with_breadcrumbs(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
+    window
+        .update(cx, |workspace, window, cx| {
+            workspace.run_command(workspace::TOGGLE_BREADCRUMBS, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
+}
+
 /// The rectangle of the element with the debug selector, when it is on screen.
 fn shown_rect(
     cx: &mut TestAppContext,
@@ -87,6 +97,7 @@ fn the_caret_row_at_the_bottom_edge_is_fully_above_the_breadcrumbs(cx: &mut Test
     let root = sample_project("caret-reveal-crumbs");
     let path = plain_then_class(&root);
     let window = open(cx, root.clone());
+    with_breadcrumbs(cx, window);
     open_path(cx, window, &path);
     wait_for_outline(cx, window, &path);
     let view = editor_of(cx, window, &path);
@@ -109,6 +120,7 @@ fn the_caret_row_stays_above_the_breadcrumbs_with_the_find_bar_open(cx: &mut Tes
     let root = sample_project("caret-reveal-find");
     let path = plain_then_class(&root);
     let window = open(cx, root.clone());
+    with_breadcrumbs(cx, window);
     open_path(cx, window, &path);
     wait_for_outline(cx, window, &path);
     let view = editor_of(cx, window, &path);
@@ -134,6 +146,7 @@ fn a_caret_under_pinned_declarations_is_shown_above_the_breadcrumbs(cx: &mut Tes
     let root = sample_project("caret-reveal-pinned");
     let path = class_with_body(&root, 120);
     let window = open(cx, root.clone());
+    with_breadcrumbs(cx, window);
     open_path(cx, window, &path);
     wait_for_outline(cx, window, &path);
     let view = editor_of(cx, window, &path);

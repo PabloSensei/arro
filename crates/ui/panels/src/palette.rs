@@ -217,6 +217,18 @@ struct RowData {
     item: Option<Item>,
 }
 
+/// The file a row opens, when the row is a file or a symbol inside a file.
+fn row_file(row: &RowData) -> Option<&Path> {
+    match row.item.as_ref()? {
+        Item::File { path, .. } => Some(path),
+        Item::Symbol(symbol) => match &symbol.target {
+            Target::Offset { path, .. } | Target::Line { path, .. } => Some(path),
+            Target::Uri(_) => None,
+        },
+        _ => None,
+    }
+}
+
 impl RowData {
     fn header(title: &str) -> Self {
         Self {
@@ -561,6 +573,12 @@ fn push_ranked(
     row: RowData,
 ) {
     if let Some((kind, score)) = matcher.classify(search) {
+        // A scattered match reads one word of a name, as `tdo` reads `TODO`. Letters
+        // spread over several words, as `owner` over `Soft-Wrap in This Editor`, do not
+        // make the row an action the user meant.
+        if kind == MatchKind::Scattered && !matcher.scattered_in_one_word(search) {
+            return;
+        }
         let word_exact = matcher.spells_word(search);
         found.push(RankedRow {
             kind,
@@ -861,6 +879,12 @@ impl Palette {
         });
         let focus = view.read(cx).focus.clone();
         workspace.show_overlay(view.into(), focus, window, cx);
+    }
+
+    /// The mode the popup was opened in, for the key tests of the window.
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
     }
 
     fn tab(&self) -> Tab {
@@ -1538,11 +1562,33 @@ impl Palette {
                         }
                         rows.extend(found);
                     };
-                    if matches!(tab, Tab::All | Tab::Classes) && searching {
-                        group("Classes", self.symbol_rows(0, limit, true, cx), &mut rows);
-                    }
+                    // A class shown under Classes takes its file out of Files in All: the
+                    // same file twice tells the user nothing new.
+                    let class_files = if all && searching {
+                        let classes = self.symbol_rows(0, limit, true, cx);
+                        let files = classes
+                            .iter()
+                            .filter_map(row_file)
+                            .map(::platform::path_key)
+                            .collect::<HashSet<_>>();
+                        group("Classes", classes, &mut rows);
+                        files
+                    } else {
+                        if matches!(tab, Tab::All | Tab::Classes) && searching {
+                            group("Classes", self.symbol_rows(0, limit, true, cx), &mut rows);
+                        }
+                        HashSet::new()
+                    };
                     if matches!(tab, Tab::All | Tab::Files) && (searching || tab == Tab::Files) {
-                        group("Files", self.file_rows(cx, limit), &mut rows);
+                        let mut files = self.file_rows(cx, limit);
+                        if all {
+                            files.retain(|row| {
+                                row_file(row).is_none_or(|path| {
+                                    !class_files.contains(&::platform::path_key(path))
+                                })
+                            });
+                        }
+                        group("Files", files, &mut rows);
                     }
                     if matches!(tab, Tab::All | Tab::Symbols) && searching {
                         let at = usize::from(all);

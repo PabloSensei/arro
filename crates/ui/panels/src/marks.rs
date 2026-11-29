@@ -262,7 +262,8 @@ pub(crate) fn launch_menu(
             })
             .ok();
     })
-    .icon("run/run");
+    .icon("run/run")
+    .colored_icon();
     if let Some(hint) = window_hint("workspace::Run") {
         run = run.shortcut(hint);
     }
@@ -280,7 +281,8 @@ pub(crate) fn launch_menu(
             })
             .ok();
     })
-    .icon("run/debug");
+    .icon("run/debug")
+    .colored_icon();
     if let Some(hint) = window_hint("workspace::Debug") {
         debug = debug.shortcut(hint);
     }
@@ -316,7 +318,8 @@ pub(crate) fn launch_menu(
                 })
                 .ok();
         })
-        .icon("run/coverage");
+        .icon("run/coverage")
+        .colored_icon();
         if let Some(hint) = window_hint("workspace::RunWithCoverage") {
             entry = entry.shortcut(hint);
         }
@@ -419,7 +422,8 @@ pub(crate) fn show_test_menu(
             })
             .ok();
     })
-    .icon("run/run");
+    .icon("run/run")
+    .colored_icon();
     if let Some(hint) = run_key {
         run = run.shortcut(hint);
     }
@@ -436,7 +440,8 @@ pub(crate) fn show_test_menu(
             })
             .ok();
     })
-    .icon("run/debug");
+    .icon("run/debug")
+    .colored_icon();
     if let Some(hint) = debug_key {
         debug = debug.shortcut(hint);
     }
@@ -455,7 +460,8 @@ pub(crate) fn show_test_menu(
                 })
                 .ok();
         })
-        .icon("run/coverage");
+        .icon("run/coverage")
+        .colored_icon();
         if let Some(hint) = coverage_key {
             entry = entry.shortcut(hint);
         }
@@ -473,11 +479,12 @@ pub(crate) fn show_test_menu(
 }
 
 /// What a menu calls a test: `addPetAddsPersistedPet()` for a method, the simple name of
-/// a class of tests for the class.
-fn test_name(site: &TestSite) -> String {
+/// a class of tests for the class. A nested class joins its outer class with a dot, as
+/// IDEA writes it; the request keeps the binary name with `$` for the build tool.
+pub(crate) fn test_name(site: &TestSite) -> String {
     match &site.case {
         Some(case) => format!("{}()", case.trim_end_matches("()")),
-        None => site.suite.rsplit('.').next().unwrap_or_default().to_owned(),
+        None => crate::run::class_display(site.suite.rsplit('.').next().unwrap_or_default()),
     }
 }
 

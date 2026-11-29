@@ -11,7 +11,8 @@ use workspace::{Settings, Workspace};
 
 use crate::project::{ActiveProjectPanel, ProjectPanel};
 use crate::window_tests::{
-    click, draw, open_path, open_window, press, scratch, wait_for_project_tree, wait_for_signal,
+    click_header_button, draw, open_path, open_window, press, scratch, wait_for_project_tree,
+    wait_for_signal,
 };
 use crate::window_tests_menus::click_menu_row;
 
@@ -105,14 +106,14 @@ fn select_opened_file_expands_the_tree_to_a_deep_file(cx: &mut TestAppContext) {
     let panel = project_panel(cx);
     open_path(cx, window, &deep);
 
-    click(cx, window, "project-collapse-all");
+    click_header_button(cx, window, "project-header", "project-collapse-all");
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.tree().index_of(&deep)),
         None,
         "the deep file is hidden in a closed tree"
     );
 
-    click(cx, window, "project-select-opened");
+    click_header_button(cx, window, "project-header", "project-select-opened");
     wait_for_signal(cx, "the opened file in the tree", |cx| {
         panel.read_with(cx, |panel, _| {
             panel.selected_path() == Some(deep.as_path()) && panel.tree().index_of(&deep).is_some()
@@ -139,7 +140,7 @@ fn expand_all_shows_a_file_four_folders_down_after_one_click(cx: &mut TestAppCon
     );
 
     // One click opens every folder on the way: no second click is needed.
-    click(cx, window, "project-expand-all");
+    click_header_button(cx, window, "project-header", "project-expand-all");
     wait_for_signal(cx, "the deep file in the tree", |cx| {
         panel.read_with(cx, |panel, _| panel.tree().index_of(&deep).is_some())
     });
@@ -159,12 +160,12 @@ fn collapse_all_leaves_only_the_root_open(cx: &mut TestAppContext) {
     let panel = project_panel(cx);
     let closed = row_names(cx, &panel);
 
-    click(cx, window, "project-expand-all");
+    click_header_button(cx, window, "project-header", "project-expand-all");
     wait_for_signal(cx, "the deep file in the tree", |cx| {
         panel.read_with(cx, |panel, _| panel.tree().index_of(&deep).is_some())
     });
 
-    click(cx, window, "project-collapse-all");
+    click_header_button(cx, window, "project-header", "project-collapse-all");
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.tree().expanded()),
         vec![root.clone()],
@@ -188,7 +189,7 @@ fn select_opened_file_action_selects_the_open_file_in_the_tree(cx: &mut TestAppC
     let window = project_window(cx, root.clone());
     let panel = project_panel(cx);
     open_path(cx, window, &deep);
-    click(cx, window, "project-collapse-all");
+    click_header_button(cx, window, "project-header", "project-collapse-all");
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.tree().index_of(&deep)),
         None,
@@ -233,7 +234,7 @@ fn always_select_opened_file_is_a_switch_saved_in_the_settings_file(cx: &mut Tes
     let window = project_window(cx, root);
     let file = settings_file(cx, window);
 
-    click(cx, window, "project-options");
+    click_header_button(cx, window, "project-header", "project-options");
     click_menu_row(cx, window, "Always Select Opened File");
     wait_for_signal(cx, "the switch written to the settings file", |_| {
         Settings::load(&file).project_always_select_opened_file
@@ -244,7 +245,7 @@ fn always_select_opened_file_is_a_switch_saved_in_the_settings_file(cx: &mut Tes
         "the settings file names the switch"
     );
 
-    click(cx, window, "project-options");
+    click_header_button(cx, window, "project-header", "project-options");
     click_menu_row(cx, window, "✓ Always Select Opened File");
     wait_for_signal(cx, "the switch off in the settings file", |_| {
         !Settings::load(&file).project_always_select_opened_file
@@ -267,7 +268,7 @@ fn always_select_opened_file_follows_the_tabs_once_it_is_on(cx: &mut TestAppCont
     );
 
     // Switching it on selects the file of the active tab at once.
-    click(cx, window, "project-options");
+    click_header_button(cx, window, "project-header", "project-options");
     click_menu_row(cx, window, "Always Select Opened File");
     wait_for_signal(cx, "the file of the active tab selected", |cx| {
         panel.read_with(cx, |panel, _| panel.selected_path() == Some(deep.as_path()))

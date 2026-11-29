@@ -113,6 +113,9 @@ fn a_double_clicked_table_carries_its_page_and_the_quotes_of_the_dialect(cx: &mu
         panel.connected_for_test(SourceId::new(SOURCE), "H2 2.4.240", "`", cx);
     });
 
+    // A source starts closed: its chevron opens it, and its tables show (T-0502).
+    crate::window_tests::click(cx, window, "database-source-owners-chevron");
+    draw(cx, window);
     double_click(cx, window, "database-table-OWNERS");
 
     let queries = panel.read_with(cx, |panel, _| panel.queries_for_test());

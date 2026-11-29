@@ -281,6 +281,14 @@ pub fn clear_recent(store: &Store) -> Result<(), store::Error> {
     store.put(RECENT_KEY, "[]")
 }
 
+/// Remove from Recent Projects: `root` leaves the list, the other projects keep their order.
+pub fn forget_recent(store: &Store, root: &Path) -> Result<(), store::Error> {
+    let mut recent = load_recent(store);
+    recent.retain(|path| path != root);
+    let json = serde_json::to_string(&recent).unwrap_or_default();
+    store.put(RECENT_KEY, &json)
+}
+
 /// The theme of the window as the state database holds it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SavedTheme {

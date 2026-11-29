@@ -386,6 +386,7 @@ fn the_start_screen_fields_have_a_caret_and_a_selection(cx: &mut TestAppContext)
     cx.run_until_parked();
     draw(cx, screen);
     click(cx, screen, "start-new");
+    let screen = crate::window_tests_start_welcome::dialog_window(cx, "new");
     draw(cx, screen);
     type_text(cx, screen, "demo");
     caret_and_selection(cx, screen, "start-field-caret", "start-field-selection");

@@ -505,15 +505,46 @@ const MENU_ICONS: &[(&str, &str)] = &[
     ("Update Project...", "general/refresh"),
     ("Fetch", "general/download"),
     ("Show History", "general/history"),
+    ("Local History", "general/history"),
     ("Local History...", "general/history"),
     ("Rollback", "general/rollback"),
+    ("Rollback Lines", "general/rollback"),
+    ("Branches...", "general/tag"),
+    ("Open", "general/openInToolWindow"),
+    ("Open In...", "general/openInToolWindow"),
+    ("Open in Terminal", "toolwindows/terminal"),
+    ("Reveal in Explorer", "general/locate"),
+    ("Compare With...", "general/compare"),
+    ("Compare with Clipboard", "general/diff"),
+    ("Copy Path", "general/link"),
+    ("Copy Reference", "general/link"),
     ("Cut", "general/cut"),
     ("Copy", "general/copy"),
     ("Paste", "general/paste"),
+    ("Paste from History...", "general/history"),
     ("Delete", "general/delete"),
     ("Delete...", "general/delete"),
+    ("Find Usages", "codeInsight/search"),
     ("Find...", "general/search"),
     ("Replace...", "general/replace"),
+    ("Go to Declaration", "general/arrowRight"),
+    ("Go to Implementation", "general/openInToolWindow"),
+    ("Go to Super Method", "general/arrowUp"),
+    ("Show Diagram", "toolwindows/structure"),
+    ("Generate Sequence Diagram", "general/arrowRight"),
+    ("Analyze Stack Trace...", "general/logs"),
+    ("Run Selection in Terminal", "toolwindows/terminal"),
+    ("Add Inline Watch", "debug/evaluate"),
+    ("Close", "general/close"),
+    ("Close Other Tabs", "general/close"),
+    ("Close All Tabs", "general/close"),
+    ("Pin Tab", "general/pin"),
+    ("Unpin Tab", "general/pin"),
+    ("Split Right", "general/editorAndPreview"),
+    ("Split Down", "general/editorOnly"),
+    ("Move to Other Group", "general/arrowRight"),
+    ("Reload from Disk", "general/refresh"),
+    ("Unsplit", "general/editorOnly"),
     ("Settings...", "general/settings"),
     ("New File", "general/newFile"),
     ("New Directory", "general/newFolder"),
@@ -528,10 +559,13 @@ pub(crate) fn with_menu_icons(entries: &mut [MenuEntry]) {
         if entry.icon.is_none() && entry.submenu.is_empty() {
             let label = entry.label.as_ref();
             let name = label.split(" '").next().unwrap_or(label);
-            entry.icon = MENU_ICONS
-                .iter()
-                .find(|(row, _)| *row == name)
-                .map(|(_, icon)| *icon);
+            if let Some((_, icon)) = MENU_ICONS.iter().find(|(row, _)| *row == name) {
+                entry.icon = Some(icon);
+                entry.colored_icon = matches!(
+                    *icon,
+                    "run/run" | "run/debug" | "run/coverage" | "run/profiler" | "run/stop"
+                );
+            }
         }
         with_menu_icons(&mut entry.submenu);
     }
@@ -1152,9 +1186,7 @@ impl Workspace {
             .gap(px(SPACE_XS))
             .child(search)
             .child(settings);
-        let controls = cx
-            .try_global::<Settings>()
-            .is_none_or(|settings| settings.toolbar_visible);
+        let controls = toolbar_controls_shown(cx);
         let right = div()
             .relative()
             .flex()
@@ -1356,8 +1388,9 @@ impl Workspace {
                 .enumerate()
                 .map(|(index, name)| {
                     let weak = weak.clone();
-                    let temporary = state.is_temporary(index);
-                    let entry = MenuEntry::new(name.clone(), move |window, cx| {
+                    // A temporary configuration reads like a stored one, as in IDEA: only the
+                    // Save row below tells them apart.
+                    MenuEntry::new(name.clone(), move |window, cx| {
                         weak.update(cx, |this, cx| {
                             this.select_run(index, window, cx);
                             if run_on_pick {
@@ -1366,8 +1399,8 @@ impl Workspace {
                         })
                         .ok();
                     })
-                    .icon("run/run");
-                    if temporary { entry.muted() } else { entry }
+                    .icon("run/run")
+                    .colored_icon()
                 })
                 .collect()
         };
@@ -1375,12 +1408,12 @@ impl Workspace {
             && let Some(name) = state.configs.get(index)
         {
             let save = weak.clone();
-            entries.push(
-                MenuEntry::new(format!("Save '{name}' Configuration"), move |window, cx| {
+            entries.push(MenuEntry::new(
+                format!("Save '{name}' Configuration"),
+                move |window, cx| {
                     save.update(cx, |this, cx| this.save_run(window, cx)).ok();
-                })
-                .icon("general/check"),
-            );
+                },
+            ));
         }
         let build = weak.clone();
         entries.push(MenuEntry::separator());
@@ -1486,7 +1519,7 @@ impl Workspace {
             MenuEntry::new("Copy Path", move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             })
-            .icon("general/copy"),
+            .icon("general/link"),
             MenuEntry::new("Reveal in Explorer", move |_, cx| {
                 ui_kit::reveal_path(cx, &path)
             }),
@@ -1802,17 +1835,24 @@ impl Workspace {
         let file = MenuEntry::submenu(
             "File",
             vec![
-                self.action_row("Open Folder...", OpenFolder),
                 MenuEntry::submenu("New", {
                     let mut new = vec![command("file.new_project", "Project...")];
                     new.extend(self.new_file_entries(&weak));
                     new
                 }),
                 command("file.open", "Open..."),
+                MenuEntry::submenu("Open Recent", recent),
+                {
+                    let weak = weak.clone();
+                    MenuEntry::new("Close Project", move |window, cx| {
+                        weak.update(cx, |this, cx| this.close_project(window, cx))
+                            .ok();
+                    })
+                },
+                MenuEntry::separator(),
+                self.action_row("Open Folder...", OpenFolder),
                 self.action_row("Save All", SaveAll),
                 command(workspace_keys::SAVE_AS, "Save As..."),
-                MenuEntry::separator(),
-                MenuEntry::submenu("Open Recent", recent),
                 MenuEntry::separator(),
                 command(crate::window::TRUST_PROJECT_COMMAND, "Trust Project..."),
                 command("file.forget_trust", "Forget Trust"),
@@ -1831,13 +1871,6 @@ impl Workspace {
                 MenuEntry::separator(),
                 self.action_row("Settings...", ShowSettings),
                 self.action_row("Project Structure...", ProjectStructure),
-                {
-                    let weak = weak.clone();
-                    MenuEntry::new("Close Project", move |window, cx| {
-                        weak.update(cx, |this, cx| this.close_project(window, cx))
-                            .ok();
-                    })
-                },
                 command("app.exit", "Exit"),
                 MenuEntry::separator(),
                 MenuEntry::submenu(
@@ -4134,6 +4167,19 @@ impl Render for TabBarView {
     }
 }
 
+/// Whether the toolbar of the title bar shows its controls: the project, the branch, the run
+/// widget and the tools. The status bar leaves the branch out while the title bar shows it.
+fn toolbar_controls_shown(cx: &App) -> bool {
+    cx.try_global::<Settings>()
+        .is_none_or(|settings| settings.toolbar_visible)
+}
+
+/// Whether a line of the language status says that the server is ready, which the status bar
+/// leaves out.
+fn language_is_ready(text: &str) -> bool {
+    text.ends_with("ready")
+}
+
 /// The status bar of the window. It shows the active tab, the branch and the state of the
 /// editor, and follows them without redrawing the window.
 pub(crate) struct StatusBarView {
@@ -4218,6 +4264,10 @@ impl Render for StatusBarView {
         {
             self.shown_caret = status.as_ref().map(|status| status.caret.clone());
         }
+        let code_crumbs = status
+            .as_ref()
+            .map(|status| status.crumbs.clone())
+            .unwrap_or_default();
         let mut path = div()
             .flex()
             .items_center()
@@ -4264,6 +4314,23 @@ impl Render for StatusBarView {
                 }
                 path = path.child(crumb_separator(&theme)).child(element);
             }
+        }
+        // The declarations around the caret close the path, each with the icon of its kind.
+        // A click puts the caret on the declaration.
+        for (index, code) in code_crumbs.into_iter().enumerate() {
+            let workspace = self.workspace.clone();
+            let (line, column) = (code.line, code.column);
+            let element = crumb(("st-crumb", index), Some(code.icon), code.label, &theme)
+                .debug_selector(move || format!("st-crumb-{index}"))
+                .cursor_pointer()
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.go_to_caret(line, column, window, cx)
+                        })
+                        .ok();
+                });
+            path = path.child(crumb_separator(&theme)).child(element);
         }
         let zoom = zoom_notice.map(|text| {
             status_widget("st-zoom", text, &theme).debug_selector(|| "st-zoom".to_owned())
@@ -4340,44 +4407,49 @@ impl Render for StatusBarView {
         let syncing = status_syncing.map(|text| {
             status_widget("st-sync", text, &theme).debug_selector(|| "st-sync".to_owned())
         });
-        let language = language_status.map(|text| {
-            // A server that is still starting or importing cannot answer: its line is
-            // shown in the warning colour, so the user sees why Ctrl+B waits.
-            let ready = text.ends_with("ready");
-            let widget = status_widget("st-language", text, &theme)
-                .debug_selector(|| "st-language".to_owned())
-                .when(!ready, |widget| widget.text_color(theme.warning_mark));
-            if let Some(action) = language_action {
-                let workspace = self.workspace.clone();
-                widget
-                    .cursor_pointer()
-                    .tooltip(|_, cx| tooltip("Click for details.", None, cx))
-                    .tooltip_show_delay(ui_kit::tooltip_show_delay())
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        let shown = workspace
-                            .update(cx, |workspace, cx| {
-                                workspace.run_command(action, window, cx)
-                            })
-                            .unwrap_or(false);
-                        if !shown {
+        // A ready server shows nothing. A server that is still starting or importing cannot
+        // answer: its line, or the error, is shown in the warning colour, so the user sees why
+        // Ctrl+B waits.
+        let language = language_status
+            .filter(|text| !language_is_ready(text))
+            .map(|text| {
+                let widget = status_widget("st-language", text, &theme)
+                    .debug_selector(|| "st-language".to_owned())
+                    .text_color(theme.warning_mark);
+                if let Some(action) = language_action {
+                    let workspace = self.workspace.clone();
+                    widget
+                        .cursor_pointer()
+                        .tooltip(|_, cx| tooltip("Click for details.", None, cx))
+                        .tooltip_show_delay(ui_kit::tooltip_show_delay())
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let shown = workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.run_command(action, window, cx)
+                                })
+                                .unwrap_or(false);
+                            if !shown {
+                                workspace
+                                    .update(cx, |workspace, cx| workspace.show_language_help(cx))
+                                    .ok();
+                            }
+                        }))
+                } else if language_details {
+                    let workspace = self.workspace.clone();
+                    widget
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             workspace
                                 .update(cx, |workspace, cx| workspace.show_language_help(cx))
                                 .ok();
-                        }
-                    }))
-            } else if language_details {
-                let workspace = self.workspace.clone();
-                widget
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        workspace
-                            .update(cx, |workspace, cx| workspace.show_language_help(cx))
-                            .ok();
-                    }))
-            } else {
-                widget
-            }
-        });
+                        }))
+                } else {
+                    widget
+                }
+            });
+        // The title bar shows the branch while its controls are shown, so the status bar
+        // leaves it out then.
+        let branch = (!toolbar_controls_shown(cx)).then_some(branch).flatten();
         let branch = branch.map(|branch| {
             let workspace = self.workspace.clone();
             let anchor = branch_anchor.clone();
@@ -4482,10 +4554,11 @@ impl Render for StatusBarView {
                 .child(eol)
                 .child(encoding)
                 .child(indent)
-                .child(
+                // The mode is named only while it replaces the character under the caret.
+                .children((!status.insert.is_empty()).then(|| {
                     status_widget("st-insert", status.insert, &theme)
-                        .debug_selector(|| "st-insert".to_owned()),
-                )
+                        .debug_selector(|| "st-insert".to_owned())
+                }))
                 .children(read_only.then(|| {
                     status_widget("st-readonly", "Read-only", &theme)
                         .debug_selector(|| "st-readonly".to_owned())

@@ -57,6 +57,12 @@ pub(crate) struct DebugOutput(pub(crate) std::sync::Mutex<Vec<String>>);
 
 impl Global for DebugOutput {}
 
+/// A class as the window writes it: a nested class joins its outer class with a dot, as
+/// IDEA writes it, though the build tool takes the binary name with `$`.
+pub(crate) fn class_display(name: &str) -> String {
+    name.replace('$', ".")
+}
+
 /// The list of run configurations changed, for the gutter marks of the open editors.
 pub(crate) struct ConfigsChanged;
 
@@ -150,7 +156,7 @@ const MAX_LINES: usize = 50_000;
 /// Tabs of earlier runs kept beside the current one.
 const MAX_OLD_RUNS: usize = 4;
 /// Temporary configurations kept: the oldest goes when another one appears.
-const MAX_TEMPORARY: usize = 5;
+const MAX_TEMPORARY: usize = runner::MAX_TEMPORARY_CONFIGS;
 /// Events handled in one poll, so that a flood of output does not freeze the window.
 const EVENTS_PER_POLL: usize = 2_000;
 /// How long a test holds the first look at a run, for a run that lasts that long.
@@ -225,11 +231,15 @@ pub struct RunPanel {
     /// them, and the names of the ones the offer already named.
     foreign: Vec<runner::ForeignConfigs>,
     foreign_offered: Option<String>,
-    /// Temporary configurations: started from a place or the keyboard and not written to
-    /// the file. The oldest goes first.
+    /// Temporary configurations: started from a place or the keyboard and kept in the state
+    /// of the window, not in the project. The oldest goes first.
     temporary: Vec<RunConfig>,
     /// Why the file could not be read. It is never overwritten while this is set.
     store_broken: Option<String>,
+    /// A write of `.arro/run.toml` is on its way.
+    store_writing: bool,
+    /// The list changed while the write was on its way: another write follows it.
+    store_again: bool,
     selected: Option<usize>,
     /// The next run of a configuration with the overrides a tool asked for. It is not in
     /// the list and is not written to the file.
@@ -247,6 +257,14 @@ pub struct RunPanel {
     console_search: ConsoleSearch,
     search_focus: FocusHandle,
     filter_focus: FocusHandle,
+    /// The console wraps its long lines at the width of the window.
+    wrap: bool,
+    /// The scroll handle of the wrapped console, which has no uniform rows.
+    wrap_scroll: ScrollHandle,
+    /// New output goes to the end of the console even after the reader scrolled up.
+    scroll_to_end: bool,
+    /// The console tab stays when the runs after it push the oldest tabs out.
+    pinned: bool,
     /// Planning in the background, the console comes next.
     starting: bool,
     /// Cancels a debug test start that still waits for its JVM. Stop sets it.
@@ -461,6 +479,8 @@ struct DrainingConsole {
     /// Its main process is still going, as a child of a compound configuration or a
     /// second instance of one that allows them.
     running: bool,
+    /// The tab was pinned: the oldest tabs go before it.
+    pinned: bool,
 }
 
 /// The answer of a download of the missing build tool: the home it installed, or why it
@@ -676,6 +696,8 @@ impl RunPanel {
                 foreign_offered: None,
                 temporary: Vec::new(),
                 store_broken: None,
+                store_writing: false,
+                store_again: false,
                 selected: None,
                 pending_config: None,
                 console: None,
@@ -685,6 +707,10 @@ impl RunPanel {
                 console_search: ConsoleSearch::default(),
                 search_focus: cx.focus_handle(),
                 filter_focus: cx.focus_handle(),
+                wrap: false,
+                wrap_scroll: ScrollHandle::new(),
+                scroll_to_end: false,
+                pinned: false,
                 starting: false,
                 starting_tests: None,
                 rerun: false,
@@ -1351,6 +1377,7 @@ impl RunPanel {
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.configs.len() {
             self.selected = Some(index);
+            self.store_selected();
             self.changed(cx);
         }
     }
@@ -1486,11 +1513,14 @@ impl RunPanel {
             .collect();
         // An unchanged found application stays a finding: the dialog did not make it a
         // configuration of the project.
-        let temporary: Vec<RunConfig> = items
+        let mut temporary: Vec<RunConfig> = items
             .iter()
             .filter(|(config, _, temporary)| *temporary && !self.is_suggested(config))
             .map(|(config, _, _)| config.clone())
             .collect();
+        while temporary.len() > MAX_TEMPORARY {
+            temporary.remove(0);
+        }
         let discovered: Vec<RunConfig> = items
             .iter()
             .filter(|(config, stored, temporary)| {
@@ -1510,23 +1540,39 @@ impl RunPanel {
         if changed {
             self.write_saved(cx);
         }
+        self.store_temporary();
+        self.store_selected();
         self.changed(cx);
         Ok(())
     }
 
-    /// Writes the stored configurations to the file, in the background.
+    /// Writes the stored configurations to the file, in the background. One write at a
+    /// time: a change that comes while one is on its way writes again after it, so the
+    /// newest list is the one on disk.
     fn write_saved(&mut self, cx: &mut Context<Self>) {
+        if self.store_broken.is_some() {
+            return;
+        }
+        if self.store_writing {
+            self.store_again = true;
+            return;
+        }
+        self.store_writing = true;
         let file = runner::configs_file(&self.root);
-        let stored = self.saved.clone();
+        let configs = self.saved.clone();
         let write = cx
             .background_executor()
-            .spawn(async move { runner::save_configs(&file, &stored) });
+            .spawn(async move { runner::save_configs(&file, &configs) });
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
+                this.store_writing = false;
                 if let Err(error) = result {
                     let text = format!("The configurations are not saved: {error}");
                     this.tell_error("Run configurations", text, cx);
+                }
+                if std::mem::take(&mut this.store_again) {
+                    this.write_saved(cx);
                 }
                 this.changed(cx);
             })
@@ -1622,7 +1668,9 @@ impl RunPanel {
 
     /// Makes `config` the selected configuration. A name already in the list is selected
     /// as it is; a new one becomes temporary, and the oldest temporary gives way when
-    /// there are five.
+    /// there are five. The new temporary configuration goes into the state of the window,
+    /// so the next opening of the project offers it again and the project folder stays
+    /// untouched.
     pub fn choose_configuration(&mut self, config: RunConfig, cx: &mut Context<Self>) {
         let name = config.name.clone();
         if !self.configs.iter().any(|known| known.name == name) {
@@ -1631,8 +1679,10 @@ impl RunPanel {
                 self.temporary.remove(0);
             }
             self.merge_lists();
+            self.store_temporary();
         }
         self.selected = self.configs.iter().position(|config| config.name == name);
+        self.store_selected();
         self.changed(cx);
     }
 
@@ -1656,6 +1706,8 @@ impl RunPanel {
         }
         self.merge_lists();
         self.write_saved(cx);
+        self.store_temporary();
+        self.store_selected();
         self.changed(cx);
     }
 
@@ -1692,6 +1744,7 @@ impl RunPanel {
             .position(|known| known.name == config.name)
         {
             self.selected = Some(index);
+            self.store_selected();
             self.changed(cx);
             return true;
         }
@@ -1705,6 +1758,7 @@ impl RunPanel {
             .unwrap_or_default();
         self.selected = self.configs.iter().position(|config| config.name == name);
         self.write_saved(cx);
+        self.store_selected();
         self.changed(cx);
         true
     }
@@ -1788,6 +1842,81 @@ impl RunPanel {
             "run-foreign-configs:{}",
             crate::project_state::project_key(&self.root)
         )
+    }
+
+    /// The state key of the configuration the user ran or picked last.
+    fn selected_key(&self) -> String {
+        format!(
+            "run-selected:{}",
+            crate::project_state::project_key(&self.root)
+        )
+    }
+
+    /// The state key of the temporary configurations of the project.
+    fn temporary_key(&self) -> String {
+        format!(
+            "run-temporary:{}",
+            crate::project_state::project_key(&self.root)
+        )
+    }
+
+    /// Keeps the temporary configurations in the state of the window, the working file of
+    /// the IDE rather than a file of the project: a run from a gutter mark never adds a
+    /// file to the repository of the user.
+    fn store_temporary(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Ok(text) = runner::format_temporary_configs(&self.temporary) else {
+            return;
+        };
+        let _ = store.put(&self.temporary_key(), &text);
+    }
+
+    /// The temporary configurations of the last runs: the ones of the state of the window,
+    /// then the ones an earlier version left in `.arro/run.toml`, which move here and are
+    /// never written back. The oldest over the limit go first.
+    fn restore_temporary(&self, legacy: Vec<RunConfig>) -> Vec<RunConfig> {
+        let mut temporary = self
+            .store
+            .as_ref()
+            .and_then(|store| store.get(&self.temporary_key()).ok().flatten())
+            .and_then(|text| runner::parse_temporary_configs(&text).ok())
+            .unwrap_or_default();
+        for config in legacy {
+            if !temporary.iter().any(|known| known.name == config.name) {
+                temporary.push(config);
+            }
+        }
+        let extra = temporary.len().saturating_sub(MAX_TEMPORARY);
+        temporary.drain(..extra);
+        temporary
+    }
+
+    /// Keeps the selected configuration, so the next opening picks it again.
+    fn store_selected(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let name = self
+            .selected
+            .and_then(|index| self.configs.get(index))
+            .map(|config| config.name.as_str())
+            .unwrap_or_default();
+        let _ = store.put(&self.selected_key(), name);
+    }
+
+    /// Takes the configuration of the last window as the selected one, when it is here.
+    fn restore_selected(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Ok(Some(name)) = store.get(&self.selected_key()) else {
+            return;
+        };
+        if let Some(index) = self.configs.iter().position(|config| config.name == name) {
+            self.selected = Some(index);
+        }
     }
 
     /// Offers the configurations of another IDE the project holds, once for the names it
@@ -1994,6 +2123,7 @@ impl RunPanel {
                 while self.temporary.len() > MAX_TEMPORARY {
                     self.temporary.remove(0);
                 }
+                self.store_temporary();
             }
             if !self.configs.iter().any(|config| config.name == name) {
                 self.configs.push(found);
@@ -2054,17 +2184,19 @@ impl RunPanel {
         let running = self.console_running;
         self.program_pid = None;
         let lines = self.lines.drain(..).collect();
-        // Old runs whose output has ended are kept as tabs, the latest few of them.
+        // Old runs whose output has ended are kept as tabs, the latest few of them. A
+        // pinned tab stays when the runs after it push the oldest ones out.
         while self.draining.len() >= MAX_OLD_RUNS {
             let Some(oldest) = self
                 .draining
                 .iter()
-                .position(|drain| drain.console.is_none() && !drain.running)
+                .position(|drain| drain.console.is_none() && !drain.running && !drain.pinned)
             else {
                 break;
             };
             self.draining.remove(oldest);
         }
+        let pinned = std::mem::take(&mut self.pinned);
         self.draining.push(DrainingConsole {
             title,
             console: Some(console),
@@ -2074,6 +2206,7 @@ impl RunPanel {
             config,
             service,
             running,
+            pinned,
         });
         self.viewing = None;
         self.console_running = false;
@@ -2400,6 +2533,7 @@ impl RunPanel {
                                 config: Some(name),
                                 service,
                                 running: true,
+                                pinned: false,
                             });
                         }
                     }
@@ -4525,6 +4659,7 @@ impl RunPanel {
                                 .ok();
                         })
                         .icon("run/stop")
+                        .colored_icon()
                     })
                     .collect();
                 self.workspace
@@ -4752,6 +4887,67 @@ impl RunPanel {
         self.stop_running();
         self.stop_live(cx);
         self.changed(cx);
+    }
+
+    /// Soft-Wrap of the console: a long line wraps at the width of the window instead of
+    /// running past its edge.
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        cx.notify();
+    }
+
+    /// Scroll to the End of the console: new output takes the reader to the last line even
+    /// after they scrolled up.
+    fn toggle_scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to_end = !self.scroll_to_end;
+        if self.scroll_to_end {
+            let kept = self.console_search.kept_count(self.console_line_count());
+            let last = kept + usize::from(self.takes_input());
+            self.follow.scroll_to(last, ScrollStrategy::Bottom);
+            self.wrap_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Clear All: the console of the tab in view starts empty, and the program keeps
+    /// writing into it.
+    fn clear_console(&mut self, cx: &mut Context<Self>) {
+        match self.viewing.and_then(|index| self.draining.get_mut(index)) {
+            Some(drain) => {
+                drain.lines.clear();
+                drain.output = OutputBuffers::default();
+            }
+            None => {
+                self.lines.clear();
+                self.output = OutputBuffers::default();
+            }
+        }
+        self.console_search.clear();
+        cx.notify();
+    }
+
+    /// Pin Tab: the tab of the run in view stays when the runs after it push the oldest
+    /// tabs out of the window.
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        match self.viewing.and_then(|index| self.draining.get_mut(index)) {
+            Some(drain) => drain.pinned = !drain.pinned,
+            None => self.pinned = !self.pinned,
+        }
+        cx.notify();
+    }
+
+    /// Whether the console wraps its lines, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn wraps(&self) -> bool {
+        self.wrap
+    }
+
+    /// Whether the console tab in view is pinned.
+    fn pinned_tab(&self) -> bool {
+        match self.viewing.and_then(|index| self.draining.get(index)) {
+            Some(drain) => drain.pinned,
+            None => self.pinned,
+        }
     }
 
     /// The Dump Threads button: asks the JDK of the project for the threads of the
@@ -5525,11 +5721,19 @@ impl RunPanel {
         if changed {
             // The console waits for a line below the last one, so that row is in view too,
             // unless the reader scrolled up: then their place stays. A search keeps the
-            // view on its match instead.
+            // view on its match instead. Scroll to the End takes the reader back to the
+            // last line whatever they were reading.
             if !self.console_search.open {
                 let kept = self.console_search.kept_count(self.console_line_count());
                 let last = kept + usize::from(self.takes_input());
-                self.follow.follow_end(last);
+                if self.scroll_to_end {
+                    self.follow.scroll_to(last, ScrollStrategy::Bottom);
+                } else {
+                    self.follow.follow_end(last);
+                }
+            }
+            if self.wrap && self.scroll_to_end {
+                self.wrap_scroll.scroll_to_bottom();
             }
             self.changed(cx);
         }
@@ -6053,15 +6257,27 @@ impl RunPanel {
                 match stored.error {
                     Some(error) => {
                         this.saved.clear();
+                        // The temporary configurations live in the state of the window and
+                        // are still good while the file of the project is not.
+                        this.temporary = this.restore_temporary(Vec::new());
                         this.store_broken = Some(error.clone());
                         problems.push(error);
                     }
                     None => {
-                        this.saved = stored.configs;
+                        this.saved = stored.store.configs;
+                        let legacy = stored.store.temporary;
+                        this.temporary = this.restore_temporary(legacy.clone());
+                        if !legacy.is_empty() {
+                            // An earlier version kept them in the file: they live in the
+                            // state of the window now, and the next write of the file
+                            // leaves only the stored configurations there.
+                            this.store_temporary();
+                        }
                         this.store_broken = None;
                     }
                 }
                 this.merge_lists();
+                this.restore_selected();
                 for problem in problems {
                     this.tell_error("Run configurations", problem, cx);
                 }
@@ -6075,8 +6291,12 @@ impl RunPanel {
     }
 
     /// The watcher of the project saw a change of `.arro/run.toml`, perhaps made outside
-    /// the IDE, such as a git pull.
+    /// the IDE, such as a git pull. A write of this window itself is not read back: the
+    /// list in the window is newer than the file it is writing.
     pub(crate) fn store_changed(&mut self, cx: &mut Context<Self>) {
+        if self.store_writing || self.store_again {
+            return;
+        }
         self.reload_store(cx);
     }
 
@@ -6091,11 +6311,17 @@ impl RunPanel {
                 match stored.error {
                     Some(error) => {
                         this.saved.clear();
+                        this.temporary = this.restore_temporary(Vec::new());
                         this.store_broken = Some(error.clone());
                         this.tell_error("Run configurations", error, cx);
                     }
                     None => {
-                        this.saved = stored.configs;
+                        this.saved = stored.store.configs;
+                        let legacy = stored.store.temporary;
+                        this.temporary = this.restore_temporary(legacy.clone());
+                        if !legacy.is_empty() {
+                            this.store_temporary();
+                        }
                         this.store_broken = None;
                     }
                 }
@@ -6520,6 +6746,71 @@ impl RunPanel {
             })
             .collect()
     }
+
+    /// The rows of the console with its lines wrapped, for Soft-Wrap: the same lines the
+    /// uniform list shows, each at the height of the parts it takes at the width of the
+    /// window.
+    fn wrapped_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        theme: &Theme,
+        view: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let total = self.console_line_count();
+        let kept = self.console_search.kept_count(total);
+        let drain = view.and_then(|index| self.draining.get(index));
+        let current = match drain {
+            Some(drain) => drain.output.current(),
+            None => self.output.current(),
+        };
+        let current = current.cloned().unwrap_or_default();
+        let typed = (view.is_none() && self.takes_input()).then_some(kept + 1);
+        range
+            .map(|row| {
+                if typed == Some(row) {
+                    return self.console_input.element(
+                        FieldMouse::new(cx, |this| Some(&mut this.console_input.field))
+                            .without_menu(),
+                        "run-console-input",
+                        theme,
+                    );
+                }
+                if row >= kept {
+                    let selector = format!("run-console-line-{total}");
+                    return div()
+                        .debug_selector(move || selector)
+                        .child(wrapped_line_element(&current, theme))
+                        .into_any_element();
+                }
+                let index = self.console_search.line_of_row(total, row);
+                let line = match drain {
+                    Some(drain) => drain.lines.get(index),
+                    None => self.lines.get(index),
+                };
+                let Some(line) = line else {
+                    return div().into_any_element();
+                };
+                let ranges = self.console_search.ranges(index);
+                let text = wrapped_line_with_matches(line, theme, ranges);
+                let linked = console_links::looks_like_link(&line.text);
+                let selector = format!("run-console-line-{index}");
+                let row = div()
+                    .id(("run-console-line", index))
+                    .debug_selector(move || selector)
+                    .child(text);
+                if !linked {
+                    return row.into_any_element();
+                }
+                row.cursor_pointer()
+                    .hover(|style| style.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_console_line(index, window, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
 }
 
 /// The commands of the before launch list of a configuration, in order. A build step
@@ -6675,19 +6966,16 @@ fn names_list(names: &[String]) -> String {
 
 /// What `.arro/run.toml` held at one moment. Runs on a background thread.
 struct StoreRead {
-    configs: Vec<RunConfig>,
+    store: runner::ConfigStore,
     /// The file is there but cannot be read: the list stays as the providers found it.
     error: Option<String>,
 }
 
 fn read_store(file: &StdPath) -> StoreRead {
-    match runner::load_configs(file) {
-        Ok(configs) => StoreRead {
-            configs,
-            error: None,
-        },
+    match runner::load_config_store(file) {
+        Ok(store) => StoreRead { store, error: None },
         Err(error) => StoreRead {
-            configs: Vec::new(),
+            store: runner::ConfigStore::default(),
             error: Some(format!("Cannot read {}: {error}", file.display())),
         },
     }
@@ -6763,6 +7051,21 @@ pub(crate) fn wrapped_line_element(line: &Line, theme: &Theme) -> AnyElement {
         .px(px(LINE_PAD))
         .whitespace_normal()
         .child(crate::ansi::highlighted(line, theme, &[]))
+        .into_any_element()
+}
+
+/// A wrapped line of a console with the places the search found painted over its own
+/// colours.
+fn wrapped_line_with_matches(
+    line: &Line,
+    theme: &Theme,
+    matches: &[std::ops::Range<usize>],
+) -> AnyElement {
+    div()
+        .min_h(px(CODE_LINE_HEIGHT))
+        .px(px(LINE_PAD))
+        .whitespace_normal()
+        .child(crate::ansi::highlighted(line, theme, matches))
         .into_any_element()
 }
 
@@ -6921,12 +7224,9 @@ impl Render for RunPanel {
             stop_icon.grayscale(true).opacity(0.4)
         };
         let dump_icon = icon("general/logs", &theme);
-        let dump_icon = if self.program_pid.is_some() {
-            dump_icon
-        } else {
-            dump_icon.grayscale(true).opacity(0.4)
-        };
-        let side = div()
+        let alive = self.program_pid.is_some();
+        let (wrap, scroll_to_end, pinned) = (self.wrap, self.scroll_to_end, self.pinned_tab());
+        let program_side = div()
             .flex()
             .flex_col()
             .items_center()
@@ -6936,24 +7236,59 @@ impl Render for RunPanel {
             .child(
                 button_frame("run-rerun", "Rerun", Some("Ctrl+F5".into()), &theme)
                     .debug_selector(|| "run-rerun".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.rerun_last(cx)))
                     .child(rerun_icon),
             )
             .child(
                 button_frame("run-stop", "Stop", Some("Ctrl+F2".into()), &theme)
                     .debug_selector(|| "run-stop".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                     .child(stop_icon),
             )
             .child(
-                button_frame("run-dump-threads", "Dump Threads", None, &theme)
-                    .debug_selector(|| "run-dump-threads".to_owned())
-                    .on_click(cx.listener(|this, _, window, cx| this.dump_threads(window, cx)))
-                    .child(dump_icon),
+                button_frame("run-soft-wrap", "Soft-Wrap", None, &theme)
+                    .debug_selector(|| "run-soft-wrap".to_owned())
+                    .flex_none()
+                    .when(wrap, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx)))
+                    .child(icon("general/wordWrap", &theme)),
             )
             .child(
+                button_frame("run-scroll-end", "Scroll to the End", None, &theme)
+                    .debug_selector(|| "run-scroll-end".to_owned())
+                    .flex_none()
+                    .when(scroll_to_end, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_scroll_to_end(cx)))
+                    .child(icon("general/arrowDown", &theme)),
+            )
+            .child(
+                button_frame("run-clear-all", "Clear All", None, &theme)
+                    .debug_selector(|| "run-clear-all".to_owned())
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_console(cx)))
+                    .child(icon("general/clear", &theme)),
+            )
+            .child(
+                button_frame("run-pin", "Pin Tab", None, &theme)
+                    .debug_selector(|| "run-pin".to_owned())
+                    .flex_none()
+                    .when(pinned, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
+                    .child(icon("general/pin", &theme)),
+            )
+            .children(alive.then(|| {
+                button_frame("run-dump-threads", "Dump Threads", None, &theme)
+                    .debug_selector(|| "run-dump-threads".to_owned())
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.dump_threads(window, cx)))
+                    .child(dump_icon)
+            }))
+            .children(alive.then(|| {
                 button_frame("run-heap-dump", "Capture Memory Snapshot", None, &theme)
                     .debug_selector(|| "run-heap-dump".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let workspace = this.workspace.clone();
                         workspace
@@ -6962,22 +7297,23 @@ impl Render for RunPanel {
                             })
                             .ok();
                     }))
-                    .child(icon("general/logs", &theme)),
-            )
-            .children(self.tests.has_failures().then(|| {
-                button_frame("run-rerun-failed", "Rerun Failed Tests", None, &theme)
-                    .debug_selector(|| "run-rerun-failed".to_owned())
-                    .on_click(cx.listener(|this, _, _, cx| this.rerun_failed(cx)))
-                    .child(icon("run/restart", &theme))
+                    .child(icon("general/download", &theme))
             }))
             .children(profiling.then(|| {
                 button_frame("run-stop-snapshot", "Stop and Show Snapshot", None, &theme)
                     .debug_selector(|| "run-stop-snapshot".to_owned())
+                    .flex_none()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.stop_and_show_profile(window, cx)),
                     )
                     .child(icon("run/profiler", &theme))
             }));
+        // The tests of the window have their own bar: Dump Threads and the memory snapshot
+        // belong to a program that runs.
+        let side = match self.tests.active() {
+            true => self.tests_bar(&theme, cx),
+            false => program_side,
+        };
         let tabs = (!self.draining.is_empty()).then(|| {
             let current = tab_button(
                 "run-tab-current",
@@ -7079,6 +7415,27 @@ impl Render for RunPanel {
                 .into_any_element()
         } else if let Some(name) = idle {
             self.idle_body(name, &theme, cx)
+        } else if self.wrap {
+            let rows = self.wrapped_rows(0..count, &theme, view, cx);
+            scrollable(
+                "run-console-wrapped",
+                &self.wrap_scroll,
+                div()
+                    .id("run-console-wrapped")
+                    .debug_selector(|| "run-console-wrapped".to_owned())
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.wrap_scroll)
+                    .children(rows),
+                &theme,
+                window,
+                cx,
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         } else {
             scrollable(
                 "run-console",

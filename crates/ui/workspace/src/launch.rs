@@ -93,6 +93,9 @@ pub struct StartContext {
     pub themes: ThemeCatalog,
     pub recent: Vec<PathBuf>,
     pub settings: Settings,
+    /// The folder of the settings file, where the welcome screen writes the choices of its
+    /// Customize tab.
+    pub settings_dir: PathBuf,
 }
 
 pub fn start_context(state_dir: &std::path::Path, settings_dir: &std::path::Path) -> StartContext {
@@ -114,6 +117,7 @@ pub fn start_context(state_dir: &std::path::Path, settings_dir: &std::path::Path
         themes,
         recent: store.as_ref().map_or_else(Vec::new, load_recent),
         settings,
+        settings_dir: settings_dir.to_path_buf(),
     }
 }
 

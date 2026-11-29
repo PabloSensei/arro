@@ -17,7 +17,7 @@ use workspace::{SERVICES_TOOL, Workspace};
 use crate::docker::{ActiveDocker, DockerPanel};
 use crate::kubernetes::TestCli;
 use crate::window_tests::{
-    click, click_gutter, draw, open_path, open_window, sample_project, scratch, type_text,
+    click, click_icon_column, draw, open_path, open_window, sample_project, scratch, type_text,
     wait_for_process,
 };
 use crate::window_tests_journal::journal_writer;
@@ -490,7 +490,7 @@ fn apply_from_the_gutter_of_a_yaml_document_reaches_the_cluster(cx: &mut TestApp
     });
     assert_eq!(lines, vec![0, 6]);
 
-    click_gutter(cx, window, 0, 0);
+    click_icon_column(cx, window, 0, 0);
     wait_for(cx, "the menu of the document", |cx| {
         menu_labels(cx, window)
             .iter()
@@ -526,7 +526,7 @@ fn apply_from_the_gutter_of_a_yaml_document_reaches_the_cluster(cx: &mut TestApp
     );
 
     // The menu of the second document offers the same actions, and Delete asks first.
-    click_gutter(cx, window, 0, 6);
+    click_icon_column(cx, window, 0, 6);
     wait_for(cx, "the menu of the second document", |cx| {
         menu_labels(cx, window)
             .iter()

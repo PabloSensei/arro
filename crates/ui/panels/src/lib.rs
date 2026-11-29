@@ -745,6 +745,8 @@ mod bookmarks;
 mod window_tests_build_profiles;
 #[cfg(test)]
 mod window_tests_gradle_wrapper;
+#[cfg(test)]
+mod window_tests_idea_polish;
 #[cfg(all(test, windows))]
 mod window_tests_run_build_reason;
 #[cfg(test)]
@@ -929,7 +931,7 @@ pub fn run_with_setup(
 }
 
 /// The command that reads the project again, see [`register_reload`].
-pub(crate) const RELOAD_PROJECT: &str = "language.reimport_project";
+pub(crate) const RELOAD_PROJECT: &str = keymap::workspace::RELOAD_PROJECT;
 
 fn connect(workspace: &mut Workspace, server: LanguageServer, cx: &mut Context<Workspace>) {
     // Reading the project again needs no language: the Build menu and the notification of a
@@ -2284,7 +2286,9 @@ mod window_tests_icons;
 #[cfg(test)]
 mod window_tests_settings_polish;
 
+mod database_password;
 mod database_sources;
+mod database_tree;
 
 #[cfg(test)]
 mod window_tests_database_sources;
@@ -2592,9 +2596,15 @@ mod window_tests_git_safety;
 mod window_tests_cut_paste;
 
 #[cfg(test)]
+mod window_tests_database_console_sync;
+#[cfg(test)]
 mod window_tests_evaluate_prefill;
 #[cfg(test)]
 mod window_tests_file_new_menu;
+#[cfg(test)]
+mod window_tests_idea_pairs;
+#[cfg(test)]
+mod window_tests_keys_focus;
 #[cfg(test)]
 mod window_tests_optimize_imports;
 #[cfg(test)]
@@ -2606,6 +2616,51 @@ mod window_tests_run_config_look;
 #[cfg(test)]
 mod window_tests_run_list;
 #[cfg(test)]
+mod window_tests_start_fields;
+#[cfg(test)]
+mod window_tests_start_welcome;
+#[cfg(test)]
 mod window_tests_test_tree_status;
 #[cfg(test)]
 mod window_tests_tree_run_tests;
+
+#[cfg(test)]
+mod window_tests_manual_run;
+
+#[cfg(test)]
+mod window_tests_database_submit;
+
+#[cfg(test)]
+mod window_tests_database_tree;
+
+#[cfg(test)]
+mod window_tests_test_bar;
+
+#[cfg(test)]
+mod window_tests_start_dialogs;
+
+#[cfg(test)]
+mod window_tests_editor_metrics;
+
+#[cfg(test)]
+mod window_tests_database_connect;
+#[cfg(test)]
+mod window_tests_database_tree_polish;
+
+#[cfg(test)]
+mod window_tests_test_window_idea;
+
+#[cfg(test)]
+mod window_tests_t0508_polish;
+
+#[cfg(test)]
+mod window_tests_status_line;
+
+#[cfg(test)]
+mod window_tests_tree_code_menu;
+
+#[cfg(test)]
+mod window_tests_gutter_run_column;
+
+#[cfg(test)]
+mod window_tests_row_height;

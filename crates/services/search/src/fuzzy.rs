@@ -91,6 +91,23 @@ impl NameMatcher {
         spells_word(&self.raw, candidate)
     }
 
+    /// Whether every letter of a scattered match stands inside one word of the candidate.
+    /// IDEA finds `tdo` in `TODO`, but does not read `owner` out of the letters scattered
+    /// over `Soft-Wrap in This Editor`: a match that jumps from word to word is no match
+    /// of the name.
+    pub fn scattered_in_one_word(&mut self, candidate: &str) -> bool {
+        let mut indices = Vec::new();
+        if self.indices(candidate, &mut indices).is_none() {
+            return false;
+        }
+        word_spans(candidate).iter().any(|&(start, end)| {
+            indices.iter().all(|at| {
+                let at = *at as usize;
+                at >= start && at < end
+            })
+        })
+    }
+
     fn kind(&self, candidate: &str) -> MatchKind {
         if self.raw.is_empty() || candidate.eq_ignore_ascii_case(&self.raw) {
             MatchKind::Exact
@@ -212,6 +229,40 @@ fn name_words(name: &str) -> Vec<Vec<char>> {
         words.push(current);
     }
     words
+}
+
+/// The character ranges of the words of a name, by the rule of [`name_words`].
+fn word_spans(name: &str) -> Vec<(usize, usize)> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut spans = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, &character) in chars.iter().enumerate() {
+        if character.is_whitespace() || is_separator(character) {
+            if let Some(begin) = start.take() {
+                spans.push((begin, index));
+            }
+            continue;
+        }
+        let boundary = match index.checked_sub(1).map(|before| chars[before]) {
+            None => true,
+            Some(before) if before.is_whitespace() || is_separator(before) => true,
+            Some(before) => {
+                (character.is_uppercase() && !before.is_uppercase())
+                    || (character.is_ascii_digit() && !before.is_ascii_digit())
+            }
+        };
+        if boundary {
+            if let Some(begin) = start.replace(index) {
+                spans.push((begin, index));
+            }
+        } else if start.is_none() {
+            start = Some(index);
+        }
+    }
+    if let Some(begin) = start {
+        spans.push((begin, chars.len()));
+    }
+    spans
 }
 
 fn fits_words(parts: &[String], words: &[Vec<char>]) -> bool {
@@ -471,6 +522,19 @@ mod tests {
             "the letters do not begin the words"
         );
         assert_eq!(kind("tw", "TODO Tool Window"), Some(MatchKind::WordStarts));
+    }
+
+    #[test]
+    fn scattered_letters_inside_one_word_are_a_match_of_a_name() {
+        let mut matcher = NameMatcher::new();
+        matcher.set_pattern("tdo");
+        assert!(matcher.scattered_in_one_word("TODO"));
+        matcher.set_pattern("owner");
+        assert!(!matcher.scattered_in_one_word("Soft-Wrap in This Editor"));
+        assert!(!matcher.scattered_in_one_word("Download Sources for All"));
+        let mut matcher = NameMatcher::new();
+        matcher.set_pattern("oc");
+        assert!(!matcher.scattered_in_one_word("Owner Controller"));
     }
 
     #[test]

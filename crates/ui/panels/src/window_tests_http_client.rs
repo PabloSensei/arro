@@ -204,7 +204,7 @@ fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &
 fn click_request_mark(cx: &mut TestAppContext, window: WindowHandle<Workspace>, line: usize) {
     let height = line_height(cx);
     let bounds = bounds_of(cx, window, "editor-body-0");
-    let x = bounds.left() + px(12.);
+    let x = bounds.left() + px(34.);
     let y = bounds.top() + px(CONTROL_HEIGHT + height * line as f32 + height / 2.);
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.simulate_click(ui_kit::point(x, y), Modifiers::default());

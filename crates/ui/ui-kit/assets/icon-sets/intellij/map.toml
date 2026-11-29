@@ -95,6 +95,8 @@
 "general/search" = "general/search"
 "general/settings" = "general/settings"
 "general/show" = "general/show"
+"general/sortAlpha" = "objectBrowser/sorted"
+"general/sortDuration" = "runConfigurations/sortbyDuration"
 "general/star" = "nodes/star"
 "general/starOutline" = "nodes/starEmpty"
 "general/trash" = "general/delete"

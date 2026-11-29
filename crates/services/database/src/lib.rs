@@ -23,7 +23,8 @@ pub use complete::{
     countable_statement, problems, single_table,
 };
 pub use console::{
-    Parameter, asked_parameters, bind_parameters, parameters, split_statements, statement_at,
+    Parameter, asked_parameters, bind_parameters, changes_structure, parameters, split_statements,
+    statement_at,
 };
 pub use data::{
     Cell, DataModel, DataRow, Dialect, NO_KEY, PageQuery, Plan, RowKind, Statement, TableRef, csv,
@@ -34,7 +35,10 @@ pub use export::{ExportFormat, Exporter};
 pub use format::{FormatOptions, KeywordCase, format_sql, format_sql_range};
 pub use passwords::{PasswordStore, SystemPasswords, service_of};
 pub use protocol::{Command, Event, PROTOCOL, Param, Value};
-pub use schema::{Column, ColumnKind, ForeignKey, Index, ResultSet, Schema, Table, TableKind};
+pub use schema::{
+    Column, ColumnKind, ForeignKey, Index, ResultSet, Schema, Table, TableKind, default_schema,
+    is_system_schema,
+};
 pub use session::{Launch, Session, explain_output};
 pub use sources::{
     DownloadProgress, Driver, DriverKind, DriverPackage, Secret, Source, SourceId, SourceStore,

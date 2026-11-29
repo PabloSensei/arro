@@ -8,7 +8,9 @@ use ui_kit::gpui;
 use ui_kit::gpui::{TestAppContext, WindowHandle};
 use workspace::{USAGES_TOOL, Workspace};
 
-use crate::window_tests::{click, draw, editor_of, open_path, press, project_setup, scratch};
+use crate::window_tests::{
+    click, click_header_button, draw, editor_of, open_path, press, project_setup, scratch,
+};
 use crate::window_tests_lang::project;
 use crate::window_tests_ui::wait_for;
 use crate::window_tests_usages_tabs::{
@@ -376,7 +378,7 @@ fn a_local_variable_has_all_its_reads_and_writes(cx: &mut TestAppContext) {
         |cx| usages_open(cx, window) && counts(cx) >= 2,
     );
     draw(cx, window);
-    click(cx, window, "item-button-usage-group-type");
+    click_header_button(cx, window, "usages-header", "item-button-usage-group-type");
     draw(cx, window);
     let groups = hub(cx).read_with(cx, |hub, cx| hub.group_labels(cx));
     assert!(groups.iter().any(|label| label == "Read"), "{groups:?}");
@@ -422,7 +424,7 @@ fn a_call_in_a_closed_file_is_a_call_not_other(cx: &mut TestAppContext) {
         |cx| usages_open(cx, window) && counts(cx) > 0,
     );
     draw(cx, window);
-    click(cx, window, "item-button-usage-group-type");
+    click_header_button(cx, window, "usages-header", "item-button-usage-group-type");
     draw(cx, window);
     let groups = hub(cx).read_with(cx, |hub, cx| hub.group_labels(cx));
     let paths: Vec<std::path::PathBuf> = hub(cx)

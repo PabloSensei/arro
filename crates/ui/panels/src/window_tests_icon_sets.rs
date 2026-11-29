@@ -15,7 +15,8 @@ use crate::window_tests::{draw, open_sample_window, press, scratch};
 use crate::window_tests_complete::{CompleteLanguage, open_file, open_window};
 
 const ARRO_PROJECT: &str = "icons/toolwindows/project_dark.svg";
-const INTELLIJ_PROJECT: &str = "icon-sets/intellij/toolwindows/project_dark.svg";
+// The stripe button asks for its icon at 20 px, so a set with a 20 px file draws that one.
+const INTELLIJ_PROJECT: &str = "icon-sets/intellij/toolwindows/project@20x20_dark.svg";
 const ARRO_FOLDER: &str = "icons/nodes/folder_dark.svg";
 const INTELLIJ_FOLDER: &str = "icon-sets/intellij/nodes/folder_dark.svg";
 const INTELLIJ_FOLDER_LIGHT: &str = "icon-sets/intellij/nodes/folder.svg";
@@ -67,6 +68,11 @@ fn switching_the_icon_set_changes_the_icons_without_a_restart(cx: &mut TestAppCo
         "the entry is in the list"
     );
 
+    // IntelliJ New UI is the default set: the test starts from arro to see the switch.
+    window
+        .update(cx, |workspace, _, cx| workspace.assign_icon_set("arro", cx))
+        .unwrap();
+    draw(cx, window);
     assert!(has(cx, window, ARRO_PROJECT), "the stripes start with arro");
     assert!(has(cx, window, ARRO_FOLDER), "the tree starts with arro");
     assert!(has(cx, window, ARRO_TEXT_FILE), "the tab starts with arro");
@@ -110,17 +116,15 @@ fn the_icon_set_choice_is_saved_in_the_settings_file(cx: &mut TestAppContext) {
         })
         .unwrap();
     window
-        .update(cx, |workspace, _, cx| {
-            workspace.assign_icon_set("intellij", cx)
-        })
+        .update(cx, |workspace, _, cx| workspace.assign_icon_set("arro", cx))
         .unwrap();
     assert_eq!(
         cx.read(|cx| cx.global::<workspace::Settings>().icon_set.clone()),
-        "intellij",
+        "arro",
         "the setting is in force at once"
     );
     crate::window_tests::wait_for_signal(cx, "the settings file", |_| {
-        fs::read_to_string(&file).is_ok_and(|text| text.contains(r#""icon_set": "intellij""#))
+        fs::read_to_string(&file).is_ok_and(|text| text.contains(r#""icon_set": "arro""#))
     });
 }
 

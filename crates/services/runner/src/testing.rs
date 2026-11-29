@@ -592,6 +592,12 @@ impl TestTree {
         cases.filter(|node| node.node.kind == TestKind::Case)
     }
 
+    /// Every suite so far, in the order they were found.
+    pub fn suites(&self) -> impl Iterator<Item = &TreeNode> {
+        let suites = self.nodes.iter();
+        suites.filter(|node| node.node.kind == TestKind::Suite)
+    }
+
     /// Over cases only.
     pub fn counts(&self) -> TestCounts {
         let mut counts = TestCounts::default();

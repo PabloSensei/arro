@@ -96,7 +96,7 @@ impl Field {
 }
 
 /// The icon of a product in the lists of the window.
-fn kind_icon(kind: DriverKind) -> &'static str {
+pub(crate) fn kind_icon(kind: DriverKind) -> &'static str {
     match kind {
         DriverKind::H2 => "databases/h2",
         DriverKind::PostgreSql => "databases/postgresql",

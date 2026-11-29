@@ -17,9 +17,40 @@ use crate::navigation;
 /// stream does not close, as for a socket a grandchild keeps open.
 const EVENT_DRAIN: Duration = Duration::from_secs(5);
 const TREE_WIDTH: f32 = 360.;
-const CHIP_HEIGHT: f32 = 22.;
 /// The pause after the last save of a burst before the tests run again.
 const AUTO_TEST_DELAY: Duration = Duration::from_secs(1);
+/// The row of the whole run, named Test Results as IDEA names it. The engines of the tests
+/// are its children in the model, so it has no node of its own in the tree.
+const RESULTS_ROOT: &str = "#test-results";
+/// The buttons of the bar of the test window that set how the tree shows its rows; the
+/// icons of the bar tell each other apart.
+const BAR_ICON_RERUN: &str = "run/restart";
+const BAR_ICON_RERUN_FAILED: &str = "general/rollback";
+const BAR_ICON_AUTO: &str = "general/refresh";
+const BAR_ICON_STOP: &str = "run/stop";
+const BAR_ICON_PASSED: &str = "status/success";
+const BAR_ICON_IGNORED: &str = "general/minus";
+const BAR_ICON_SORT_NAME: &str = "general/sortAlpha";
+const BAR_ICON_SORT_DURATION: &str = "general/sortDuration";
+const BAR_ICON_EXPAND: &str = "general/expandAll";
+const BAR_ICON_COLLAPSE: &str = "general/collapseAll";
+const BAR_ICON_PREVIOUS: &str = "general/arrowUp";
+const BAR_ICON_NEXT: &str = "general/arrowDown";
+const BAR_ICON_HISTORY: &str = "general/history";
+const BAR_ICON_DEBUG: &str = "run/debug";
+const BAR_ICON_PROFILER: &str = "run/profiler";
+
+/// How the tree orders the rows of its suites and tests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum TestOrder {
+    /// The order in which the tests reported.
+    #[default]
+    Reported,
+    /// By name, without the case of the letters.
+    Name,
+    /// The slowest first.
+    Duration,
+}
 
 /// Everything about the last test run that the window shows.
 pub(super) struct TestView {
@@ -31,7 +62,11 @@ pub(super) struct TestView {
     pub finished: bool,
     pub tree: TestTree,
     pub selected: Option<String>,
-    pub only_failed: bool,
+    /// The passed tests are listed; off, they and the suites that only passed are hidden.
+    pub show_passed: bool,
+    /// The skipped tests are listed; off, they and the suites that only skipped are hidden.
+    pub show_ignored: bool,
+    pub order: TestOrder,
     /// The events the tree was built from, kept so the run can be shown again from the
     /// history.
     pub events: Vec<TestEvent>,
@@ -58,6 +93,9 @@ struct Row {
     state: TestState,
     duration_ms: u64,
     open: Option<bool>,
+    /// The node itself failed, as a test does or a suite whose setup failed; a suite that
+    /// is red only because of its tests does not.
+    own_failure: bool,
 }
 
 impl TestView {
@@ -69,7 +107,9 @@ impl TestView {
             finished: false,
             tree: TestTree::default(),
             selected: None,
-            only_failed: false,
+            show_passed: true,
+            show_ignored: true,
+            order: TestOrder::Reported,
             events: Vec::new(),
             history: false,
             recorded: false,
@@ -98,7 +138,9 @@ impl TestView {
     pub fn begin(&mut self, request: TestRequest) {
         *self = Self {
             request: Some(request),
-            only_failed: self.only_failed,
+            show_passed: self.show_passed,
+            show_ignored: self.show_ignored,
+            order: self.order,
             ..Self::new()
         };
     }
@@ -165,6 +207,16 @@ impl TestView {
             Some((node.suite.clone()?, node.case.clone()?))
         });
         named.collect()
+    }
+
+    /// The suites of the classes that failed before any of their tests ran: such a class
+    /// names no test to run again.
+    pub fn failed_suites(&self) -> Vec<String> {
+        let failed = self
+            .tree
+            .suites()
+            .filter(|node| node.node.suite.is_some() && is_failed(node));
+        failed.filter_map(|node| node.node.suite.clone()).collect()
     }
 
     /// Whether the last run has a failed test or a class that failed, so the window offers
@@ -248,6 +300,44 @@ impl TestView {
         self.select(&id, files);
     }
 
+    /// The line over the tree and its icon: the verdict of the run with its counts and its
+    /// time, as IDEA writes them.
+    pub fn summary(&self) -> (String, &'static str) {
+        let counts = self.tree.counts();
+        if !self.finished {
+            return (
+                format!(
+                    "Running tests: {} passed, {} failed",
+                    counts.passed, counts.failed
+                ),
+                "run/run",
+            );
+        }
+        let total = counts.passed + counts.failed + counts.aborted + counts.skipped;
+        if total == 0 {
+            return ("No tests ran".to_owned(), "status/warning");
+        }
+        let duration: u64 = self.tree.roots().map(|root| root.duration_ms).sum();
+        let took = match duration {
+            0 => String::new(),
+            _ => format!(" – {}", summary_duration(duration)),
+        };
+        let failed = counts.failed + counts.aborted;
+        match failed {
+            0 => (
+                format!("Tests passed: {} of {total} tests{took}", counts.passed),
+                "status/success",
+            ),
+            _ => (
+                format!(
+                    "Tests failed: {failed}, passed: {} of {total} tests{took}",
+                    counts.passed
+                ),
+                "status/error",
+            ),
+        }
+    }
+
     /// The text of the selected row, for Ctrl+C.
     pub fn selected_text(&self) -> Option<String> {
         let id = self.selected.as_deref()?;
@@ -262,17 +352,61 @@ impl TestView {
         self.detail.iter().map(|frame| frame.text.clone()).collect()
     }
 
+    /// The rows the window shows: one row for the whole run, named Test Results, over the
+    /// suites of the engines. The row of the run is open unless the user closed it.
     fn rows(&self) -> Vec<Row> {
         let mut rows = Vec::new();
-        for root in self.tree.roots() {
-            self.push_rows(root, 0, &mut rows);
+        let engines: Vec<&TreeNode> = self.tree.roots().collect();
+        if engines.is_empty() {
+            return rows;
+        }
+        let live = self.live();
+        let states: Vec<TestState> = engines
+            .iter()
+            .map(|engine| shown_state(&self.tree, engine, live))
+            .collect();
+        let state = states
+            .iter()
+            .find(|state| matches!(state, TestState::Failed { .. }))
+            .or(states.first())
+            .cloned()
+            .unwrap_or(TestState::Passed);
+        let open = !self.collapsed.contains(RESULTS_ROOT);
+        rows.push(Row {
+            id: RESULTS_ROOT.to_owned(),
+            depth: 0,
+            name: "Test Results".to_owned(),
+            state,
+            duration_ms: engines.iter().map(|engine| engine.duration_ms).sum(),
+            open: Some(open),
+            own_failure: false,
+        });
+        if open {
+            let mut suites: Vec<&TreeNode> = engines
+                .iter()
+                .flat_map(|engine| self.tree.children(engine))
+                .collect();
+            self.order_nodes(&mut suites);
+            for suite in suites {
+                self.push_rows(suite, 1, &mut rows);
+            }
         }
         rows
     }
 
+    /// The rows of the engines and of their nodes as the tree reports them, for scripts.
+    fn model_rows(&self) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for engine in self.tree.roots() {
+            self.push_rows(engine, 0, &mut rows);
+        }
+        rows
+    }
+
+    /// Adds the row of a node, and the rows of its children when the node is open.
     fn push_rows(&self, node: &TreeNode, depth: usize, rows: &mut Vec<Row>) {
         let live = self.live();
-        if self.only_failed && verdict(&self.tree, node, live) != Verdict::Failed {
+        if !self.visible(node, live) {
             return;
         }
         let has_children = !node.children.is_empty();
@@ -284,11 +418,82 @@ impl TestView {
             state: shown_state(&self.tree, node, live),
             duration_ms: node.duration_ms,
             open: has_children.then_some(open),
+            own_failure: is_failed(node),
         });
         if open {
-            for child in self.tree.children(node) {
+            let mut children: Vec<&TreeNode> = self.tree.children(node).collect();
+            self.order_nodes(&mut children);
+            for child in children {
                 self.push_rows(child, depth + 1, rows);
             }
+        }
+    }
+
+    /// Whether a node shows under the filters: the passed and the ignored. A suite shows
+    /// when one of its tests does, or when it failed or runs itself.
+    fn visible(&self, node: &TreeNode, live: bool) -> bool {
+        let result = verdict(&self.tree, node, live);
+        if node.children.is_empty() {
+            return match result {
+                Verdict::Passed => self.show_passed,
+                Verdict::Skipped => self.show_ignored,
+                Verdict::Failed | Verdict::Running => true,
+            };
+        }
+        is_failed(node)
+            || result == Verdict::Running
+            || self
+                .tree
+                .children(node)
+                .any(|child| self.visible(child, live))
+    }
+
+    /// Sorts the nodes of one level as the order asks; the reported order keeps them.
+    fn order_nodes(&self, nodes: &mut [&TreeNode]) {
+        match self.order {
+            TestOrder::Reported => {}
+            TestOrder::Name => nodes.sort_by_key(|node| node.node.name.to_lowercase()),
+            TestOrder::Duration => nodes.sort_by_key(|node| std::cmp::Reverse(node.duration_ms)),
+        }
+    }
+
+    /// Opens every suite of the tree.
+    pub fn expand_all(&mut self) {
+        self.collapsed.clear();
+    }
+
+    /// Closes every suite of the tree, so that only the suites and the row of the run show.
+    pub fn collapse_all(&mut self) {
+        let mut closed = Vec::new();
+        for engine in self.tree.roots() {
+            collect_containers(&self.tree, engine, &mut closed);
+        }
+        self.collapsed = closed.into_iter().collect();
+    }
+
+    /// Selects the failed row after the selected one, or before it when not `forward`. A
+    /// failure inside a closed suite is not reached; nothing moves when none lies that way.
+    pub fn select_failed(&mut self, forward: bool, files: &[PathBuf]) {
+        let rows = self.rows();
+        let failed: Vec<usize> = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.own_failure)
+            .map(|(index, _)| index)
+            .collect();
+        let current = self
+            .selected
+            .as_deref()
+            .and_then(|id| rows.iter().position(|row| row.id == id));
+        let target = match (current, forward) {
+            (Some(at), true) => failed.iter().copied().find(|&index| index > at),
+            (Some(at), false) => failed.iter().rev().copied().find(|&index| index < at),
+            (None, true) => failed.first().copied(),
+            (None, false) => failed.last().copied(),
+        };
+        if let Some(index) = target {
+            let id = rows[index].id.clone();
+            self.select(&id, files);
         }
     }
 
@@ -299,7 +504,7 @@ impl TestView {
             "tests passed {} failed {} aborted {} skipped {}",
             counts.passed, counts.failed, counts.aborted, counts.skipped
         )];
-        for row in self.rows() {
+        for row in self.model_rows() {
             let state = match row.state {
                 TestState::Running if self.finished => "interrupted",
                 TestState::Running => "running",
@@ -317,6 +522,17 @@ impl TestView {
 
 fn is_failed(node: &TreeNode) -> bool {
     matches!(node.state, TestState::Failed { .. })
+}
+
+/// The ids of the suites under a node, the node included, that have rows under them.
+fn collect_containers(tree: &TestTree, node: &TreeNode, ids: &mut Vec<String>) {
+    if node.children.is_empty() {
+        return;
+    }
+    ids.push(node.node.id.clone());
+    for child in tree.children(node) {
+        collect_containers(tree, child, ids);
+    }
 }
 
 /// What a row says about its tests, as the icon and the filters read it.
@@ -456,6 +672,15 @@ fn duration_text(milliseconds: u64) -> String {
     }
 }
 
+/// A duration as the line over the tree writes it: `234 ms`, `1 sec 234 ms`.
+fn summary_duration(milliseconds: u64) -> String {
+    if milliseconds >= 1000 {
+        format!("{} sec {} ms", milliseconds / 1000, milliseconds % 1000)
+    } else {
+        format!("{milliseconds} ms")
+    }
+}
+
 impl EventEmitter<TestsChanged> for RunPanel {}
 
 /// The tree or the marks of the tests changed.
@@ -477,6 +702,12 @@ impl RunPanel {
     #[cfg(test)]
     pub(crate) fn finished_generation(&self) -> u64 {
         self.finished
+    }
+
+    /// The title of the current run, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn run_title(&self) -> String {
+        self.title.to_string()
     }
 
     /// The tree and the failure as text, for scripts.
@@ -739,7 +970,8 @@ impl RunPanel {
                         .update(cx, |panel, cx| panel.run_selected_test(cx))
                         .ok();
                 })
-                .icon("run/run"),
+                .icon("run/run")
+                .colored_icon(),
             );
             let panel = cx.weak_entity();
             entries.push(
@@ -748,7 +980,8 @@ impl RunPanel {
                         .update(cx, |panel, cx| panel.debug_selected_test(window, cx))
                         .ok();
                 })
-                .icon("run/debug"),
+                .icon("run/debug")
+                .colored_icon(),
             );
         }
         if crate::fix_with_ai::enabled(cx)
@@ -790,8 +1023,9 @@ impl RunPanel {
         }
     }
 
-    /// Runs the failed tests of the last run again. A class that failed before its tests ran
-    /// names no test, so the last run runs again then.
+    /// Runs the failed tests of the last run again. A class that failed before its tests
+    /// ran names no test, so that class runs again; the whole last run runs again only
+    /// when several classes failed that way.
     pub fn rerun_failed(&mut self, cx: &mut Context<Self>) {
         if !self.tests.has_failures() {
             self.tell("Nothing to rerun", "No test failed in the last run", cx);
@@ -799,10 +1033,18 @@ impl RunPanel {
         }
         let last = self.tests.request.clone().unwrap_or_default();
         let cases = self.tests.failed_cases();
-        let request = if cases.is_empty() {
-            last
-        } else {
+        let suites = self.tests.failed_suites();
+        let request = if !cases.is_empty() {
             TestRequest { cases, ..last }
+        } else if suites.len() == 1 {
+            TestRequest {
+                suite: suites.into_iter().next(),
+                case: None,
+                cases: Vec::new(),
+                ..last
+            }
+        } else {
+            last
         };
         self.run_tests(request, cx);
     }
@@ -971,12 +1213,50 @@ impl RunPanel {
         changed
     }
 
+    fn toggle_show_passed(&mut self, cx: &mut Context<Self>) {
+        self.tests.show_passed = !self.tests.show_passed;
+        cx.notify();
+    }
+
+    fn toggle_show_ignored(&mut self, cx: &mut Context<Self>) {
+        self.tests.show_ignored = !self.tests.show_ignored;
+        cx.notify();
+    }
+
+    /// Sorts the tree by the order, or back to the order of the reports when it sorts so
+    /// already.
+    fn set_test_order(&mut self, order: TestOrder, cx: &mut Context<Self>) {
+        self.tests.order = match self.tests.order == order {
+            true => TestOrder::Reported,
+            false => order,
+        };
+        cx.notify();
+    }
+
+    fn expand_all_tests(&mut self, cx: &mut Context<Self>) {
+        self.tests.expand_all();
+        cx.notify();
+    }
+
+    fn collapse_all_tests(&mut self, cx: &mut Context<Self>) {
+        self.tests.collapse_all();
+        cx.notify();
+    }
+
+    /// Selects the next or the previous failed row of the tree.
+    fn select_failed_test(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let files = self.file_list(cx);
+        self.tests.select_failed(forward, &files);
+        cx.notify();
+    }
+
     fn click_test(&mut self, id: &str, cx: &mut Context<Self>) {
-        let has_children = self
-            .tests
-            .tree
-            .get(id)
-            .is_some_and(|n| !n.children.is_empty());
+        let has_children = id == RESULTS_ROOT
+            || self
+                .tests
+                .tree
+                .get(id)
+                .is_some_and(|n| !n.children.is_empty());
         if has_children && !self.tests.collapsed.remove(id) {
             self.tests.collapsed.insert(id.to_owned());
         }
@@ -1160,6 +1440,173 @@ impl RunPanel {
             .position(|frame| frame.at.is_some())
     }
 
+    /// The buttons over the tree, as IDEA's Run window shows them for tests: what the tree
+    /// shows, how it sorts, the walk through the tree, and the way to the next failure. The
+    /// bar on the left is short, so these sit here.
+    pub(super) fn tests_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let theme = *theme;
+        let passed = bar_button(
+            "tests-show-passed",
+            "Show Passed",
+            BAR_ICON_PASSED,
+            self.tests.show_passed,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_show_passed(cx)));
+        let ignored = bar_button(
+            "tests-show-ignored",
+            "Show Ignored",
+            BAR_ICON_IGNORED,
+            self.tests.show_ignored,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_show_ignored(cx)));
+        let order = self.tests.order;
+        let by_name = bar_button(
+            "tests-sort-name",
+            "Sort Alphabetically",
+            BAR_ICON_SORT_NAME,
+            order == TestOrder::Name,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.set_test_order(TestOrder::Name, cx)));
+        let by_duration = bar_button(
+            "tests-sort-duration",
+            "Sort by Duration",
+            BAR_ICON_SORT_DURATION,
+            order == TestOrder::Duration,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.set_test_order(TestOrder::Duration, cx)));
+        let expand = bar_button(
+            "tests-expand-all",
+            "Expand All",
+            BAR_ICON_EXPAND,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.expand_all_tests(cx)));
+        let collapse = bar_button(
+            "tests-collapse-all",
+            "Collapse All",
+            BAR_ICON_COLLAPSE,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.collapse_all_tests(cx)));
+        let previous = bar_button(
+            "tests-previous-failed",
+            "Previous Failed Test",
+            BAR_ICON_PREVIOUS,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.select_failed_test(false, cx)));
+        let next = bar_button(
+            "tests-next-failed",
+            "Next Failed Test",
+            BAR_ICON_NEXT,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.select_failed_test(true, cx)));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .flex_none()
+            .child(passed)
+            .child(ignored)
+            .child(toolbar_separator(&theme))
+            .child(by_name)
+            .child(by_duration)
+            .child(toolbar_separator(&theme))
+            .child(expand)
+            .child(collapse)
+            .child(toolbar_separator(&theme))
+            .child(previous)
+            .child(next)
+    }
+
+    /// The bar on the left of the test window, as IDEA's Run window shows it for tests: Rerun,
+    /// Rerun Failed Tests, the auto run and Stop, then Debug and the history of the runs. What
+    /// the tree shows is over the tree in `tests_toolbar`, because the bar must keep its
+    /// buttons whole in the height of the panel. A program's Dump Threads and memory snapshot
+    /// have no place here.
+    pub(super) fn tests_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let theme = *theme;
+        let running = self.busy() || self.starting || self.waiting || self.waiting_tests.is_some();
+        let stop_icon = icon(BAR_ICON_STOP, &theme);
+        let stop_icon = match running {
+            true => stop_icon,
+            false => stop_icon.grayscale(true).opacity(0.4),
+        };
+        let rerun = button_frame("run-rerun", "Rerun", Some("Ctrl+F5".into()), &theme)
+            .flex_none()
+            .debug_selector(|| "run-rerun".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.rerun_last(cx)))
+            .child(icon(BAR_ICON_RERUN, &theme));
+        let rerun_failed = bar_button(
+            "tests-rerun-failed",
+            "Rerun Failed Tests",
+            BAR_ICON_RERUN_FAILED,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.rerun_failed(cx)));
+        let auto = bar_button(
+            "tests-auto",
+            "Toggle auto-test",
+            BAR_ICON_AUTO,
+            self.auto_test,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_auto_test(cx)));
+        let stop = button_frame("run-stop", "Stop", Some("Ctrl+F2".into()), &theme)
+            .flex_none()
+            .debug_selector(|| "run-stop".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
+            .child(stop_icon);
+        let profile = self.profile_running().then(|| {
+            button_frame("run-stop-snapshot", "Stop and Show Snapshot", None, &theme)
+                .flex_none()
+                .debug_selector(|| "run-stop-snapshot".to_owned())
+                .on_click(cx.listener(|this, _, window, cx| this.stop_and_show_profile(window, cx)))
+                .child(icon(BAR_ICON_PROFILER, &theme))
+        });
+        let debug = bar_button(
+            "tests-debug-selected",
+            "Debug",
+            BAR_ICON_DEBUG,
+            false,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.debug_selected_test(window, cx)));
+        let history = bar_button(
+            "tests-history",
+            "Test History",
+            BAR_ICON_HISTORY,
+            self.history_open,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx)));
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .flex_none()
+            .w(px(STRIPE_WIDTH))
+            .child(rerun)
+            .child(rerun_failed)
+            .child(auto)
+            .child(stop)
+            .children(profile)
+            .child(bar_separator(&theme))
+            .child(debug)
+            .child(history)
+    }
+
     /// The tree of results with the failure or the console next to it.
     pub(super) fn tests_body(
         &mut self,
@@ -1169,20 +1616,8 @@ impl RunPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = *theme;
-        let counts = self.tests.tree.counts();
-        let status = if self.tests.finished {
-            "Done"
-        } else if self.tests.running() || self.starting {
-            "Running"
-        } else {
-            "Stopping"
-        };
-        let summary = format!(
-            "{status}: {} passed, {} failed, {} skipped",
-            counts.passed,
-            counts.failed,
-            counts.skipped + counts.aborted
-        );
+        let (summary, icon_name) = self.tests.summary();
+        // The line over the tree says how the run went; the buttons of the tree sit under it.
         let header = div()
             .flex()
             .flex_col()
@@ -1190,51 +1625,22 @@ impl RunPanel {
             .gap(px(2.))
             .py(px(2.))
             .px(px(8.))
-            .child(div().h(px(ROW_HEIGHT)).min_w_0().truncate().child(summary))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .child(chip(
-                        "tests-only-failed",
-                        "Failed",
-                        self.tests.only_failed,
-                        &theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.tests.only_failed = !this.tests.only_failed;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(chip(
-                        "tests-rerun-failed",
-                        "Rerun failed",
-                        false,
-                        &theme,
-                        cx.listener(|this, _, _, cx| this.rerun_failed(cx)),
-                    ))
-                    .child(chip(
-                        "tests-auto",
-                        "Auto",
-                        self.auto_test,
-                        &theme,
-                        cx.listener(|this, _, _, cx| this.toggle_auto_test(cx)),
-                    ))
-                    .child(chip(
-                        "tests-history",
-                        "History",
-                        self.history_open,
-                        &theme,
-                        cx.listener(|this, _, _, cx| this.toggle_history(cx)),
-                    ))
-                    .child(chip(
-                        "tests-debug-selected",
-                        "Debug",
-                        false,
-                        &theme,
-                        cx.listener(|this, _, window, cx| this.debug_selected_test(window, cx)),
-                    )),
-            );
+                    .gap(px(SPACE_S))
+                    .h(px(ROW_HEIGHT))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| "tests-summary-icon".to_owned())
+                            .child(icon(icon_name, &theme)),
+                    )
+                    .child(div().min_w_0().truncate().child(summary)),
+            )
+            .child(self.tests_toolbar(&theme, cx));
         let history = self.history_open.then(|| {
             let rows = self.test_history.iter().enumerate().map(|(index, run)| {
                 let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(run.at);
@@ -1358,8 +1764,8 @@ impl RunPanel {
     }
 
     fn test_row(&self, row: &Row, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let hint =
-            (row.duration_ms > 0 && row.open.is_none()).then(|| duration_text(row.duration_ms));
+        // Every row has its time at the right edge, the suites and the run too.
+        let hint = (row.duration_ms > 0).then(|| duration_text(row.duration_ms));
         let id = row.id.clone();
         let shown = TreeRow {
             id: SharedString::from(row.id.clone()).into(),
@@ -1373,7 +1779,7 @@ impl RunPanel {
         };
         let row_id = id.clone();
         let menu_id = id.clone();
-        tree_row(shown, theme)
+        tree_row_hint_at_end(shown, theme)
             .debug_selector(move || format!("test-row-{row_id}"))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 // The first click of a double click selects the row, the second opens it.
@@ -1420,7 +1826,7 @@ impl RunPanel {
 }
 
 pub(super) fn title_of(request: &TestRequest) -> String {
-    let short = |suite: &str| suite.rsplit('.').next().unwrap_or(suite).to_owned();
+    let short = |suite: &str| super::class_display(suite.rsplit('.').next().unwrap_or(suite));
     match (&request.suite, &request.case) {
         _ if !request.cases.is_empty() => "Tests: failed".to_owned(),
         (Some(suite), Some(case)) => format!("Tests: {}.{case}", short(suite)),
@@ -1429,37 +1835,67 @@ pub(super) fn title_of(request: &TestRequest) -> String {
     }
 }
 
-fn chip(
+/// A button of the bar of the test window: its icon, and its name for the tooltip. A toggle
+/// that is on keeps the selection colour.
+fn bar_button(
     id: &'static str,
     label: &'static str,
+    icon_name: &'static str,
     on: bool,
     theme: &Theme,
-    handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let (hover, selected) = (theme.hover, theme.selection_inactive);
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
+    let selected = theme.selection_inactive;
+    button_frame(id, label, None, theme)
         .flex_none()
-        .flex()
-        .items_center()
-        .h(px(CHIP_HEIGHT))
-        .px(px(8.))
-        .rounded(px(CONTROL_RADIUS))
-        .cursor_pointer()
+        .debug_selector(move || id.to_owned())
         .when(on, |this| this.bg(selected))
-        .when(!on, |this| this.hover(move |style| style.bg(hover)))
-        .child(label)
-        .on_click(handler)
+        .child(icon(icon_name, theme))
 }
+
+/// The line between the groups of the bar of the test window.
+fn bar_separator(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(STRIPE_WIDTH - SPACE_S))
+        .h(px(1.))
+        .bg(theme.border)
+}
+
+/// The line between the groups of the buttons over the tree.
+fn toolbar_separator(theme: &Theme) -> Div {
+    div().flex_none().w(px(1.)).h(px(16.)).bg(theme.border)
+}
+
+/// The icons of the buttons of the test window, the bar and the buttons over the tree, one
+/// per button.
+#[cfg(test)]
+const BAR_ICONS: [&str; 15] = [
+    BAR_ICON_RERUN,
+    BAR_ICON_RERUN_FAILED,
+    BAR_ICON_AUTO,
+    BAR_ICON_STOP,
+    BAR_ICON_PASSED,
+    BAR_ICON_IGNORED,
+    BAR_ICON_SORT_NAME,
+    BAR_ICON_SORT_DURATION,
+    BAR_ICON_EXPAND,
+    BAR_ICON_COLLAPSE,
+    BAR_ICON_PREVIOUS,
+    BAR_ICON_NEXT,
+    BAR_ICON_HISTORY,
+    BAR_ICON_DEBUG,
+    BAR_ICON_PROFILER,
+];
 
 #[cfg(test)]
 mod checks {
     use std::path::PathBuf;
 
-    use runner::{TestEvent, TestKind, TestNode, TestOutcome};
+    use runner::{TestEvent, TestKind, TestNode, TestOutcome, TestRequest};
 
-    use super::{TestView, duration_text, frame_target};
+    use super::{
+        BAR_ICONS, RESULTS_ROOT, TestOrder, TestView, duration_text, frame_target, title_of,
+    };
 
     fn files() -> Vec<PathBuf> {
         vec![
@@ -1562,7 +1998,7 @@ mod checks {
         assert_eq!(
             names,
             [
-                (0, "Engine".into()),
+                (0, "Test Results".into()),
                 (1, "VetTests".into()),
                 (2, "a()".into()),
                 (2, "b()".into())
@@ -1571,13 +2007,164 @@ mod checks {
     }
 
     #[test]
-    fn only_failed_keeps_the_failures_and_the_way_to_them() {
+    fn hiding_the_passed_keeps_a_suite_with_its_failure() {
         let mut view = view_with_results();
-        view.only_failed = true;
+        view.show_passed = false;
 
         let names: Vec<_> = view.rows().into_iter().map(|row| row.name).collect();
 
-        assert_eq!(names, ["Engine", "VetTests", "b()"]);
+        assert_eq!(names, ["Test Results", "VetTests", "b()"]);
+    }
+
+    #[test]
+    fn the_root_row_of_the_run_carries_the_time_of_the_engine() {
+        let mut view = view_with_results();
+        view.tree.apply(&TestEvent::Finished {
+            id: "e".into(),
+            outcome: TestOutcome::Failed,
+            message: None,
+            error_type: None,
+            trace: None,
+            duration_ms: 42,
+        });
+
+        let rows = view.rows();
+
+        assert_eq!(rows[0].id, RESULTS_ROOT);
+        assert_eq!(rows[0].name, "Test Results");
+        assert_eq!(rows[0].duration_ms, 42);
+        assert_eq!(
+            rows[1].duration_ms, 0,
+            "the suite has not ended in this run"
+        );
+    }
+
+    #[test]
+    fn the_tree_sorts_by_name_and_by_the_slowest_test() {
+        let mut view = TestView::new();
+        view.tree
+            .apply(&TestEvent::Started(node("e", None, "Engine", None)));
+        view.tree.apply(&TestEvent::Started(node(
+            "e/c",
+            Some("e"),
+            "VetTests",
+            None,
+        )));
+        for (case, duration) in [("a", 5), ("b", 9)] {
+            let id = format!("e/c/{case}");
+            view.tree.apply(&TestEvent::Started(node(
+                &id,
+                Some("e/c"),
+                &format!("{case}()"),
+                Some(case),
+            )));
+            view.tree.apply(&TestEvent::Finished {
+                id,
+                outcome: TestOutcome::Passed,
+                message: None,
+                error_type: None,
+                trace: None,
+                duration_ms: duration,
+            });
+        }
+        let names = |view: &TestView| -> Vec<String> {
+            view.rows().into_iter().map(|row| row.name).collect()
+        };
+
+        view.order = TestOrder::Duration;
+        assert_eq!(names(&view), ["Test Results", "VetTests", "b()", "a()"]);
+
+        view.order = TestOrder::Name;
+        assert_eq!(names(&view), ["Test Results", "VetTests", "a()", "b()"]);
+
+        view.order = TestOrder::Reported;
+        assert_eq!(names(&view), ["Test Results", "VetTests", "a()", "b()"]);
+    }
+
+    #[test]
+    fn collapse_all_closes_the_suites_and_expand_all_opens_them() {
+        let mut view = view_with_results();
+
+        view.collapse_all();
+        assert_eq!(view.rows().len(), 2);
+
+        view.expand_all();
+        assert_eq!(view.rows().len(), 4);
+    }
+
+    #[test]
+    fn the_failures_are_reached_in_both_directions() {
+        let mut view = view_with_results();
+        let files: Vec<PathBuf> = Vec::new();
+
+        view.select_failed(true, &files);
+        assert_eq!(view.selected.as_deref(), Some("e/c/b"));
+
+        view.select_failed(true, &files);
+        assert_eq!(
+            view.selected.as_deref(),
+            Some("e/c/b"),
+            "no failure after it"
+        );
+
+        view.select_failed(false, &files);
+        assert_eq!(
+            view.selected.as_deref(),
+            Some("e/c/b"),
+            "no failure before it"
+        );
+    }
+
+    #[test]
+    fn the_line_over_the_tree_says_how_the_run_went() {
+        let mut view = view_with_results();
+        view.finished = true;
+
+        let (text, icon) = view.summary();
+
+        assert_eq!(text, "Tests failed: 1, passed: 1 of 2 tests");
+        assert_eq!(icon, "status/error");
+    }
+
+    #[test]
+    fn a_nested_class_is_named_with_dots_and_runs_with_the_binary_name() {
+        let request = TestRequest {
+            suite: Some("demo.PetControllerTests$ProcessCreationFormHasErrors".into()),
+            case: Some("works".into()),
+            ..TestRequest::default()
+        };
+
+        assert_eq!(
+            title_of(&request),
+            "Tests: PetControllerTests.ProcessCreationFormHasErrors.works",
+            "the title joins the classes with a dot, as IDEA writes them"
+        );
+        assert_eq!(
+            request.suite.as_deref(),
+            Some("demo.PetControllerTests$ProcessCreationFormHasErrors"),
+            "the request keeps the binary name for the build tool"
+        );
+        let class = TestRequest {
+            case: None,
+            ..request
+        };
+        assert_eq!(
+            title_of(&class),
+            "Tests: PetControllerTests.ProcessCreationFormHasErrors"
+        );
+    }
+
+    #[test]
+    fn the_bar_has_an_icon_of_its_own_for_every_button() {
+        let unique: std::collections::HashSet<&str> = BAR_ICONS.iter().copied().collect();
+
+        assert_eq!(unique.len(), BAR_ICONS.len(), "{BAR_ICONS:?}");
+    }
+
+    #[test]
+    fn the_summary_writes_the_time_in_seconds_and_milliseconds() {
+        assert_eq!(super::summary_duration(1234), "1 sec 234 ms");
+        assert_eq!(super::summary_duration(12), "12 ms");
     }
 
     #[test]

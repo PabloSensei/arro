@@ -860,7 +860,8 @@ impl BuildPanel {
                     })
                     .ok();
             })
-            .icon("run/run"),
+            .icon("run/run")
+            .colored_icon(),
         ];
         if row.program {
             let (debug_task, debug_module) = (task.clone(), module.clone());
@@ -871,7 +872,8 @@ impl BuildPanel {
                         run.debug_task_in(Some(&debug_module), &debug_task, window, cx)
                     });
                 })
-                .icon("run/debug"),
+                .icon("run/debug")
+                .colored_icon(),
             );
         }
         let create_run = self.run.clone();
@@ -897,7 +899,8 @@ impl BuildPanel {
                         .ok();
                 },
             )
-            .icon("run/run"),
+            .icon("run/run")
+            .colored_icon(),
         );
         entries
     }

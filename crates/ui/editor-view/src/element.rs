@@ -13,50 +13,58 @@ use ui_kit::*;
 use crate::decor::PaneDecor;
 use crate::scrollbar::{self, Bar};
 use crate::semantic::TokenSpan;
-use crate::style::EditorStyle;
+use crate::style::{EditorStyle, line_height_at, snapped_font_size};
 use crate::view::{
     EditorView, GutterKind, GutterMark, InlayPaint, OutlineItem, RunMarkState, WidestRow, inside,
 };
 
+/// The width of the gutter of a short file: the numbers, the icon column and the fold button.
+/// A file of up to three digits keeps this width, as the gutter of IDEA does.
 pub(crate) const GUTTER_WIDTH: f32 = 64.;
-/// The width of the marks left of the numbers: a breakpoint, a run mark or a bookmark.
-pub(crate) const GUTTER_MARK: f32 = 16.;
-/// The gap between the marks, the numbers and the fold button.
+/// The gap between the numbers, the icon column and the fold button.
 const GUTTER_GAP: f32 = 2.;
+/// The square of the icon column, between the numbers and the fold button: the icon of a run
+/// or of a bookmark, or the badge of a place, an action or a handler.
+pub(crate) const GUTTER_ICON: f32 = 16.;
 /// The square of the fold button and the inset after it, before the text.
 pub(crate) const FOLD_SIZE: f32 = 16.;
 const GUTTER_INSET: f32 = 4.;
 pub(crate) const TEXT_INSET: f32 = 3.;
-/// Where the badge of a place or a handler is, in the column left of the line numbers.
-pub(crate) const ENDPOINT_X: f32 = 0.;
 /// The room of the blame column left of the text, when the column is on.
 pub(crate) const ANNOTATE_WIDTH: f32 = 180.;
 /// The room between the left edge of the blame column and its label.
 const ANNOTATE_INSET: f32 = 4.;
-/// Where the debug marks of a line are, left of the line numbers: a breakpoint never
-/// covers a number.
-pub(crate) const RUN_X: f32 = 0.;
 const NUMBER_SIZE: f32 = 11.7;
-/// The stripe of a line with an error or a warning, between the marks and the numbers.
+/// The side of a breakpoint dot, drawn over the number of its line.
+const DOT_SIZE: f32 = 9.;
+/// The side of an icon drawn over a number: a method breakpoint, a watchpoint or the arrow of
+/// the stopped line.
+const MARK_SIZE: f32 = 13.;
+/// The width of the stripe of a line with an error or a warning, drawn over its number.
 const DIAGNOSTIC_WIDTH: f32 = 3.;
-const DIAGNOSTIC_X: f32 = GUTTER_MARK + GUTTER_GAP - DIAGNOSTIC_WIDTH;
 
 /// The number of digits of the largest line number of a file of `lines` lines.
 pub(crate) fn number_digits(lines: usize) -> u32 {
     lines.max(1).ilog10() + 1
 }
 
-/// The width of the gutter for a number of `number_width` pixels: the marks, the number,
-/// the fold button and their gaps. A short number keeps the smallest width of the
-/// column, and a longer one grows it, so that no digit is cut.
+/// The width of the gutter for a number of `number_width` pixels: the number, the icon column,
+/// the fold button and their gaps. A short number keeps the smallest width of the column, and a
+/// longer one grows it, so that no digit is cut.
 pub(crate) fn gutter_width(number_width: f32) -> f32 {
-    (GUTTER_MARK + GUTTER_GAP + number_width + GUTTER_GAP + FOLD_SIZE + GUTTER_INSET)
+    (number_width + GUTTER_GAP + GUTTER_ICON + GUTTER_GAP + FOLD_SIZE + GUTTER_INSET)
         .max(GUTTER_WIDTH)
 }
 
-/// The right edge of the line numbers in a gutter of `gutter` pixels.
+/// The right edge of the line numbers in a gutter of `gutter` pixels: the icon column stands
+/// right of them.
 pub(crate) fn number_right(gutter: f32) -> f32 {
-    gutter - GUTTER_INSET - FOLD_SIZE - GUTTER_GAP
+    icon_x(gutter) - GUTTER_GAP
+}
+
+/// The left edge of the icon column in a gutter of `gutter` pixels.
+pub(crate) fn icon_x(gutter: f32) -> f32 {
+    fold_x(gutter) - GUTTER_GAP - GUTTER_ICON
 }
 
 /// The left edge of the fold button in a gutter of `gutter` pixels.
@@ -64,9 +72,153 @@ pub(crate) fn fold_x(gutter: f32) -> f32 {
     gutter - GUTTER_INSET - FOLD_SIZE
 }
 
-/// Rounds the size so that the advance of a monospaced font is a whole device pixel.
-fn snapped_size(size: f32, scale_factor: f32) -> f32 {
-    (size * 0.6 * scale_factor).round() / 0.6 / scale_factor
+/// A mark drawn over the number of a line, in its place: a breakpoint of any kind, the arrow of
+/// the stopped line, or the stripe of an error or a warning. The mark hides the number of its
+/// row and stands centred on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum NumberMark {
+    /// A breakpoint: a dot, a ring when it is temporary, grey when it is disabled, and the
+    /// accent when an agent set it.
+    Breakpoint {
+        temporary: bool,
+        disabled: bool,
+        agent: bool,
+    },
+    /// A breakpoint that does not stop the program: a muted icon.
+    Muted { agent: bool },
+    /// A method breakpoint: a diamond.
+    Function,
+    /// A field watchpoint: an eye.
+    Watch,
+    /// The line the stopped program is on: an arrow.
+    Arrow,
+    /// An error or a warning of the line, in its colour.
+    Diagnostic(Hsla),
+}
+
+impl NumberMark {
+    /// The width and the height of the mark in a row of `line_height` pixels.
+    fn size(self, line_height: f32) -> (f32, f32) {
+        match self {
+            NumberMark::Breakpoint { .. } => (DOT_SIZE, DOT_SIZE),
+            NumberMark::Diagnostic(_) => (DIAGNOSTIC_WIDTH, line_height - 6.),
+            NumberMark::Muted { .. }
+            | NumberMark::Function
+            | NumberMark::Watch
+            | NumberMark::Arrow => (MARK_SIZE, MARK_SIZE),
+        }
+    }
+}
+
+/// The box of the mark over the number of a row whose number is `number_width` wide, the
+/// numbers ending at `numbers_right` and the row starting at `row_top`: the left edge relative
+/// to the editor, the top, the width and the height. The mark is centred on the number, and a
+/// mark wider than the number is set against the right edge of the numbers, so that it never
+/// reaches the icon column.
+pub(crate) fn number_mark_box(
+    mark: NumberMark,
+    number_width: f32,
+    numbers_right: f32,
+    row_top: f32,
+    line_height: f32,
+) -> (f32, f32, f32, f32) {
+    let (width, height) = mark.size(line_height);
+    let centre = numbers_right - number_width.max(width) / 2.;
+    let top = match mark {
+        NumberMark::Diagnostic(_) => row_top + 3.,
+        _ => row_top + (line_height - height) / 2.,
+    };
+    (centre - width / 2., top, width, height)
+}
+
+/// The mark that takes the number of a row, by the order the gutter draws them: the arrow of the
+/// stopped line, a method breakpoint, a watchpoint, a breakpoint, and last an error or a warning
+/// of the line. A block row, a rendered documentation and a continuation of a wrapped line keep
+/// their numbers: they have no mark.
+fn number_mark_of(
+    view: &EditorView,
+    row: &LaidOutRow,
+    diagnostic: Option<Hsla>,
+) -> Option<NumberMark> {
+    if row.is_block || row.is_doc || row.line.continuation || !view.options.gutter_icons {
+        return None;
+    }
+    let line = row.buffer_line as u32;
+    if view.execution_line() == Some(row.buffer_line) {
+        return Some(NumberMark::Arrow);
+    }
+    if view.function_breakpoints.contains(&line) {
+        return Some(NumberMark::Function);
+    }
+    if view.field_watchpoints.contains(&line) {
+        return Some(NumberMark::Watch);
+    }
+    if view.breakpoints.contains(&line) {
+        let agent = view.agent_breakpoints.contains(&line);
+        return Some(if view.muted_breakpoints.contains(&line) {
+            NumberMark::Muted { agent }
+        } else {
+            NumberMark::Breakpoint {
+                temporary: view.temporary_breakpoints.contains(&line),
+                disabled: view.disabled_breakpoints.contains(&line),
+                agent,
+            }
+        });
+    }
+    diagnostic.map(NumberMark::Diagnostic)
+}
+
+/// Paints the mark over a number in `area`, as the gutter draws its breakpoints, arrow and
+/// stripes.
+fn paint_number_mark(
+    window: &mut Window,
+    cx: &mut App,
+    style: &EditorStyle,
+    mark: NumberMark,
+    area: Bounds<Pixels>,
+) {
+    let icon = |name: &str, color: Hsla, window: &mut Window, cx: &mut App| {
+        let path = ui_kit::icon_file(style.icon_set, name, style.dark, MARK_SIZE);
+        window
+            .paint_svg(area, path, None, TransformationMatrix::unit(), color, cx)
+            .ok();
+    };
+    match mark {
+        NumberMark::Breakpoint {
+            temporary,
+            disabled,
+            agent,
+        } => {
+            // A breakpoint the window muted keeps its shape and loses its colour, so the user
+            // sees where the program would have stopped; a point an agent set wears the accent.
+            let color = if disabled {
+                style.line_number
+            } else if agent {
+                style.accent
+            } else {
+                style.error
+            };
+            window.paint_quad(fill(area, color).corner_radii(px(DOT_SIZE / 2.)));
+            if temporary {
+                // A temporary breakpoint is a ring, not a filled dot.
+                let hole = Bounds::new(
+                    point(area.center().x - px(2.5), area.center().y - px(2.5)),
+                    size(px(5.), px(5.)),
+                );
+                window.paint_quad(fill(hole, style.background).corner_radii(px(2.5)));
+            }
+        }
+        NumberMark::Muted { agent } => {
+            let color = if agent { style.accent } else { style.error };
+            icon("debug/breakpointMuted", color, window, cx);
+        }
+        NumberMark::Function => icon("debug/functionBreakpoint", style.error, window, cx),
+        NumberMark::Watch => icon("debug/fieldWatchpoint", style.error, window, cx),
+        NumberMark::Arrow => icon("general/arrowRight", style.accent, window, cx),
+        NumberMark::Diagnostic(color) => {
+            window.paint_quad(fill(area, color).corner_radii(px(1.)));
+        }
+    }
 }
 
 /// The background of a blame label: the hue of the commit holds its lines together, and
@@ -105,20 +257,24 @@ pub(crate) struct LaidOutRow {
     number: ShapedLine,
     /// The number the gutter shows, when it shows one.
     pub(crate) number_value: Option<usize>,
+    /// The mark that takes the number of the row: the number is not drawn under it.
+    pub(crate) number_mark: Option<NumberMark>,
     /// The hints of the row, shaped at their own smaller size.
     inlays: Vec<InlayText>,
     /// A fold button: `true` when the fold is collapsed.
     fold: Option<bool>,
-    /// A run mark takes the place of the line number.
-    run: Option<(RunMarkState, Hsla)>,
-    /// The mark beside the run button, when the line starts a handler.
+    /// The run mark of the line: its icon is the one the icon column shows, before any badge.
+    pub(crate) run: Option<(RunMarkState, Hsla)>,
+    /// The mark of a handler, its badge in the icon column when no run mark or bookmark takes it.
     endpoint: Option<Hsla>,
-    /// The badge of a place, with its icon and colour, when the line has one.
+    /// The badge of a place, with its icon and colour, in the icon column when no run mark or
+    /// bookmark takes it.
     place: Option<(SharedString, Hsla)>,
-    /// The badge of an action menu, with its icon and colour, when the line has one.
+    /// The badge of an action menu, with its icon and colour, in the icon column when no run
+    /// mark or bookmark takes it.
     action: Option<(SharedString, Hsla)>,
-    /// A bookmark without a name takes the place of the line number.
-    bookmark: bool,
+    /// A bookmark without a name: its icon is the one the icon column shows, before any badge.
+    pub(crate) bookmark: bool,
     /// The label of the blame column on this row.
     annotation: Option<ShapedLine>,
     /// The commit of the label and its time, for the colour and the age of the row.
@@ -238,6 +394,76 @@ impl Layout {
             point(right - width, row.y),
             size(width, height),
         ))
+    }
+
+    /// The bounds of the icon of the run mark of `line`, for a test that checks the icon
+    /// stands right of the number. `None` when the line has no run mark in sight.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn run_icon_bounds(&self, line: usize, gutter: f32) -> Option<Bounds<Pixels>> {
+        let row = self.rows.iter().find(|row| {
+            !row.is_block && !row.line.continuation && row.buffer_line == line && row.run.is_some()
+        })?;
+        Some(Bounds::new(
+            point(self.bounds.left() + px(icon_x(gutter)), row.y + px(3.)),
+            size(px(GUTTER_ICON), px(GUTTER_ICON)),
+        ))
+    }
+
+    /// The bounds of the mark over the number of `line`, for a test that checks the mark stands
+    /// centred on the number. `None` when no mark takes the number of the line in sight.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn number_mark_bounds(
+        &self,
+        line: usize,
+        height: Pixels,
+        gutter: f32,
+    ) -> Option<Bounds<Pixels>> {
+        let row = self.rows.iter().find(|row| {
+            !row.is_block
+                && !row.line.continuation
+                && row.buffer_line == line
+                && row.number_mark.is_some()
+        })?;
+        let mark = row.number_mark?;
+        let (left, top, width, height) = number_mark_box(
+            mark,
+            f32::from(row.number.width()),
+            number_right(gutter),
+            f32::from(row.y),
+            f32::from(height),
+        );
+        Some(Bounds::new(
+            point(self.bounds.left() + px(left), px(top)),
+            size(px(width), px(height)),
+        ))
+    }
+
+    /// The fold markers of the frame: the row of each, and whether its block is collapsed.
+    pub(crate) fn fold_markers(&self) -> Vec<(usize, bool)> {
+        self.rows
+            .iter()
+            .filter_map(|row| row.fold.map(|collapsed| (row.row, collapsed)))
+            .collect()
+    }
+
+    /// The columns of the indent guides of the frame, by row of the display.
+    pub(crate) fn indent_guides(&self, indent_columns: usize) -> Vec<(usize, Vec<usize>)> {
+        self.rows
+            .iter()
+            .filter(|row| !row.is_block && !row.is_doc)
+            .map(|row| {
+                let columns = guide_columns(row.indent, indent_columns).collect();
+                (row.row, columns)
+            })
+            .collect()
+    }
+
+    /// The indent guide of the caret block, drawn in its own colour: its column and the rows it
+    /// runs through.
+    pub(crate) fn active_indent_guide(&self, indent_columns: usize) -> Option<(usize, Vec<usize>)> {
+        let (column, range) = active_indent_guide(&self.rows, indent_columns)?;
+        let rows = self.rows[range].iter().map(|row| row.row).collect();
+        Some((column, rows))
     }
 }
 
@@ -434,9 +660,8 @@ pub(crate) struct EditorPrepaint {
     selections: Vec<Bounds<Pixels>>,
     carets: Vec<Bounds<Pixels>>,
     marked: Option<Bounds<Pixels>>,
-    /// Diagnostics: a line under the text and a stripe in the gutter.
+    /// Diagnostics: a line under the text.
     underlines: Vec<(Bounds<Pixels>, Hsla)>,
-    gutter_marks: Vec<(Bounds<Pixels>, Hsla)>,
     occurrences: Vec<Bounds<Pixels>>,
     /// The box around every place of the name being renamed in place.
     rename_frames: Vec<(Bounds<Pixels>, Hsla)>,
@@ -804,6 +1029,49 @@ fn fill_blank_indents(indents: &[Option<usize>]) -> Vec<usize> {
         .collect()
 }
 
+/// The columns of the indent guides of a row indented by `indent` columns: one at every step
+/// the row is indented past. A step the row starts at has no guide on that row, as in
+/// IntelliJ IDEA, so a block's guide runs through the rows inside it.
+fn guide_columns(indent: usize, indent_columns: usize) -> impl Iterator<Item = usize> {
+    (1..indent / indent_columns).map(move |level| level * indent_columns)
+}
+
+/// The indent guide of the block the caret is in: the innermost guide drawn on the caret row,
+/// and the rows around the caret where that guide is drawn too, as indexes into `rows`.
+/// `None` when no guide is drawn on the caret row.
+fn active_indent_guide(
+    rows: &[LaidOutRow],
+    indent_columns: usize,
+) -> Option<(usize, Range<usize>)> {
+    let caret = rows
+        .iter()
+        .position(|row| row.current && !row.is_block && !row.is_doc)?;
+    let column = guide_columns(rows[caret].indent, indent_columns).last()?;
+    let drawn = |row: &LaidOutRow| {
+        !row.is_block
+            && !row.is_doc
+            && guide_columns(row.indent, indent_columns).any(|guide| guide == column)
+    };
+    let mut first = caret;
+    while first > 0 && drawn(&rows[first - 1]) {
+        first -= 1;
+    }
+    let mut last = caret;
+    while last + 1 < rows.len() && drawn(&rows[last + 1]) {
+        last += 1;
+    }
+    Some((column, first..last + 1))
+}
+
+/// A colour a little nearer to `toward` than `color` is: the lightness moves a third of
+/// the way, and the hue and the saturation of `color` stay.
+fn nearer(color: Hsla, toward: Hsla) -> Hsla {
+    Hsla {
+        l: color.l + (toward.l - color.l) / 3.,
+        ..color
+    }
+}
+
 /// Where the baseline of a line painted into a box of `height` stands, from its top.
 fn baseline(line: &ShapedLine, height: Pixels) -> Pixels {
     (height - line.ascent - line.descent) * 0.5 + line.ascent
@@ -886,7 +1154,7 @@ impl Element for EditorElement {
             ]));
         }
         let ui_font = font(UI_FONT);
-        let font_size = px(snapped_size(style.font_size, window.scale_factor()));
+        let font_size = px(snapped_font_size(style.font_size, window.scale_factor()));
         let inlay_size = px((f32::from(font_size) * 0.82).max(9.));
         let block_size = inlay_size;
         let text_system = window.text_system().clone();
@@ -894,7 +1162,10 @@ impl Element for EditorElement {
         let char_width = text_system
             .shape_line("0".into(), font_size, &probe, None)
             .width();
-        let line_height = style.line_height;
+        // A row is a whole number of device pixels high at the scale of this window. The
+        // view takes the same height below, so that its readers agree with the rows drawn.
+        let line_height =
+            line_height_at(style.font_size, style.line_spacing, window.scale_factor());
 
         let (annotate, annotation_chars) = {
             let view = self.view.read(cx);
@@ -967,6 +1238,18 @@ impl Element for EditorElement {
             .then(|| columns.saturating_sub(1).max(8));
         self.view.update(cx, |view, _| {
             view.viewport = bounds.size;
+            // The scroll is in pixels: when the height of a row changes, the row on top stays
+            // the row it was. Before the first frame the height is the one the style gave.
+            let previous = if view.laid_line_height > 0. {
+                view.laid_line_height
+            } else {
+                view.style.line_height
+            };
+            if previous > 0. && previous != line_height {
+                view.scroll_top = view.scroll_top / previous * line_height;
+            }
+            view.laid_line_height = line_height;
+            view.style.line_height = line_height;
             view.center_inset = center;
             view.gutter_width = gutter_width(f32::from(number_width));
             if view.has_annotations() && view.annotation_chars != annotation_chars {
@@ -1088,7 +1371,6 @@ impl Element for EditorElement {
         let mut carets = Vec::new();
         let mut marked = None;
         let mut underlines = Vec::new();
-        let mut gutter_marks = Vec::new();
         let mut occurrences = Vec::new();
         let mut rename_frames = Vec::new();
         let mut stripes = Vec::new();
@@ -1330,7 +1612,9 @@ impl Element for EditorElement {
                 } else if collapsed {
                     Some(true)
                 } else {
-                    (foldable && view.gutter_hovered).then_some(false)
+                    // An open block shows its marker under the pointer in the gutter and on
+                    // the row of the caret; a collapsed one always shows it.
+                    (foldable && (view.gutter_hovered || current)).then_some(false)
                 };
                 let run = view
                     .run_marks
@@ -1468,6 +1752,7 @@ impl Element for EditorElement {
                     text,
                     number,
                     number_value,
+                    number_mark: None,
                     inlays,
                     fold,
                     run,
@@ -1714,6 +1999,8 @@ impl Element for EditorElement {
             }
         }
 
+        // The most serious mark of each row: its stripe takes the number of the row.
+        let mut diagnostic_rows: Vec<Option<(u8, Hsla)>> = vec![None; rows.len()];
         if let Some(lsp) = &view.lsp {
             let origin_x = text_x - px(scroll_left);
             let height = px(line_height);
@@ -1779,7 +2066,7 @@ impl Element for EditorElement {
                     Severity::Information | Severity::Hint if !spelling => continue,
                     Severity::Information | Severity::Hint => style.spell_mark,
                 };
-                for shown in &rows {
+                for (index, shown) in rows.iter().enumerate() {
                     if shown.is_block {
                         continue;
                     }
@@ -1814,17 +2101,23 @@ impl Element for EditorElement {
                         ),
                         color,
                     ));
-                    // In the gap between the marks and the numbers: the numbers start
-                    // right of it at any count of digits, so the stripe never covers one.
-                    gutter_marks.push((
-                        Bounds::new(
-                            point(bounds.left() + px(DIAGNOSTIC_X), shown.y + px(3.)),
-                            size(px(DIAGNOSTIC_WIDTH), height - px(6.)),
-                        ),
-                        color,
-                    ));
+                    // The stripe takes the number of its row, and an error stands over a
+                    // warning on the same row.
+                    let rank = if matches!(mark.severity, Severity::Error) {
+                        2
+                    } else {
+                        1
+                    };
+                    if !matches!(diagnostic_rows[index], Some((known, _)) if known >= rank) {
+                        diagnostic_rows[index] = Some((rank, color));
+                    }
                 }
             }
+        }
+        // Each row takes the mark over its number: the arrow of the stopped line, a breakpoint or
+        // the stripe of its diagnostic.
+        for (row, diagnostic) in rows.iter_mut().zip(diagnostic_rows) {
+            row.number_mark = number_mark_of(view, row, diagnostic.map(|(_, color)| color));
         }
 
         if let Some(state) = &view.state
@@ -2041,7 +2334,6 @@ impl Element for EditorElement {
             carets,
             marked,
             underlines,
-            gutter_marks,
             occurrences,
             rename_frames,
             line_tints,
@@ -2088,13 +2380,6 @@ impl Element for EditorElement {
         let marks = self.view.read(cx).gutter_marks.clone();
         let agent_marks = self.view.read(cx).agent_marks.clone();
         let coverage = self.view.read(cx).coverage.clone();
-        let breakpoints = self.view.read(cx).breakpoints.clone();
-        let muted_breakpoints = self.view.read(cx).muted_breakpoints.clone();
-        let disabled_breakpoints = self.view.read(cx).disabled_breakpoints.clone();
-        let temporary_breakpoints = self.view.read(cx).temporary_breakpoints.clone();
-        let agent_breakpoints = self.view.read(cx).agent_breakpoints.clone();
-        let function_breakpoints = self.view.read(cx).function_breakpoints.clone();
-        let field_watchpoints = self.view.read(cx).field_watchpoints.clone();
         let execution_line = self.view.read(cx).execution_line();
         let show_whitespace = self.view.read(cx).show_whitespace();
         let indent_columns = self.view.read(cx).indent_columns().max(1);
@@ -2167,9 +2452,21 @@ impl Element for EditorElement {
         });
 
         let view = self.view.clone();
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+        let hitbox = prepaint.hitbox.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase == DispatchPhase::Bubble {
-                view.update(cx, |view, cx| view.mouse_moved(event, cx));
+                if event.dragging() || hitbox.is_hovered(window) {
+                    view.update(cx, |view, cx| view.mouse_moved(event, cx));
+                } else {
+                    // A menu or a popup over the editor covers it: the pointer over them is
+                    // not over the code, so no hint, link or documentation opens beneath. The
+                    // view sees the pointer outside, which clears what it showed for it.
+                    let outside = MouseMoveEvent {
+                        position: point(px(-1_000_000.), px(-1_000_000.)),
+                        ..event.clone()
+                    };
+                    view.update(cx, |view, cx| view.mouse_moved(&outside, cx));
+                }
             }
         });
 
@@ -2186,6 +2483,7 @@ impl Element for EditorElement {
             let text_x = prepaint.text_x;
             let gutter_right = bounds.left() + px(prepaint.gutter);
             let numbers_right = number_right(prepaint.gutter);
+            let icons_left = icon_x(prepaint.gutter);
             let folds_left = fold_x(prepaint.gutter);
             let vertical = |x: Pixels| {
                 fill(
@@ -2242,135 +2540,77 @@ impl Element for EditorElement {
                 window.paint_quad(vertical(gutter_right + px(annotate)));
             }
 
+            let line_height_px = f32::from(height);
             for shown in &prepaint.layout.rows {
                 if shown.is_block && !shown.is_doc {
                     continue;
                 }
-                let line = shown.buffer_line as u32;
-                // The left column of the gutter holds one mark of the line: a debug
-                // mark or the icon of a run or a bookmark.
-                let mut icon_taken = shown.run.is_some() || shown.bookmark;
-                if options.gutter_icons && !shown.is_doc && function_breakpoints.contains(&line) {
-                    // A method breakpoint is a diamond, not a filled dot.
-                    icon_taken = true;
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
-                    );
-                    let path = ui_kit::icon_file(
-                        style.icon_set,
-                        "debug/functionBreakpoint",
-                        style.dark,
-                        13.,
-                    );
-                    window
-                        .paint_svg(
+                // The number of the row stands in the number area, unless a mark takes its
+                // place: a breakpoint, the arrow of the stopped line or the stripe of a
+                // diagnostic. Such a mark is centred on the number, and the number is not
+                // drawn under it.
+                match shown.number_mark {
+                    Some(mark) => {
+                        let (left, top, width, mark_height) = number_mark_box(
                             mark,
-                            path,
-                            None,
-                            TransformationMatrix::unit(),
-                            style.error,
-                            cx,
-                        )
-                        .ok();
-                } else if options.gutter_icons && !shown.is_doc && field_watchpoints.contains(&line)
-                {
-                    // A field watchpoint is an eye.
-                    icon_taken = true;
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
-                    );
-                    let path =
-                        ui_kit::icon_file(style.icon_set, "debug/fieldWatchpoint", style.dark, 13.);
-                    window
-                        .paint_svg(
-                            mark,
-                            path,
-                            None,
-                            TransformationMatrix::unit(),
-                            style.error,
-                            cx,
-                        )
-                        .ok();
-                } else if options.gutter_icons && !shown.is_doc && breakpoints.contains(&line) {
-                    icon_taken = true;
-                    if muted_breakpoints.contains(&line) {
-                        // A point that does not stop the program is a muted point.
-                        let mark = Bounds::new(
-                            point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                            size(px(13.), px(13.)),
+                            f32::from(shown.number.width()),
+                            numbers_right,
+                            f32::from(shown.y),
+                            line_height_px,
                         );
-                        let path = ui_kit::icon_file(
-                            style.icon_set,
-                            "debug/breakpointMuted",
-                            style.dark,
-                            13.,
+                        let area = Bounds::new(
+                            point(bounds.left() + px(left), px(top)),
+                            size(px(width), px(mark_height)),
                         );
-                        let muted_color = if agent_breakpoints.contains(&line) {
-                            style.accent
-                        } else {
-                            style.error
-                        };
-                        window
-                            .paint_svg(
-                                mark,
-                                path,
+                        paint_number_mark(window, cx, &style, mark, area);
+                    }
+                    None => {
+                        let number_x = bounds.left() + px(numbers_right) - shown.number.width();
+                        shown
+                            .number
+                            .paint(
+                                point(number_x, shown.y + px(2.)),
+                                px(18.),
+                                TextAlign::Left,
                                 None,
-                                TransformationMatrix::unit(),
-                                muted_color,
+                                window,
                                 cx,
                             )
                             .ok();
-                    } else {
-                        let dot = Bounds::new(
-                            point(bounds.left() + px(RUN_X + 2.), shown.y + px(5.)),
-                            size(px(9.), px(9.)),
-                        );
-                        // A breakpoint the window muted keeps its shape and loses its
-                        // colour, so the user sees where the program would have stopped;
-                        // a point an agent set wears the colour of the accent, so the
-                        // user sees which ones came from a tool.
-                        let color = if disabled_breakpoints.contains(&line) {
-                            style.line_number
-                        } else if agent_breakpoints.contains(&line) {
-                            style.accent
-                        } else {
-                            style.error
-                        };
-                        window.paint_quad(fill(dot, color).corner_radii(px(4.5)));
-                        if temporary_breakpoints.contains(&line) {
-                            // A temporary breakpoint is a ring, not a filled dot.
-                            let hole = Bounds::new(
-                                point(bounds.left() + px(RUN_X + 4.), shown.y + px(7.)),
-                                size(px(5.), px(5.)),
-                            );
-                            window.paint_quad(fill(hole, style.background).corner_radii(px(2.5)));
-                        }
                     }
                 }
-                let number_x = bounds.left() + px(numbers_right) - shown.number.width();
+                // The icon column holds one icon of the row: the icon of its run mark, else the
+                // icon of its bookmark, else the badge of a place, an action or a handler.
+                let icon_left = bounds.left() + px(icons_left);
+                let icon = Bounds::new(
+                    point(icon_left, shown.y + px((line_height_px - GUTTER_ICON) / 2.)),
+                    size(px(GUTTER_ICON), px(GUTTER_ICON)),
+                );
+                let badge = Bounds::new(
+                    point(
+                        icon_left + px((GUTTER_ICON - MARK_SIZE) / 2.),
+                        shown.y + px((line_height_px - MARK_SIZE) / 2.),
+                    ),
+                    size(px(MARK_SIZE), px(MARK_SIZE)),
+                );
                 if options.gutter_icons
                     && let Some((_, color)) = shown.run
                 {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                        size(px(16.), px(16.)),
-                    );
-                    let path = ui_kit::icon_file(style.icon_set, "run/run", style.dark, 16.);
+                    let path =
+                        ui_kit::icon_file(style.icon_set, "run/run", style.dark, GUTTER_ICON);
                     window
-                        .paint_svg(mark, path, None, TransformationMatrix::unit(), color, cx)
+                        .paint_svg(icon, path, None, TransformationMatrix::unit(), color, cx)
                         .ok();
                 } else if options.gutter_icons && shown.bookmark {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                        size(px(16.), px(16.)),
+                    let path = ui_kit::icon_file(
+                        style.icon_set,
+                        "toolwindows/bookmarks",
+                        style.dark,
+                        GUTTER_ICON,
                     );
-                    let path =
-                        ui_kit::icon_file(style.icon_set, "toolwindows/bookmarks", style.dark, 16.);
                     window
                         .paint_svg(
-                            mark,
+                            icon,
                             path,
                             None,
                             TransformationMatrix::unit(),
@@ -2378,93 +2618,43 @@ impl Element for EditorElement {
                             cx,
                         )
                         .ok();
-                } else {
-                    shown
-                        .number
-                        .paint(
-                            point(number_x, shown.y + px(2.)),
-                            px(18.),
-                            TextAlign::Left,
-                            None,
-                            window,
-                            cx,
-                        )
-                        .ok();
-                }
-                // A place or a handler of the line has its badge in the column of the
-                // debug marks; a breakpoint of the line takes it.
-                if !icon_taken
-                    && options.gutter_icons
-                    && let Some((icon, color)) = &shown.place
+                } else if options.gutter_icons
+                    && let Some((badge_icon, color)) = &shown.place
                 {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(ENDPOINT_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
-                    );
                     window
                         .paint_svg(
-                            mark,
-                            icon.clone(),
+                            badge,
+                            badge_icon.clone(),
                             None,
                             TransformationMatrix::unit(),
                             *color,
                             cx,
                         )
                         .ok();
-                } else if !icon_taken
-                    && options.gutter_icons
-                    && let Some((icon, color)) = &shown.action
+                } else if options.gutter_icons
+                    && let Some((badge_icon, color)) = &shown.action
                 {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(ENDPOINT_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
-                    );
                     window
                         .paint_svg(
-                            mark,
-                            icon.clone(),
+                            badge,
+                            badge_icon.clone(),
                             None,
                             TransformationMatrix::unit(),
                             *color,
                             cx,
                         )
                         .ok();
-                } else if !icon_taken
-                    && options.gutter_icons
+                } else if options.gutter_icons
                     && let Some(color) = shown.endpoint
                 {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(ENDPOINT_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
+                    let path = ui_kit::icon_file(
+                        style.icon_set,
+                        "toolwindows/services",
+                        style.dark,
+                        MARK_SIZE,
                     );
-                    let path =
-                        ui_kit::icon_file(style.icon_set, "toolwindows/services", style.dark, 13.);
                     window
-                        .paint_svg(mark, path, None, TransformationMatrix::unit(), color, cx)
-                        .ok();
-                }
-                // The arrow of the line the stopped program is on stands in the gutter over the
-                // other marks of the line.
-                if options.gutter_icons
-                    && !shown.is_doc
-                    && !shown.line.continuation
-                    && execution_line == Some(shown.buffer_line)
-                {
-                    let mark = Bounds::new(
-                        point(bounds.left() + px(RUN_X), shown.y + px(3.)),
-                        size(px(13.), px(13.)),
-                    );
-                    let path =
-                        ui_kit::icon_file(style.icon_set, "general/arrowRight", style.dark, 13.);
-                    window
-                        .paint_svg(
-                            mark,
-                            path,
-                            None,
-                            TransformationMatrix::unit(),
-                            style.accent,
-                            cx,
-                        )
+                        .paint_svg(badge, path, None, TransformationMatrix::unit(), color, cx)
                         .ok();
                 }
                 if options.gutter_icons
@@ -2541,11 +2731,6 @@ impl Element for EditorElement {
                         .ok();
                 }
             }
-            if options.gutter_icons {
-                for (mark, color) in &prepaint.gutter_marks {
-                    window.paint_quad(fill(*mark, *color).corner_radii(px(1.)));
-                }
-            }
             if prepaint.gutter > 0. {
                 window.paint_quad(vertical(gutter_right));
             }
@@ -2599,7 +2784,9 @@ impl Element for EditorElement {
                     window.paint_quad(outline(*area, *color, BorderStyle::Solid));
                 }
 
-                for shown in &prepaint.layout.rows {
+                let active_guide = active_indent_guide(&prepaint.layout.rows, indent_columns);
+                let active_color = nearer(style.indent_guide, style.line_number);
+                for (index, shown) in prepaint.layout.rows.iter().enumerate() {
                     if shown.is_doc {
                         window.paint_quad(fill(
                             Bounds::new(
@@ -2655,11 +2842,20 @@ impl Element for EditorElement {
                         continue;
                     }
                     if options.indent_guides {
-                        for level in 1..(shown.indent / indent_columns) {
-                            let x = text_x + char_width * (level * indent_columns) as f32;
+                        // A guide stands at every step the row is indented past.
+                        for column in guide_columns(shown.indent, indent_columns) {
+                            let x = text_x + char_width * column as f32;
+                            let active = active_guide.as_ref().is_some_and(|(active, rows)| {
+                                *active == column && rows.contains(&index)
+                            });
+                            let color = if active {
+                                active_color
+                            } else {
+                                style.indent_guide
+                            };
                             window.paint_quad(fill(
                                 Bounds::new(point(x, shown.y), size(px(1.), height)),
-                                style.indent_guide,
+                                color,
                             ));
                         }
                     }
@@ -2937,6 +3133,14 @@ mod checks {
         assert_eq!(super::gutter_width(3. * digit), super::GUTTER_WIDTH);
         assert!(super::gutter_width(4. * digit) > super::GUTTER_WIDTH);
         assert!(super::gutter_width(5. * digit) > super::gutter_width(4. * digit));
+    }
+
+    #[test]
+    fn the_icon_column_stands_between_the_numbers_and_the_fold_button() {
+        for gutter in [super::GUTTER_WIDTH, 90., 120.] {
+            assert!(super::number_right(gutter) < super::icon_x(gutter));
+            assert!(super::icon_x(gutter) + super::GUTTER_ICON < super::fold_x(gutter));
+        }
     }
 
     fn span(start: u32, end: u32) -> HighlightSpan {

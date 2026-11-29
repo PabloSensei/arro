@@ -32,8 +32,8 @@ pub use appearance::{
     checked_label, follow_system_theme, theme_of,
 };
 pub use editor::{
-    BundleLayout, BundleReader, BundleSetter, BundleTab, EditorFactory, EditorStatus, EditorTab,
-    FileIcons, HiddenGuard, IndentChoice, IndentSetter, PreviewLayout, PreviewReader,
+    BundleLayout, BundleReader, BundleSetter, BundleTab, CodeCrumb, EditorFactory, EditorStatus,
+    EditorTab, FileIcons, HiddenGuard, IndentChoice, IndentSetter, PreviewLayout, PreviewReader,
     PreviewSetter, PreviewTab,
 };
 pub use external::{OpenRequests, OpenTarget, Request, open_target};
@@ -52,7 +52,8 @@ pub use launch::{
 pub use layout::load_layout;
 pub use layout::{
     BookmarkGroupState, BookmarkLayout, BookmarkState, DockState, Layout, Location, LocationLog,
-    PaneState, WindowPlacement, load_recent, remember_project, save_layout,
+    PaneState, WindowPlacement, forget_recent, load_recent, remember_project, save_layout,
+    save_theme,
 };
 pub use native_menu::ScreenMenus;
 pub use run::{DebugControls, DebugRunState, RunControls, RunState};
@@ -67,7 +68,7 @@ pub use settings::{
     McpExecutePermission, McpRouterScope, McpToolChoice, RIGHT_MARGIN_STEP, ReformatScope,
     SETTINGS_FILE, Settings, SqlKeywordCase, TrimTrailingWhitespace, UI_SCALE_STEP,
 };
-pub use settings_file::{resume_settings_writes, stop_settings_writes};
+pub use settings_file::{resume_settings_writes, save_settings_changes, stop_settings_writes};
 pub use split::SplitLayout;
 pub use window::{
     AI_CLIENTS, AI_TOOL, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,

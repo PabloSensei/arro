@@ -1576,6 +1576,12 @@ impl CommitPanel {
 
     pub(crate) fn shelve(&mut self, cx: &mut Context<Self>) {
         let paths = self.checked_paths(cx);
+        self.shelve_paths(paths, cx);
+    }
+
+    /// Shelves `paths`, which the button takes from the ticks and the context menu of a
+    /// file from the selection.
+    fn shelve_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             self.git.update(cx, |git, cx| {
                 git.report("Shelve", "Tick at least one file".to_string(), cx)
@@ -2204,6 +2210,74 @@ impl CommitPanel {
             .ok();
     }
 
+    /// Opens the file of the selected row, as a double click does.
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected {
+            self.open_file(index, window, cx);
+        }
+    }
+
+    /// The context menu of a file of the tree: open it, show its diff, roll it back or
+    /// shelve the selected changes.
+    fn show_file_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.files_focused = true;
+        self.selected = Some(index);
+        self.selected_node = None;
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Open", move |window, cx| {
+                    me.update(cx, |this, cx| this.open_selected(window, cx))
+                        .ok();
+                })
+                .icon("fileTypes/text"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Show Diff", move |window, cx| {
+                    me.update(cx, |this, cx| this.show_diff(window, cx)).ok();
+                })
+                .icon("general/diff")
+                .keys("ctrl-d"),
+            );
+        }
+        entries.push(MenuEntry::separator());
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Rollback...", move |window, cx| {
+                    me.update(cx, |this, cx| this.revert_selected(window, cx))
+                        .ok();
+                })
+                .icon("general/trash")
+                .keys("ctrl-alt-z"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Shelve Changes...", move |_, cx| {
+                    me.update(cx, |this, cx| {
+                        let paths = this.target_paths(cx);
+                        this.shelve_paths(paths, cx);
+                    })
+                    .ok();
+                })
+                .icon("general/vcs"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
         if self.tab == Tab::Shelf {
@@ -2620,8 +2694,9 @@ impl CommitPanel {
                     }
                     cx.notify();
                 });
-                let open_menu =
-                    cx.listener(move |this, _, window, cx| this.open_file(index, window, cx));
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_file_menu(index, event.position, cx)
+                });
                 base.on_click(open_diff)
                     .on_mouse_down(MouseButton::Right, open_menu)
             }
@@ -2986,6 +3061,8 @@ impl CommitPanel {
 
     fn changelist_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = format!("{}  ▾", self.lists.active);
+        let summary = self.summary(cx);
+        let tip = summary.clone();
         div()
             .id("changelist-active")
             .debug_selector(|| "changelist-active".to_owned())
@@ -3005,6 +3082,19 @@ impl CommitPanel {
                 this.show_changelist_menu(window.mouse_position(), cx)
             }))
             .child(label)
+            .child(
+                div()
+                    .id("commit-summary")
+                    .debug_selector(|| "commit-summary".to_owned())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .ml(px(SPACE_M))
+                    .truncate()
+                    .tooltip(move |_, cx| tooltip(tip.clone(), None, cx))
+                    .child(summary),
+            )
     }
 
     fn shelf_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -3413,9 +3503,16 @@ impl Render for CommitPanel {
             "Tick at least one file"
         };
         let workspace = self.workspace.clone();
+        let shelving = cx.weak_entity();
         let options =
-            crate::tool_menu::options_menu(workspace.clone(), workspace::COMMIT_TOOL, |_| {
-                Vec::new()
+            crate::tool_menu::options_menu(workspace.clone(), workspace::COMMIT_TOOL, move |_| {
+                let shelving = shelving.clone();
+                vec![
+                    MenuEntry::new("Shelve Changes...", move |_, cx| {
+                        shelving.update(cx, |this, cx| this.shelve(cx)).ok();
+                    })
+                    .icon("general/vcs"),
+                ]
             });
         let hide = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             workspace
@@ -3431,7 +3528,6 @@ impl Render for CommitPanel {
         let rows = self.tree_elements(&icons, &theme, cx);
         let message_empty = self.message.text.is_empty();
         let message_shown = !self.files_focused;
-        let summary = self.summary(cx);
         let head = self.tab_row(&theme, cx);
         let commit_button = self.button("commit-go", "Commit", true, &theme);
         let commit_button = if can_commit {
@@ -3535,26 +3631,9 @@ impl Render for CommitPanel {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(8.))
-                                        .child(commit_button)
-                                        .child(push_button)
-                                        .child(
-                                            self.button(
-                                                "commit-shelve",
-                                                "Shelve Changes",
-                                                false,
-                                                &theme,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.shelve(cx)),
-                                            ),
-                                        ),
-                                )
-                                .child(div().text_color(theme.text_secondary).child(summary)),
+                                .gap(px(8.))
+                                .child(commit_button.flex_none())
+                                .child(push_button.flex_none()),
                         ),
                 )
                 .into_any_element()

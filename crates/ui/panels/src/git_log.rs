@@ -324,6 +324,8 @@ pub struct GitLogPanel {
     path_search: bool,
     regex: bool,
     match_case: bool,
+    /// The hash column of the rows: off by default, as IDEA keeps it in Show Columns.
+    hash_shown: bool,
     user: Option<String>,
     date: DateFilter,
     loading: bool,
@@ -426,6 +428,7 @@ impl GitLogPanel {
                 path_search: false,
                 regex: false,
                 match_case: false,
+                hash_shown: false,
                 user: None,
                 date: DateFilter::All,
                 loading: false,
@@ -729,7 +732,9 @@ impl GitLogPanel {
                 .filter(|label| label.kind == RefKind::Tag)
                 .cloned()
                 .collect();
-            let favourites = workspace::load_git_settings(&project).favourite_branches;
+            let settings = workspace::load_git_settings(&project);
+            let favourites = settings.favourite_branches;
+            let hash_shown = settings.log_hash;
             Ok::<_, std::io::Error>((
                 commits,
                 commit_roots,
@@ -738,6 +743,7 @@ impl GitLogPanel {
                 branches,
                 tags,
                 favourites,
+                hash_shown,
                 roots,
             ))
         });
@@ -754,6 +760,7 @@ impl GitLogPanel {
                         branches,
                         tags,
                         favourites,
+                        hash_shown,
                         roots,
                     )) => {
                         this.offset = commits.len();
@@ -765,6 +772,7 @@ impl GitLogPanel {
                         this.branches = branches;
                         this.tags = tags;
                         this.favourites = favourites.into_iter().collect();
+                        this.hash_shown = hash_shown;
                         this.roots = roots
                             .into_iter()
                             .map(|(prefix, repository)| {
@@ -1442,9 +1450,8 @@ impl GitLogPanel {
         if let Some(project) = project {
             cx.background_executor()
                 .spawn(async move {
-                    let settings = workspace::GitProjectSettings {
-                        favourite_branches: names,
-                    };
+                    let mut settings = workspace::load_git_settings(&project);
+                    settings.favourite_branches = names;
                     workspace::save_git_settings(&project, &settings).ok();
                 })
                 .detach();
@@ -2099,7 +2106,7 @@ impl GitLogPanel {
                 let commit = tagged.clone();
                 state.update(cx, |git, cx| git.ask_tag_at_commit(commit, window, cx));
             })
-            .icon("general/vcs"),
+            .icon("general/tag"),
         );
 
         entries.push(MenuEntry::separator());
@@ -2111,7 +2118,7 @@ impl GitLogPanel {
                 let commits = picked.clone();
                 state.update(cx, |git, cx| git.cherry_pick_many(commits, cx));
             })
-            .icon("general/vcs"),
+            .icon("general/cherryPick"),
         );
 
         let reverted = id.clone();
@@ -2121,7 +2128,7 @@ impl GitLogPanel {
                 let commit = reverted.clone();
                 state.update(cx, |git, cx| git.revert_commit(commit, cx));
             })
-            .icon("general/vcs"),
+            .icon("general/rollback"),
         );
 
         entries.push(MenuEntry::separator());
@@ -2139,7 +2146,7 @@ impl GitLogPanel {
                     })
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/arrowLeft"),
         );
 
         let rebased = id.clone();
@@ -2152,7 +2159,7 @@ impl GitLogPanel {
                     .update(cx, |panel, cx| panel.open_rebase(commit, window, cx))
                     .ok();
             })
-            .icon("general/vcs")
+            .icon("general/rebase")
             .id("git-log-interactive-rebase"),
         );
 
@@ -2163,7 +2170,7 @@ impl GitLogPanel {
                 let commit = compared.clone();
                 state.update(cx, |git, cx| git.show_working_tree_diff(commit, cx));
             })
-            .icon("general/vcs"),
+            .icon("general/compare"),
         );
 
         let pair = self
@@ -2183,7 +2190,7 @@ impl GitLogPanel {
                         .ok();
                 }
             })
-            .icon("general/vcs")
+            .icon("general/diff")
             .enabled(pair_enabled),
         );
 
@@ -2472,14 +2479,17 @@ impl GitLogPanel {
                         }),
                     )
                     .child(graph_cell(index, row, lanes, colors))
-                    .child(
-                        div()
-                            .w(px(64.))
-                            .flex_none()
-                            .font_family(MONO_FONT)
-                            .text_color(theme.link)
-                            .child(short.to_string()),
-                    )
+                    .when(self.hash_shown, |this| {
+                        this.child(
+                            div()
+                                .debug_selector(move || format!("log-hash-{index}"))
+                                .w(px(64.))
+                                .flex_none()
+                                .font_family(MONO_FONT)
+                                .text_color(theme.link)
+                                .child(short.to_string()),
+                        )
+                    })
                     .children(root.map(|root| {
                         div()
                             .flex_none()
@@ -2505,7 +2515,7 @@ impl GitLogPanel {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .flex_1()
+                                    .flex_shrink(1.)
                                     .min_w_0()
                                     .truncate()
                                     .debug_selector(move || format!("log-subject-{index}"))
@@ -3081,6 +3091,17 @@ impl GitLogPanel {
     /// The View Options of the Log: the branch tree and the folders of the commit.
     fn view_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let me = cx.weak_entity();
+        let hash = if self.hash_shown { "✓ Hash" } else { "Hash" };
+        let toggle = me.clone();
+        let columns = MenuEntry::submenu(
+            "Show Columns",
+            vec![
+                MenuEntry::new(hash, move |_, cx| {
+                    toggle.update(cx, |this, cx| this.toggle_hash(cx)).ok();
+                })
+                .icon("general/vcs"),
+            ],
+        );
         let left = me.clone();
         let show_branches = MenuEntry::new("Show Branch Tree", move |_, cx| {
             left.update(cx, |this, cx| {
@@ -3104,9 +3125,31 @@ impl GitLogPanel {
         .icon("general/chevronRight");
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.show_menu(position, vec![show_branches, expand, collapse], cx)
+                workspace.show_menu(position, vec![columns, show_branches, expand, collapse], cx)
             })
             .ok();
+    }
+
+    /// Shows or hides the hash column and keeps the choice in the Git settings of the
+    /// project, so the next window opens it the same way.
+    fn toggle_hash(&mut self, cx: &mut Context<Self>) {
+        self.hash_shown = !self.hash_shown;
+        cx.notify();
+        let project = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.root().to_path_buf())
+            .ok();
+        let Some(project) = project else {
+            return;
+        };
+        let shown = self.hash_shown;
+        cx.background_executor()
+            .spawn(async move {
+                let mut settings = workspace::load_git_settings(&project);
+                settings.log_hash = shown;
+                workspace::save_git_settings(&project, &settings).ok();
+            })
+            .detach();
     }
 
     /// The left pane: the action column and the tree of branches and tags.
@@ -5052,14 +5095,11 @@ impl Render for GitLogPanel {
                     .debug_selector(|| "log-title".to_owned())
                     .child(title),
             )
-            .child(tabs);
-        let actions = div()
-            .flex()
-            .items_center()
-            .gap(px(SPACE_S))
+            .child(tabs)
             .when(busy, |this| {
                 this.child(div().text_color(theme.text_secondary).child("Loading..."))
             });
+        let actions = div();
         let header = tool_header(head, actions, "left-panel", "log", options, hide, &theme)
             .debug_selector(|| "log-header".to_owned());
         let body: AnyElement = if self.tab == GitTab::Console {

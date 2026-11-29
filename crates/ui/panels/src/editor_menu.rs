@@ -482,7 +482,8 @@ fn build(
                     })
                     .ok();
             })
-            .icon("run/run"),
+            .icon("run/run")
+            .colored_icon(),
         );
     }
 
@@ -496,7 +497,8 @@ fn build(
                     })
                     .ok();
             })
-            .icon("run/run"),
+            .icon("run/run")
+            .colored_icon(),
         );
     }
 

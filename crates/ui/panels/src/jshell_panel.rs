@@ -830,6 +830,7 @@ impl Render for JShellPanel {
             .flex()
             .flex_col()
             .h_full()
+            .group(GROUP)
             .child(panel_header(
                 "JShell", GROUP, "jshell", options, hide, &theme,
             ))

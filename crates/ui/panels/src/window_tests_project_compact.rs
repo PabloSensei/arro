@@ -13,7 +13,8 @@ use workspace::Workspace;
 
 use crate::project::{ActiveProjectPanel, ProjectPanel};
 use crate::window_tests::{
-    bounds_of, click, draw, open_path, open_window, sample_project, wait_for_signal,
+    bounds_of, click, click_header_button, draw, open_path, open_window, sample_project,
+    wait_for_signal,
 };
 use crate::window_tests_menus::{reveal, show_project};
 
@@ -202,7 +203,7 @@ fn invoke_switch_row(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
         .read_with(cx, |workspace, _| workspace.menu_entries().is_some())
         .unwrap();
     if !open {
-        click(cx, window, "project-options");
+        click_header_button(cx, window, "project-header", "project-options");
         cx.run_until_parked();
         draw(cx, window);
     }
@@ -237,8 +238,8 @@ fn select_opened_file_shows_the_file_in_its_compacted_row(cx: &mut TestAppContex
     show_project(cx, window);
     open_path(cx, window, &app);
 
-    click(cx, window, "project-collapse-all");
-    click(cx, window, "project-select-opened");
+    click_header_button(cx, window, "project-header", "project-collapse-all");
+    click_header_button(cx, window, "project-header", "project-select-opened");
     wait_for_signal(cx, "the opened file in the tree", |cx| {
         panel.read_with(cx, |panel, _| {
             panel.selected_path() == Some(app.as_path()) && panel.tree().index_of(&app).is_some()

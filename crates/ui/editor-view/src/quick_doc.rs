@@ -741,8 +741,16 @@ fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
                 merge(inlines, inlines_of(&paragraph.children, Reading::Answer));
             }
             mdast::Node::List(list) => {
+                // The nested items follow the line of the item, a space after it and a comma
+                // between them, as `Author: Juergen Hoeller, Ken Krebs`.
+                let mut first = true;
                 for child in &list.children {
                     if let mdast::Node::ListItem(item) = child {
+                        if !inlines.is_empty() {
+                            let gap = if first { " " } else { ", " };
+                            merge(inlines, vec![DocInline::Text(gap.to_owned())]);
+                        }
+                        first = false;
                         collect_item(item, inlines);
                     }
                 }
@@ -3364,6 +3372,23 @@ pub fn split_line_fragment(url: &str) -> (String, u32) {
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn nested_items_of_an_answer_read_as_one_line_with_commas() {
+        let blocks = parse(
+            " *  **Author:**
+    
+     *  Juergen Hoeller
+     *  Ken Krebs
+     *  Arjen Poutsma
+",
+        );
+        let text = display_text(&blocks, None);
+        assert!(
+            text.contains("Author: Juergen Hoeller, Ken Krebs, Arjen Poutsma"),
+            "{text:?}"
+        );
+    }
 
     use super::{
         DocAlign, DocBlock, DocInline, HoverPlace, breaks_after, display_text, heading_size, parse,

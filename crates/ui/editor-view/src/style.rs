@@ -73,6 +73,9 @@ pub struct EditorStyle {
     pub font_family: SharedString,
     pub font_size: f32,
     pub line_height: f32,
+    /// The line spacing of Settings. The editor draws its lines at the scale of its window
+    /// from it, and `line_height` follows.
+    pub line_spacing: f32,
 }
 
 /// How a semantic token is drawn: its colour and the marks the modifiers add.
@@ -81,6 +84,44 @@ pub struct SemanticLook {
     pub color: Hsla,
     pub italic: bool,
     pub strikethrough: bool,
+}
+
+/// The height of a line of the editor as a share of the font size at line spacing 1: the
+/// ascent plus the descent of JetBrains Mono, 1.02 and 0.30 of the em. The line spacing of
+/// Settings multiplies it, as the IDE does with its default font.
+pub const LINE_HEIGHT_RATIO: f32 = 1.32;
+
+/// The height of a line of the editor in logical pixels, for a font size in points and a
+/// line spacing of the settings.
+pub fn line_height_for(font_size: f32, line_spacing: f32) -> f32 {
+    (font_size * LINE_HEIGHT_RATIO * line_spacing).round()
+}
+
+/// The height of a line of the editor in logical pixels in a window of `scale_factor`. The
+/// height is a whole number of device pixels, taken at the scale rounded to a quarter as
+/// the IDE does: on a display of 115 DPI (a scale of 1.198) a line of 13 at spacing 1.2 is
+/// 26 device pixels, where the same line at 100% is 21 pixels.
+pub fn line_height_at(font_size: f32, line_spacing: f32, scale_factor: f32) -> f32 {
+    let quarter = quarter_scale(scale_factor);
+    (font_size * LINE_HEIGHT_RATIO * line_spacing * quarter).round() / scale_factor
+}
+
+/// The scale of a window rounded to a quarter, and at least a quarter: the scale the text
+/// and the rows of the editor are sized at.
+fn quarter_scale(scale_factor: f32) -> f32 {
+    ((scale_factor * 4.).round() / 4.).max(0.25)
+}
+
+/// The font size the text is shaped at in a window of `scale_factor`: the size at which the
+/// advance of a character of JetBrains Mono (0.6 of the em) is a whole number of device
+/// pixels, so that the columns of the editor land on pixels.
+///
+/// The advance is taken at the scale rounded to a quarter, as the IDE does: on a display
+/// of 115 DPI (a scale of 1.2) a font of 13 then has the 10 pixel columns it has at 125%,
+/// not the 9 pixel columns that make it look a size smaller.
+pub fn snapped_font_size(size: f32, scale_factor: f32) -> f32 {
+    let quarter = quarter_scale(scale_factor);
+    (size * 0.6 * quarter).round() / 0.6 / scale_factor
 }
 
 impl EditorStyle {
@@ -151,6 +192,7 @@ impl EditorStyle {
             font_family: MONO_FONT.into(),
             font_size: CODE_SIZE,
             line_height: CODE_LINE_HEIGHT,
+            line_spacing: 1.2,
         }
     }
 

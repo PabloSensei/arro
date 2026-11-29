@@ -276,6 +276,13 @@ fn a_crumb_lists_its_neighbours_and_the_typing_narrows_them(cx: &mut TestAppCont
     fs::write(root.join("src").join("Sample.txt"), SAMPLE).unwrap();
     let window = crate::window_tests_ui::open_test_window(cx, root.clone());
     cx.run_until_parked();
+    // The strip of breadcrumbs is off by default; this test reads it.
+    window
+        .update(cx, |workspace, window, cx| {
+            workspace.run_command(workspace::TOGGLE_BREADCRUMBS, window, cx)
+        })
+        .unwrap();
+    cx.run_until_parked();
     draw(cx, window);
     let sample = root.join("src").join("Sample.txt");
     open_path(cx, window, &sample);

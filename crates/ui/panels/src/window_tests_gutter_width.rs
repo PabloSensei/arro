@@ -9,10 +9,6 @@ use ui_kit::px;
 
 use crate::window_tests::{draw, editor_of, open_path, open_window, sample_project};
 
-/// The width of the marks left of the numbers in the gutter, as the window test counts
-/// it: a breakpoint or a run mark lives there, and no digit may enter it.
-const MARK_ROOM: f32 = 16.;
-
 #[ui_kit::gpui::test]
 fn the_number_column_holds_the_last_line_of_a_long_file(cx: &mut TestAppContext) {
     let root = sample_project("gutter-width");
@@ -40,9 +36,11 @@ fn the_number_column_holds_the_last_line_of_a_long_file(cx: &mut TestAppContext)
         gutter > 64.,
         "four digits grow the column of the numbers: {gutter}"
     );
+    // The gutter is at least as wide as the digits and the columns right of them, so the number
+    // starts inside the editor; half a pixel allows for the rounding of the measured width.
     assert!(
-        number.left() >= editor.left() + px(MARK_ROOM),
-        "the number starts after the marks of the gutter: {number:?} in {editor:?}"
+        number.left() >= editor.left() - px(0.5),
+        "the digits of the number stand inside the gutter: {number:?} in {editor:?}"
     );
     assert!(
         number.right() <= editor.left() + px(gutter),

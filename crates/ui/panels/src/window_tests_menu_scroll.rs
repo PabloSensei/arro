@@ -275,7 +275,14 @@ fn the_editor_menu_of_a_tall_window_keeps_its_place_and_does_not_scroll(cx: &mut
         "the menu stands where the click was"
     );
     let frame = frame_of(cx, window);
-    assert_eq!(frame.origin, position, "the frame starts at the click");
+    // The frame lands on a whole pixel; a click in the middle of a line of odd height is
+    // half a pixel off it.
+    assert!(
+        (frame.origin.x - position.x).abs() <= px(0.5)
+            && (frame.origin.y - position.y).abs() <= px(0.5),
+        "the frame starts at the click: {:?} for {position:?}",
+        frame.origin
+    );
     assert!(
         frame.bottom() <= px(TALL - SPACE_M),
         "the whole menu is in the window"

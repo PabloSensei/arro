@@ -345,15 +345,25 @@ pub(crate) fn active_path(cx: &TestAppContext, window: WindowHandle<Workspace>) 
         .unwrap()
 }
 
-/// The height of a line in the editor, as `editor_tab::style_of` computes it.
+/// The height of a line in the editor at the scale of its window, as the editor draws it.
 pub(crate) fn line_height(cx: &TestAppContext) -> f32 {
+    let scale = cx.update(|cx| {
+        let windows = cx.windows();
+        windows
+            .first()
+            .and_then(|window| window.update(cx, |_, window, _| window.scale_factor()).ok())
+            .unwrap_or(1.)
+    });
     cx.read(|cx| {
-        let style = editor_view::EditorStyle::from_theme(cx.global::<Theme>());
-        let ratio = style.line_height / style.font_size;
-        let size = cx
+        let settings = cx
             .try_global::<Settings>()
-            .map_or(13., |settings| settings.font_size);
-        (size * ratio).round()
+            .cloned()
+            .unwrap_or_else(Settings::default);
+        let size = settings.font_size.round().max(6.);
+        let spacing = settings
+            .line_spacing
+            .clamp(workspace::MIN_LINE_SPACING, workspace::MAX_LINE_SPACING);
+        editor_view::line_height_at(size, spacing, scale)
     })
 }
 
@@ -380,6 +390,54 @@ pub(crate) fn click<T: 'static>(
     cx.run_until_parked();
 }
 
+/// Clicks a button of a tool window header. The buttons of a header that shows only under the
+/// pointer are drawn once the pointer is over the window: the pointer goes over the header row
+/// first and the frame is drawn, then over the button, which is on screen by then, and the frame
+/// is drawn again. The press comes after that move, so it lands on a button the pointer has
+/// hovered: a click on a position the pointer has not reached in a frame does not register.
+pub(crate) fn click_header_button(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    row: &'static str,
+    button: &'static str,
+) {
+    for selector in [row, button] {
+        let bounds = bounds_of(cx, window, selector);
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+        cx.run_until_parked();
+        draw(cx, window);
+    }
+    click(cx, window, button);
+}
+
+/// Moves the pointer over the middle of a control and draws the frame that shows the hover. A
+/// header button that shows only under the pointer is not on screen before the pointer reaches
+/// its window, and hovering its own box does not reveal it: tests point at a visible element of
+/// the window, such as the header row, which is inside the group of the window.
+pub(crate) fn hover_control(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    name: &'static str,
+) {
+    let on_screen = {
+        let mut visual = VisualTestContext::from_window(window.into(), cx);
+        visual.debug_bounds(name)
+    };
+    let at = match on_screen {
+        Some(bounds) => bounds.center(),
+        None => ui_kit::test_bounds()
+            .into_iter()
+            .find(|(control, _)| control == name)
+            .map(|(_, bounds)| bounds.bounds.center())
+            .unwrap_or_else(|| panic!("no control {name} in the frame")),
+    };
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_mouse_move(at, None, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx, window);
+}
+
 /// Runs code with the window but without the borrow of the root view, as a popup callback
 /// does after the window is free again.
 pub(crate) fn with_window<T: 'static>(
@@ -392,12 +450,36 @@ pub(crate) fn with_window<T: 'static>(
     cx.run_until_parked();
 }
 
-/// Clicks the gutter of the editor `pane` at a buffer line counted from zero.
+/// Clicks the number area of the gutter of the editor `pane` at a buffer line counted from
+/// zero: left of the icon column, a click there toggles the breakpoint of the line.
 pub(crate) fn click_gutter(
     cx: &mut TestAppContext,
     window: WindowHandle<Workspace>,
     pane: usize,
     line: usize,
+) {
+    click_gutter_column(cx, window, pane, line, 6.);
+}
+
+/// Clicks the icon column of the gutter of the editor `pane` at a buffer line counted from
+/// zero, where a badge or a run mark stands. In the 64 pixel gutter of a short file the column
+/// stands 22 to 38 pixels left of the right edge, so its middle is 34 pixels from the left edge.
+pub(crate) fn click_icon_column(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    pane: usize,
+    line: usize,
+) {
+    click_gutter_column(cx, window, pane, line, 34.);
+}
+
+/// Clicks `offset` pixels right of the left edge of the editor `pane`, on the row of `line`.
+fn click_gutter_column(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    pane: usize,
+    line: usize,
+    offset: f32,
 ) {
     let height = line_height(cx);
     let selector = if pane == 0 {
@@ -406,9 +488,7 @@ pub(crate) fn click_gutter(
         "editor-body-1"
     };
     let bounds = bounds_of(cx, window, selector);
-    // The icon column of the gutter: a badge or a run mark owns its own small square,
-    // and everything right of it belongs to the number and the breakpoint.
-    let x = bounds.left() + px(6.);
+    let x = bounds.left() + px(offset);
     let y = bounds.top() + px(height * line as f32 + height / 2.);
     let mut visual = VisualTestContext::from_window(window.into(), cx);
     visual.simulate_click(point(x, y), Modifiers::default());
@@ -1257,7 +1337,9 @@ fn problems_and_usages_start_empty_and_open_a_place(cx: &mut TestAppContext) {
 }
 
 #[ui_kit::gpui::test]
-fn the_start_screen_shows_recent_projects_and_opens_the_new_project_mode(cx: &mut TestAppContext) {
+fn the_start_screen_shows_recent_projects_and_opens_the_new_project_window(
+    cx: &mut TestAppContext,
+) {
     let root = sample_project("start");
     let templates = vec![ProjectTemplate {
         label: "Plain",
@@ -1282,13 +1364,15 @@ fn the_start_screen_shows_recent_projects_and_opens_the_new_project_mode(cx: &mu
         "home"
     );
 
+    // New Project opens in a window of its own; the list of the welcome window stays.
     click(cx, screen, "start-new");
-    draw(cx, screen);
+    let dialog = crate::window_tests_start_welcome::dialog_window(cx, "new");
+    draw(cx, dialog);
     assert_eq!(
         screen
             .read_with(cx, |screen, _| screen.mode_name())
             .unwrap(),
-        "new"
+        "home"
     );
 }
 

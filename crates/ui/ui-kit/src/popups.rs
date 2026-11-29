@@ -61,6 +61,10 @@ pub struct MenuEntry {
     /// and not only the label of `shortcut`.
     pub keys: Option<SharedString>,
     pub icon: Option<&'static str>,
+    /// The icon keeps the colours of its file: the green triangle of Run, the green bug of
+    /// Debug and the coloured Coverage icon of IDEA. An icon of a monochrome set looks the
+    /// same either way.
+    pub colored_icon: bool,
     pub on_click: Option<MenuAction>,
     pub submenu: Vec<MenuEntry>,
     /// The command or action this row runs, for checks. It is not shown.
@@ -84,6 +88,7 @@ impl MenuEntry {
             shortcut: None,
             keys: None,
             icon: None,
+            colored_icon: false,
             on_click: Some(Rc::new(on_click)),
             submenu: Vec::new(),
             id: None,
@@ -125,6 +130,13 @@ impl MenuEntry {
         self
     }
 
+    /// Draws the icon with its own colours instead of the grey of a row, as the green
+    /// triangle of Run and the green bug of Debug are drawn in IDEA.
+    pub fn colored_icon(mut self) -> Self {
+        self.colored_icon = true;
+        self
+    }
+
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
         self.id = Some(id.into());
         self
@@ -160,6 +172,7 @@ impl MenuEntry {
             shortcut: None,
             keys: None,
             icon: None,
+            colored_icon: false,
             on_click: None,
             submenu: Vec::new(),
             id: None,
@@ -790,7 +803,13 @@ fn menu_level(
                                 format!("menu-icon-{}", parts.join("-"))
                             }
                         })
-                        .children(entry.icon.map(|name| icon(name, theme).grayscale(true))),
+                        .children(entry.icon.map(|name| {
+                            let image = icon(name, theme);
+                            match entry.colored_icon {
+                                true => image,
+                                false => image.grayscale(true),
+                            }
+                        })),
                 )
                 .child(entry.label.clone())
                 .children(entry.detail.clone().map(|detail| {
@@ -1254,6 +1273,17 @@ mod menu_tests {
         assert_eq!(
             at.y, SUBMENU_MARGIN,
             "it is no taller than the window and scrolls"
+        );
+    }
+
+    #[test]
+    fn a_colored_icon_keeps_the_colours_of_its_file() {
+        let plain = action("Run").icon("run/run");
+        assert!(!plain.colored_icon, "a row draws its icon grey by default");
+        let colored = action("Run").icon("run/run").colored_icon();
+        assert!(
+            colored.colored_icon,
+            "the green triangle of Run is drawn as the file paints it"
         );
     }
 

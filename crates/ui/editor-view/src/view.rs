@@ -39,7 +39,7 @@ use crate::semantic::{
     signature_segments,
 };
 use crate::state::{Conflict, EditorState, LoadError, SaveResult, Saved};
-use crate::style::EditorStyle;
+use crate::style::{EditorStyle, line_height_for};
 
 const BLINK: Duration = Duration::from_millis(530);
 /// The keys whose frame has not measured them yet are kept at most, so a view that is
@@ -1126,6 +1126,9 @@ pub struct EditorView {
     pub(crate) crumb_menu: Option<CrumbMenu>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_top: f32,
+    /// The height of a row in the last frame, zero before the first frame. The scroll is in
+    /// pixels, so a change of the height keeps the row on top by this ratio.
+    pub(crate) laid_line_height: f32,
     pub(crate) scroll_left: f32,
     /// The room that centres the text of Distraction Free Mode, in pixels.
     pub(crate) center_inset: f32,
@@ -1210,6 +1213,8 @@ pub struct EditorView {
     /// The text and the format of the last save of this view that reached the disk.
     last_saved: Option<(String, FileFormat)>,
     pending_caret: Option<(usize, usize)>,
+    /// A file from a template: a save takes the spaces of its empty lines away.
+    trim_blank_lines: bool,
     failed: Option<SharedString>,
     document: DocumentId,
     pub(crate) syntax: SyntaxService,
@@ -1764,6 +1769,7 @@ impl EditorView {
             crumb_menu: None,
             focus_handle: cx.focus_handle(),
             scroll_top: 0.,
+            laid_line_height: 0.,
             scroll_left: 0.,
             center_inset: 0.,
             gutter_width: GUTTER_WIDTH,
@@ -1808,6 +1814,7 @@ impl EditorView {
             save_again: false,
             last_saved: None,
             pending_caret: None,
+            trim_blank_lines: false,
             failed: None,
             document: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)),
             syntax: cx.default_global::<SyntaxThread>().0.clone(),
@@ -2268,6 +2275,33 @@ impl EditorView {
         )
     }
 
+    /// The bounds of the icon of the run mark of `line` in the last frame, for a test that
+    /// checks the icon stands right of the number. `None` when the line has no mark in sight.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_icon_bounds(&self, line: usize) -> Option<Bounds<Pixels>> {
+        self.layout
+            .as_ref()?
+            .run_icon_bounds(line, self.gutter_width)
+    }
+
+    /// The bounds of the mark over the number of `line` in the last frame, for a test that
+    /// checks the mark stands centred on the number. `None` when no mark takes the number.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn number_mark_bounds(&self, line: usize) -> Option<Bounds<Pixels>> {
+        self.layout.as_ref()?.number_mark_bounds(
+            line,
+            px(self.style.line_height),
+            self.gutter_width,
+        )
+    }
+
+    /// Whether a mark covers the number of `line` in the last frame, for a test that checks
+    /// the number is hidden under its mark.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn number_hidden(&self, line: usize) -> bool {
+        self.number_mark_bounds(line).is_some()
+    }
+
     /// The height of the panel of sticky lines as the last frame painted it.
     pub fn sticky_panel_height(&self) -> f32 {
         self.layout
@@ -2298,6 +2332,32 @@ impl EditorView {
         self.layout
             .as_ref()
             .map_or(&[], |layout| layout.inlays.as_slice())
+    }
+
+    /// The fold markers of the last frame: the display row of each, and whether its block
+    /// is collapsed. A test reads them; nothing else does.
+    pub fn fold_markers(&self) -> Vec<(usize, bool)> {
+        self.layout
+            .as_ref()
+            .map_or_else(Vec::new, |layout| layout.fold_markers())
+    }
+
+    /// The columns of the indent guides of the last frame, by display row. A test reads
+    /// them; nothing else does.
+    pub fn indent_guide_columns(&self) -> Vec<(usize, Vec<usize>)> {
+        let columns = self.indent_columns();
+        self.layout
+            .as_ref()
+            .map_or_else(Vec::new, |layout| layout.indent_guides(columns))
+    }
+
+    /// The indent guide of the caret block, which the last frame draws in its own colour: its
+    /// column and the display rows it runs through. A test reads it; nothing else does.
+    pub fn active_indent_guide(&self) -> Option<(usize, Vec<usize>)> {
+        let columns = self.indent_columns();
+        self.layout
+            .as_ref()
+            .and_then(|layout| layout.active_indent_guide(columns))
     }
 
     /// The values of the stopped frame, by buffer line. A test reads them; the paint
@@ -2703,6 +2763,7 @@ impl EditorView {
                 self.state = Some(state);
                 if let Some(state) = &mut self.state {
                     state.set_save_options(self.options.save);
+                    state.set_trim_blank_lines(self.trim_blank_lines);
                     state.apply_indent_defaults(
                         self.options.use_tabs,
                         self.options.indent_size,
@@ -2805,6 +2866,13 @@ impl EditorView {
     pub fn caret(&self) -> (usize, usize) {
         let waiting = self.pending_caret.unwrap_or((0, 0));
         self.state.as_ref().map_or(waiting, EditorState::caret)
+    }
+
+    /// The line and the column, from zero, of a buffer offset; zero while the file is read.
+    pub fn position_of(&self, offset: usize) -> (usize, usize) {
+        self.state
+            .as_ref()
+            .map_or((0, 0), |state| state.position_of(offset))
     }
 
     /// The text of a line from zero, without its line break.
@@ -3005,6 +3073,16 @@ impl EditorView {
         }
     }
 
+    /// A file made from a template keeps the indentation of the line the caret waits on,
+    /// so the user starts on the indent. A save leaves no line of spaces behind for the
+    /// lines the user never typed into.
+    pub fn trim_blank_lines_on_save(&mut self) {
+        self.trim_blank_lines = true;
+        if let Some(state) = &mut self.state {
+            state.set_trim_blank_lines(true);
+        }
+    }
+
     /// Characters in the primary selection.
     pub fn selected_chars(&self) -> usize {
         self.state.as_ref().map_or(0, EditorState::selected_chars)
@@ -3150,6 +3228,7 @@ impl EditorView {
             .unwrap_or(self.options.show_whitespace);
         if let Some(state) = &mut self.state {
             state.set_save_options(self.options.save);
+            state.set_trim_blank_lines(self.trim_blank_lines);
             if indent_changed {
                 state.apply_indent_defaults(
                     self.options.use_tabs,
@@ -3231,9 +3310,11 @@ impl EditorView {
 
     fn apply_zoom(&mut self) {
         let base = self.base_style.clone();
+        let font_size = (base.font_size * self.zoom).round().max(6.);
         self.style = EditorStyle {
-            font_size: (base.font_size * self.zoom).round().max(6.),
-            line_height: (base.line_height * self.zoom).round().max(10.),
+            font_size,
+            // The paint takes the height of the window's scale; this is the height at 100%.
+            line_height: line_height_for(font_size, base.line_spacing),
             ..base
         };
     }
@@ -3856,6 +3937,8 @@ impl EditorView {
         self.outline_generation += 1;
         if self.outline != items {
             self.outline = items;
+            // The status bar names the declarations around the caret, so it redraws with them.
+            cx.emit(EditorEvent::Moved);
             cx.notify();
         }
     }
@@ -5040,18 +5123,12 @@ impl EditorView {
             .is_some_and(|layout| gutter > 0. && position.x < layout.bounds.left() + px(gutter))
     }
 
-    /// Whether the left column of the gutter shows a mark of the line: a debug mark, a
-    /// run mark or a bookmark. The badge of a place or a handler gives way to it, so its
-    /// own click waits for a line without one.
-    pub(crate) fn debug_mark_on_line(&self, line: u32) -> bool {
-        self.function_breakpoints.contains(&line)
-            || self.field_watchpoints.contains(&line)
-            || self.breakpoints.contains(&line)
-            || self.run_marks.iter().any(|mark| mark.line == line)
-            || self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.bookmark_at_line(line as usize).is_some())
+    /// Whether the point is inside this editor. Mouse moves reach the editor from the whole
+    /// window, so a point outside it may still be left of the gutter line.
+    fn in_editor(&self, position: Point<Pixels>) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| layout.bounds.contains(&position))
     }
 
     /// Whether a right click at `position` belongs to the gutter or to the blame column,
@@ -5144,8 +5221,10 @@ impl EditorView {
     /// The hint of a badge of the gutter under the pointer: its text and where it stands.
     fn place_hint_at(&self, position: Point<Pixels>) -> Option<(String, Point<Pixels>)> {
         let layout = self.layout.as_ref()?;
-        let left = layout.bounds.left();
-        if !self.in_gutter(position) || position.x < left || position.x >= left + px(self.fold_x())
+        let icon_left = layout.bounds.left() + px(crate::element::icon_x(self.gutter_width));
+        if !self.in_gutter(position)
+            || position.x < icon_left
+            || position.x >= icon_left + px(crate::element::GUTTER_ICON)
         {
             return None;
         }
@@ -5160,7 +5239,8 @@ impl EditorView {
             .place_marks
             .iter()
             .find(|mark| mark.line as usize == shown.buffer_line)?;
-        if self.debug_mark_on_line(shown.buffer_line as u32) {
+        // The icon of a run or of a bookmark takes the icon column from the badge.
+        if shown.run.is_some() || shown.bookmark {
             return None;
         }
         Some((mark.hint.to_string(), point(position.x, shown.y)))
@@ -5416,61 +5496,59 @@ impl EditorView {
             .state
             .as_ref()
             .map(|state| state.store().offset_to_line(line.start_offset));
-        // A mark of the left column owns only its own icon; the number beside it still
-        // places a breakpoint, as it does on a line without a mark.
-        let over_mark_icon =
-            event.position.x - layout.bounds.left() < px(crate::element::GUTTER_MARK);
+        // The icon column holds one icon of the line: the icon of its run mark, else the icon of
+        // its bookmark, else the badge of a place, an action or a handler. A click on the icon
+        // does what the icon says; a click elsewhere in the gutter places a breakpoint.
+        let over_icon = {
+            let x = event.position.x - layout.bounds.left();
+            let icon_left = crate::element::icon_x(self.gutter_width);
+            x >= px(icon_left) && x < px(icon_left + crate::element::GUTTER_ICON)
+        };
         if self.options.gutter_icons
             && let Some(buffer_line) = run_line
             && !line.continuation
+            && over_icon
         {
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .place_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::PlaceMark(buffer_line as u32));
-                return;
-            }
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .action_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::ActionMark(buffer_line as u32));
-                return;
-            }
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .endpoint_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::EndpointMark(buffer_line as u32));
-                return;
-            }
-        }
-        if self.options.gutter_icons
-            && let Some(buffer_line) = run_line
-            && !line.continuation
-            && over_mark_icon
-            && self
+            if self
                 .run_marks
                 .iter()
                 .any(|mark| mark.line as usize == buffer_line)
-        {
-            let event = if event.modifiers.alt {
-                EditorEvent::DebugRunMark(buffer_line as u32)
-            } else {
-                EditorEvent::RunMark(buffer_line as u32)
-            };
-            cx.emit(event);
-            return;
+            {
+                let event = if event.modifiers.alt {
+                    EditorEvent::DebugRunMark(buffer_line as u32)
+                } else {
+                    EditorEvent::RunMark(buffer_line as u32)
+                };
+                cx.emit(event);
+                return;
+            }
+            // The icon of a bookmark keeps the column from the badges.
+            if !layout.rows[shown].bookmark {
+                if self
+                    .place_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::PlaceMark(buffer_line as u32));
+                    return;
+                }
+                if self
+                    .action_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::ActionMark(buffer_line as u32));
+                    return;
+                }
+                if self
+                    .endpoint_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::EndpointMark(buffer_line as u32));
+                    return;
+                }
+            }
         }
         if self.options.gutter_icons
             && let Some(buffer_line) = run_line
@@ -5712,7 +5790,7 @@ impl EditorView {
             cx.emit(EditorEvent::ChangeMarkHover(change_mark));
         }
 
-        let hovered = self.in_gutter(event.position);
+        let hovered = self.in_gutter(event.position) && self.in_editor(event.position);
         if hovered != self.gutter_hovered {
             self.gutter_hovered = hovered;
             cx.notify();

@@ -416,11 +416,18 @@ impl Render for BeansPanel {
         };
         let options = crate::tool_menu::options_menu(workspace, BEANS_TOOL, |_| Vec::new());
         let header = tool_header(
-            div().font_weight(FontWeight::MEDIUM).child("Beans"),
             div()
-                .text_color(theme.text_secondary)
-                .text_size(px(TEXT_SMALL))
-                .child(format!("{count}")),
+                .flex()
+                .items_center()
+                .gap(px(SPACE_S))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Beans"))
+                .child(
+                    div()
+                        .text_color(theme.text_secondary)
+                        .text_size(px(TEXT_SMALL))
+                        .child(format!("{count}")),
+                ),
+            div(),
             GROUP,
             "beans",
             options,

@@ -40,6 +40,14 @@ enum Target {
     Changed(Vec<TextSpan>),
 }
 
+/// What a run over the paths of the project tree does: format the whole file, with or
+/// without organizing its imports, or organize the imports alone.
+#[derive(Clone, Copy)]
+enum Work {
+    Format { optimize: bool },
+    Imports,
+}
+
 /// Ctrl+Alt+Shift+L: the dialog with the flags remembered from the last time.
 pub(crate) fn show_dialog(
     workspace: &mut Workspace,
@@ -707,7 +715,14 @@ impl PathsDialog {
         self.close(window, cx);
         self.workspace
             .update(cx, |workspace, cx| {
-                run_paths(workspace, paths, optimize, only_changed, window, cx)
+                run_paths(
+                    workspace,
+                    paths,
+                    Work::Format { optimize },
+                    only_changed,
+                    window,
+                    cx,
+                )
             })
             .ok();
     }
@@ -871,13 +886,41 @@ impl Render for PathsDialog {
     }
 }
 
-/// Formats every file under the selected paths that the language server can format, as
-/// one change of the window: one undo step and the snapshots of Local History that a
-/// refactoring of several files takes.
+/// Reformat Code of the project tree: the files under `paths` that the language server
+/// formats, without the dialog of Ctrl+Alt+L.
+pub(crate) fn reformat_paths(
+    workspace: &mut Workspace,
+    paths: Vec<PathBuf>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_paths(
+        workspace,
+        paths,
+        Work::Format { optimize: false },
+        false,
+        window,
+        cx,
+    );
+}
+
+/// Optimize Imports of the project tree: the imports of the files under `paths`.
+pub(crate) fn optimize_paths(
+    workspace: &mut Workspace,
+    paths: Vec<PathBuf>,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_paths(workspace, paths, Work::Imports, false, window, cx);
+}
+
+/// Formats or organizes the imports of every file under the selected paths that the
+/// language server reads, as one change of the window: one undo step and the snapshots of
+/// Local History that a refactoring of several files takes.
 fn run_paths(
     workspace: &mut Workspace,
     paths: Vec<PathBuf>,
-    optimize: bool,
+    work: Work,
     only_changed: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -889,12 +932,16 @@ fn run_paths(
         workspace.notify_warning("Reformat", "No language server for these files", cx);
         return;
     };
-    if support.format().is_none() {
-        workspace.notify_warning(
-            "Reformat",
-            "The language server cannot format these files",
-            cx,
-        );
+    let capable = match work {
+        Work::Format { .. } => support.format().is_some(),
+        Work::Imports => support.actions().is_some(),
+    };
+    if !capable {
+        let text = match work {
+            Work::Format { .. } => "The language server cannot format these files",
+            Work::Imports => "The language server cannot optimize the imports of these files",
+        };
+        workspace.notify_warning("Reformat", text, cx);
         return;
     }
     let changed = if only_changed {
@@ -920,23 +967,35 @@ fn run_paths(
         files.retain(|path| support.matches(path));
         let total = files.len();
         if total == 0 {
+            let text = match work {
+                Work::Format { .. } => "Nothing to reformat",
+                Work::Imports => "No imports to optimize",
+            };
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.set_status_progress(None, cx);
-                    workspace.notify_user("Reformat", "Nothing to reformat", cx);
+                    workspace.notify_user("Reformat", text, cx);
                 })
                 .ok();
             return;
         }
-        let format = support.format();
-        let actions = optimize.then(|| support.actions()).flatten();
+        let format = matches!(work, Work::Format { .. })
+            .then(|| support.format())
+            .flatten();
+        let actions = match work {
+            Work::Format { optimize } => optimize.then(|| support.actions()).flatten(),
+            Work::Imports => support.actions(),
+        };
         let server = support.server();
         let mut change = WorkspaceChange::default();
         for (done, path) in files.iter().enumerate() {
             if cancel.is_cancelled() {
                 break;
             }
-            let label = format!("Reformatting {} of {}", done + 1, total);
+            let label = match work {
+                Work::Format { .. } => format!("Reformatting {} of {}", done + 1, total),
+                Work::Imports => format!("Optimizing imports {} of {}", done + 1, total),
+            };
             workspace
                 .update(cx, |workspace, cx| {
                     workspace.set_status_progress(Some(progress(label, &cancel)), cx);
@@ -1039,14 +1098,39 @@ fn run_paths(
                 if cancelled {
                     workspace.notify_user("Reformat", "Reformat cancelled", cx);
                 } else if change.edits.is_empty() {
-                    workspace.notify_user("Reformat", "Nothing to reformat", cx);
+                    let text = match work {
+                        Work::Format { .. } => "Nothing to reformat",
+                        Work::Imports => "No imports to optimize",
+                    };
+                    workspace.notify_user("Reformat", text, cx);
                 } else {
+                    let files = change.edits.len();
                     crate::changes::apply(workspace, change, window, cx);
+                    // A run over a folder reports once, at its end, how many files it
+                    // changed; the status bar carried the progress while it ran.
+                    let (title, text) = match work {
+                        Work::Format { .. } => {
+                            ("Reformat", format!("Reformatted {}", files_word(files)))
+                        }
+                        Work::Imports => (
+                            "Optimize Imports",
+                            format!("Optimized imports in {}", files_word(files)),
+                        ),
+                    };
+                    workspace.notify_user(title, text, cx);
                 }
             })
             .ok();
     })
     .detach();
+}
+
+/// `1 file` or `N files`, for the report of a run over the paths.
+fn files_word(count: usize) -> String {
+    match count {
+        1 => "1 file".to_owned(),
+        count => format!("{count} files"),
+    }
 }
 
 /// Every file under the paths, without hidden folders and without following links.

@@ -119,6 +119,22 @@ impl Kind {
     }
 }
 
+/// Whether `path` is one of the ignored paths or lies in an ignored folder.
+fn covered_by(ignored: &HashSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|dir| ignored.contains(dir))
+}
+
+/// The colour of an ignored name, the `FILESTATUS_IGNORED` of the New UI colour schemes of
+/// IntelliJ IDEA: `D69A6B` in the dark scheme and `8C4F00` in the light one.
+fn ignored_hex(dark: bool) -> u32 {
+    if dark { 0xD69A6B } else { 0x8C4F00 }
+}
+
+/// The colour of an ignored name in the tree, see `ignored_hex`.
+pub(crate) fn ignored_color(theme: &Theme) -> Hsla {
+    ui_kit::gpui::rgb(ignored_hex(theme.dark)).into()
+}
+
 /// One root of the project: the repository itself, or a submodule with its own.
 #[derive(Clone)]
 struct GitRoot {
@@ -137,6 +153,8 @@ pub struct GitState {
     status: Status,
     kinds: HashMap<PathBuf, Kind>,
     folders: HashSet<PathBuf>,
+    /// The files and folders that git ignores, absolute: a folder covers the files in it.
+    ignored: HashSet<PathBuf>,
     /// The commit the parent records for a submodule and the one its working tree has.
     pointers: HashMap<String, (Option<String>, Option<String>)>,
     workspace: WeakEntity<Workspace>,
@@ -215,6 +233,8 @@ struct Refreshed {
     autostash: bool,
     merge_message: String,
     binary_conflicts: HashSet<String>,
+    /// The files and folders that git ignores, absolute: a folder covers the files in it.
+    ignored: HashSet<PathBuf>,
     /// The path of the file the active editor shows, for the branch of its root.
     active: Option<PathBuf>,
 }
@@ -227,6 +247,7 @@ impl GitState {
             status: Status::default(),
             kinds: HashMap::new(),
             folders: HashSet::new(),
+            ignored: HashSet::new(),
             pointers: HashMap::new(),
             workspace,
             refreshing: false,
@@ -459,6 +480,11 @@ impl GitState {
         }
     }
 
+    /// Whether git leaves the file or folder out, itself or through a folder above it.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        covered_by(&self.ignored, path)
+    }
+
     /// Absolute path of a file of the status.
     pub fn absolute(&self, relative: &str) -> Option<PathBuf> {
         Some(self.repo.as_ref()?.root().join(relative))
@@ -673,6 +699,14 @@ impl GitState {
                     .collect(),
                 Err(_) => HashSet::new(),
             };
+            // Read apart from the status, which lists every file of an untracked folder: the
+            // ignored folders come as one path each, so the tree can colour them as a whole.
+            let ignored: HashSet<PathBuf> = repo
+                .ignored_paths()
+                .unwrap_or_default()
+                .iter()
+                .map(|path| repo.root().join(path.trim_end_matches('/')))
+                .collect();
             Refreshed {
                 status,
                 roots: read,
@@ -683,6 +717,7 @@ impl GitState {
                 autostash,
                 merge_message,
                 binary_conflicts,
+                ignored,
                 active,
             }
         });
@@ -727,10 +762,15 @@ impl GitState {
             autostash,
             merge_message,
             binary_conflicts,
+            ignored,
             active,
         } = refreshed;
         let theme = *cx.global::<Theme>();
         self.binary_conflicts = binary_conflicts;
+        if self.ignored != ignored {
+            self.ignored = ignored;
+            cx.notify();
+        }
         self.roots = roots;
         self.pointers = pointers;
         match status {
@@ -2346,7 +2386,7 @@ impl GitState {
                     .update(cx, |this, cx| this.show_commit_window(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("toolwindows/commit"),
         );
         let update = me.clone();
         entries.push(
@@ -2355,7 +2395,7 @@ impl GitState {
                     .update(cx, |this, cx| this.update_project(position, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/refresh"),
         );
         let push = me.clone();
         entries.push(
@@ -2363,14 +2403,14 @@ impl GitState {
                 push.update(cx, |this, cx| this.show_push_window(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/upload"),
         );
         let pull = me.clone();
         entries.push(
             MenuEntry::new("Pull", move |_, cx| {
                 pull.update(cx, |this, cx| this.pull(cx)).ok();
             })
-            .icon("general/vcs"),
+            .icon("general/download"),
         );
         entries.push(MenuEntry::separator());
         let branches = me.clone();
@@ -2398,7 +2438,7 @@ impl GitState {
                     })
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/history"),
         );
         let rollback = me.clone();
         entries.push(
@@ -2407,7 +2447,7 @@ impl GitState {
                     .update(cx, |this, cx| this.show_commit_window(window, cx))
                     .ok();
             })
-            .icon("general/delete"),
+            .icon("general/rollback"),
         );
         let stash = me;
         entries.push(
@@ -2416,7 +2456,7 @@ impl GitState {
                     .update(cx, |this, cx| this.ask_stash_message(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/stash"),
         );
         self.workspace
             .update(cx, |workspace, cx| {
@@ -3358,6 +3398,25 @@ pub fn bind_actions(git: Entity<GitState>, window: AnyWindowHandle, cx: &mut App
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_folder_that_git_ignores_covers_the_files_in_it() {
+        let ignored = std::collections::HashSet::from([std::path::PathBuf::from("/project/notes")]);
+        assert!(super::covered_by(
+            &ignored,
+            std::path::Path::new("/project/notes/part/App.txt")
+        ));
+        assert!(!super::covered_by(
+            &ignored,
+            std::path::Path::new("/project/src/App.txt")
+        ));
+    }
+
+    #[test]
+    fn ignored_names_take_the_colour_of_the_new_ui_schemes() {
+        assert_eq!(super::ignored_hex(true), 0xD69A6B);
+        assert_eq!(super::ignored_hex(false), 0x8C4F00);
+    }
+
     #[cfg(windows)]
     use std::path::Path;
 

@@ -7,7 +7,7 @@ use crate::rebase;
 use crate::temp::{TempFolder, write_private};
 use crate::{
     BlobReader, Change, GitRunner, Hunk, RebasePlan, RebaseReport, SegmentKind, Status, line_hunks,
-    merge, parse_status,
+    merge, parse_ignored, parse_status,
 };
 
 const FIELD: char = '\u{1f}';
@@ -317,6 +317,22 @@ impl Repository {
             args.push("--ignored=traditional");
         }
         Ok(parse_status(&self.git.run(&self.root, args)?))
+    }
+
+    /// The files and folders that `.gitignore` leaves out, relative to the root with `/`. A
+    /// folder that is ignored as a whole is one path with its slash. This read is apart from
+    /// [`Repository::status`]: `--untracked-files=normal` lists an ignored folder once, while the
+    /// status with every untracked file would list each file of it.
+    pub fn ignored_paths(&self) -> io::Result<Vec<String>> {
+        let args = [
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--ignored=traditional",
+            "--untracked-files=normal",
+        ];
+        let output = self.git.run(&self.root, args)?;
+        Ok(parse_ignored(&output))
     }
 
     /// Starts a reader for [`Repository::file_diff`], one per thread that asks.

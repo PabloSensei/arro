@@ -10,7 +10,7 @@ use editor_view::{
 use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::{
-    BundleLayout, BundleTab, DOCUMENTATION_TOOL, EditorFactory, EditorStatus, EditorTab,
+    BundleLayout, BundleTab, CodeCrumb, DOCUMENTATION_TOOL, EditorFactory, EditorStatus, EditorTab,
     IndentChoice, PreviewLayout, PreviewTab, Settings, USAGES_TOOL, Workspace,
 };
 
@@ -37,7 +37,6 @@ impl Global for PendingSafeDelete {}
 pub(crate) fn style_of(cx: &App) -> EditorStyle {
     let mut style = EditorStyle::from_theme(cx.global::<Theme>());
     if let Some(settings) = cx.try_global::<Settings>() {
-        let ratio = style.line_height / style.font_size;
         let points = cx
             .try_global::<workspace::EditorAppearance>()
             .and_then(|appearance| appearance.presentation_font)
@@ -50,7 +49,10 @@ pub(crate) fn style_of(cx: &App) -> EditorStyle {
         let spacing = settings
             .line_spacing
             .clamp(workspace::MIN_LINE_SPACING, workspace::MAX_LINE_SPACING);
-        style.line_height = (font_size * ratio * spacing).round();
+        style.line_spacing = spacing;
+        // The height at 100%: the editor takes its height at the scale of its window in the
+        // first frame, where that scale is known. This function has no window.
+        style.line_height = editor_view::line_height_for(font_size, spacing);
     }
     style
 }
@@ -149,12 +151,26 @@ fn status_of(view: &EditorView) -> EditorStatus {
         indent_size,
         indent_editorconfig: from_editorconfig,
         dirty: view.is_dirty(),
+        // The status bar names the mode only while Insert replaces the character under the caret.
         insert: if view.overwrite() {
             "Overwrite".into()
         } else {
-            "Insert".into()
+            String::new()
         },
         read_only: view.is_read_only(),
+        crumbs: view
+            .enclosing()
+            .into_iter()
+            .map(|item| {
+                let (line, column) = view.position_of(item.name_range.start);
+                CodeCrumb {
+                    label: item.name.clone(),
+                    icon: outline::icon_of(item.kind),
+                    line,
+                    column,
+                }
+            })
+            .collect(),
     }
 }
 

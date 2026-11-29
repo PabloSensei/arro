@@ -118,7 +118,7 @@ fn a_click_opens_a_submenu_and_a_second_click_closes_it(cx: &mut TestAppContext)
     );
     assert_eq!(
         open_labels(cx, window).and_then(|labels| labels.first().cloned()),
-        Some("Open Folder...".to_string())
+        Some("New".to_string())
     );
 
     open_section(cx, window, 0);
@@ -202,7 +202,7 @@ fn alt_f_opens_the_file_submenu(cx: &mut TestAppContext) {
     );
     assert_eq!(
         open_labels(cx, window).and_then(|labels| labels.first().cloned()),
-        Some("Open Folder...".to_string())
+        Some("New".to_string())
     );
 }
 

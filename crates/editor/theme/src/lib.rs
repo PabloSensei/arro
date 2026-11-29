@@ -243,7 +243,7 @@ pub mod metrics {
     pub const STATUS_HEIGHT: f32 = 30.;
     /// The width of the docked tool window stripes on the left and on the right.
     pub const STRIPE_WIDTH: f32 = 40.;
-    pub const RIGHT_STRIPE_WIDTH: f32 = 38.;
+    pub const RIGHT_STRIPE_WIDTH: f32 = 40.;
 
     /// The spacing steps of the window chrome. Inside a group of buttons the step is
     /// `SPACE_XS`, between groups `SPACE_L`, and the window edge keeps `SPACE_M`.
@@ -259,8 +259,16 @@ pub mod metrics {
     pub const CONTROL_HEIGHT: f32 = 28.;
     /// The square of an icon button in the toolbar and in the tool window stripes.
     pub const ICON_BUTTON: f32 = 28.;
+    /// The square of a button of the tool window stripes, as IDEA New UI draws it.
+    pub const STRIPE_BUTTON: f32 = 40.;
     /// The size of an icon inside a toolbar or stripe button.
     pub const ICON: f32 = 16.;
+    /// The square of an icon button inside a field, and the icon it draws.
+    pub const FIELD_BUTTON: f32 = 20.;
+    pub const FIELD_BUTTON_ICON: f32 = 14.;
+    /// The size of an icon inside a button of the tool window stripes. The sets that have
+    /// a 20 px file draw it from that file, the others scale their single file.
+    pub const STRIPE_ICON: f32 = 20.;
     /// The corner radius of a toolbar control and of a stripe button.
     pub const CONTROL_RADIUS: f32 = 6.;
     /// The text of the status bar and the size of a dropdown arrow.

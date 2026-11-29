@@ -245,6 +245,12 @@ fn maven_selector(module: &str) -> &str {
     }
 }
 
+/// The `--tests` filter of Gradle for a package. Its `*` matches any part of the name, dots
+/// included, so the classes of the subpackages run with the package.
+fn gradle_package_pattern(package: &str) -> String {
+    format!("{package}.*")
+}
+
 fn surefire_pattern(selection: &TestSelection) -> Option<String> {
     if !selection.cases.is_empty() {
         let cases = selection.cases.iter();
@@ -256,7 +262,9 @@ fn surefire_pattern(selection: &TestSelection) -> Option<String> {
         );
     }
     if let Some(package) = &selection.package {
-        return Some(format!("{package}.*"));
+        // Surefire 3 matches a path of classes: `pkg.*` with dots matches no class, while
+        // `pkg/**/*` takes the classes of the package and of its subpackages.
+        return Some(format!("{}/**/*", package.replace('.', "/")));
     }
     let class = selection.class.as_ref()?;
     Some(match &selection.method {
@@ -368,7 +376,7 @@ impl Gradle {
             selection.cases.is_empty(),
             selection.class.is_none(),
         ) {
-            spec = spec.arg("--tests").arg(format!("{package}.*"));
+            spec = spec.arg("--tests").arg(gradle_package_pattern(package));
         }
         Ok((spec, None))
     }
@@ -577,8 +585,26 @@ mod tests {
 
         assert_eq!(
             surefire_pattern(&selection).as_deref(),
-            Some("demo.vet.*"),
-            "the package goes to the tool as a pattern"
+            Some("demo/vet/**/*"),
+            "the package goes to the tool as a path pattern, subpackages included"
+        );
+    }
+
+    #[test]
+    fn a_gradle_package_filter_takes_the_subpackages_too() {
+        assert_eq!(gradle_package_pattern("demo.vet"), "demo.vet.*");
+    }
+
+    #[test]
+    fn a_nested_package_goes_to_surefire_as_a_path() {
+        let selection = TestSelection {
+            package: Some("org.springframework.samples.petclinic.owner".into()),
+            ..TestSelection::default()
+        };
+
+        assert_eq!(
+            surefire_pattern(&selection).as_deref(),
+            Some("org/springframework/samples/petclinic/owner/**/*")
         );
     }
 }

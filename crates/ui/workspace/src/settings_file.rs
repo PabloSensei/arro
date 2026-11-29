@@ -13,11 +13,31 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use serde_json::{Map, Value};
 use ui_kit::*;
 
-use crate::settings::Settings;
+use crate::settings::{DEFAULT_LINE_SPACING, SETTINGS_FILE, Settings};
 use crate::window::Workspace;
 
 /// The action of the notifications that names the file.
 const OPEN_SETTINGS: &str = "Open settings.json";
+/// The line spacing of the file is the one of the current default; a file without this key
+/// was written before, when the default was 1.0, see `migrates_old_line_spacing`.
+const LINE_SPACING_REVISION_KEY: &str = "line_spacing_revision";
+const LINE_SPACING_REVISION: u32 = 2;
+/// The default line spacing before the revision above.
+const OLD_LINE_SPACING: f64 = 1.;
+/// The icon set of the file is the one of the current default; a file without this key was
+/// written when the default set was `arro`, see `migrates_old_icon_set`.
+const ICON_SET_REVISION_KEY: &str = "icon_set_revision";
+const ICON_SET_REVISION: u32 = 2;
+/// The default icon set before the revision above, and the default after it.
+const OLD_ICON_SET: &str = "arro";
+const ICON_SET: &str = "intellij";
+/// The breadcrumbs of the editor are off by default, and the path of the status bar names the
+/// declarations. A file without this revision was written when they were on, see
+/// `migrates_old_breadcrumbs`.
+const BREADCRUMBS_REVISION_KEY: &str = "breadcrumbs_revision";
+const BREADCRUMBS_REVISION: u32 = 1;
+/// The default of the breadcrumbs before the revision above.
+const OLD_SHOW_BREADCRUMBS: bool = true;
 
 /// A place where the settings file does not read: the line and what is wrong there.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -83,12 +103,49 @@ pub fn read(path: &Path, theme_chosen: bool) -> Reading {
         }
     };
     let names_sync = object.contains_key("theme_sync_with_os");
-    let (settings, warnings) = settings_of(&object, &text);
+    let migrates = migrates_old_line_spacing(&object);
+    let migrates_icons = migrates_old_icon_set(&object);
+    let migrates_breadcrumbs = migrates_old_breadcrumbs(&object);
+    let (mut settings, warnings) = settings_of(&object, &text);
+    if migrates {
+        settings.line_spacing = DEFAULT_LINE_SPACING;
+    }
+    if migrates_icons {
+        settings.icon_set = ICON_SET.to_owned();
+    }
+    if migrates_breadcrumbs {
+        settings.show_breadcrumbs = false;
+    }
     Reading {
         settings: keep_theme(settings, theme_chosen, names_sync),
         fault: None,
         warnings,
     }
+}
+
+/// Whether the file keeps the line spacing of the old default, 1.0, and has not yet been
+/// written by this version. Such a file takes the new default; the first write that names
+/// the revision keeps it there, see `write`. A file with the revision keeps a spacing of 1.0
+/// that the user chose.
+fn migrates_old_line_spacing(object: &Map<String, Value>) -> bool {
+    !object.contains_key(LINE_SPACING_REVISION_KEY)
+        && object.get("line_spacing").and_then(Value::as_f64) == Some(OLD_LINE_SPACING)
+}
+
+/// Whether the file keeps the icon set of the old default, `arro`, and has not yet been
+/// written by this version. Such a file takes the new default, the set of the IntelliJ New
+/// UI; a file with the revision keeps `arro` that the user chose.
+fn migrates_old_icon_set(object: &Map<String, Value>) -> bool {
+    !object.contains_key(ICON_SET_REVISION_KEY)
+        && object.get("icon_set").and_then(Value::as_str) == Some(OLD_ICON_SET)
+}
+
+/// Whether the file keeps the breadcrumbs of the old default, on, and has not yet been written
+/// by this version. Such a file takes the new default, off; a file with the revision keeps the
+/// breadcrumbs that the user chose, see `migrates_old_line_spacing` for the same rule.
+fn migrates_old_breadcrumbs(object: &Map<String, Value>) -> bool {
+    !object.contains_key(BREADCRUMBS_REVISION_KEY)
+        && object.get("show_breadcrumbs").and_then(Value::as_bool) == Some(OLD_SHOW_BREADCRUMBS)
 }
 
 /// A file written before Sync with OS existed keeps the theme of an installation that
@@ -182,13 +239,34 @@ pub fn changes(before: &Settings, after: &Settings) -> Vec<(String, Value)> {
 }
 
 /// The keys that a write names when the file does not have them yet, with the values of this
-/// process: the switch of Sync with OS. A file that names it is read as written by this
-/// version (see `read`). A file that has the key keeps its own value.
+/// process: the switch of Sync with OS and the revision of the line spacing. A file that names
+/// them is read as written by this version (see `read`). A file that has a key keeps its own
+/// value.
 pub fn named_keys(settings: &Settings) -> Vec<(String, Value)> {
-    vec![(
-        "theme_sync_with_os".to_owned(),
-        Value::Bool(settings.theme_sync_with_os),
-    )]
+    vec![
+        (
+            "theme_sync_with_os".to_owned(),
+            Value::Bool(settings.theme_sync_with_os),
+        ),
+        (
+            LINE_SPACING_REVISION_KEY.to_owned(),
+            Value::from(LINE_SPACING_REVISION),
+        ),
+        (
+            ICON_SET_REVISION_KEY.to_owned(),
+            Value::from(ICON_SET_REVISION),
+        ),
+        (
+            BREADCRUMBS_REVISION_KEY.to_owned(),
+            Value::from(BREADCRUMBS_REVISION),
+        ),
+    ]
+}
+
+/// A line spacing as the file writes it: the steps of Settings are hundredths, so the value
+/// is written as its decimal, not as the 64-bit form of the 32-bit float.
+fn spacing_value(spacing: f32) -> Value {
+    Value::from((f64::from(spacing) * 100.).round() / 100.)
 }
 
 /// Every key of `settings` with its value: what a save of the whole settings writes.
@@ -228,6 +306,21 @@ pub fn write(
     named: &[(String, Value)],
 ) -> Result<(), WriteError> {
     let mut object = read_object(path)?;
+    // The first write of a file from before the revision moves its old default spacing to the
+    // new one, as the read does; the revision written below keeps it from moving again. Other
+    // values of the file stay as they are, whichever window or editor wrote them last.
+    if migrates_old_line_spacing(&object) {
+        object.insert(
+            "line_spacing".to_owned(),
+            spacing_value(DEFAULT_LINE_SPACING),
+        );
+    }
+    if migrates_old_icon_set(&object) {
+        object.insert("icon_set".to_owned(), Value::from(ICON_SET));
+    }
+    if migrates_old_breadcrumbs(&object) {
+        object.insert("show_breadcrumbs".to_owned(), Value::Bool(false));
+    }
     for (key, value) in named {
         object.entry(key.clone()).or_insert_with(|| value.clone());
     }
@@ -237,6 +330,23 @@ pub fn write(
     let text = serde_json::to_string_pretty(&Value::Object(object))
         .map_err(|error| WriteError::Io(error.to_string()))?;
     write_text(path, &text).map_err(|error| WriteError::Io(format!("{}: {error}", path.display())))
+}
+
+/// Writes the keys that `after` changes from `before` into the settings file of
+/// `settings_dir`. The welcome screen has no window of a project to queue its writes through,
+/// so it writes the same keys to the same file itself. The write is not queued in the
+/// background: two quick changes would race for the file, and the older value could land last.
+pub fn save_settings_changes(
+    settings_dir: &Path,
+    before: &Settings,
+    after: &Settings,
+) -> Result<(), String> {
+    let changes = changes(before, after);
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let path = settings_dir.join(SETTINGS_FILE);
+    write(&path, &changes, &named_keys(after)).map_err(|error| error.to_string())
 }
 
 /// The keys of the file as it is now: none for a missing or empty file.
@@ -657,3 +767,15 @@ mod tests {
         assert!(Settings::load(&path).soft_wrap);
     }
 }
+
+#[cfg(test)]
+#[path = "settings_line_spacing_tests.rs"]
+mod line_spacing_tests;
+
+#[cfg(test)]
+#[path = "settings_icon_set_tests.rs"]
+mod icon_set_tests;
+
+#[cfg(test)]
+#[path = "settings_breadcrumbs_tests.rs"]
+mod breadcrumbs_tests;

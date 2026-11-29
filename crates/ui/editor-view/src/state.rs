@@ -204,6 +204,9 @@ pub struct EditorState {
     new_file: bool,
     /// The text as it was read or last saved, for the modified lines of a save.
     saved_text: String,
+    /// The file came from a template with the caret on an indented empty line: a save
+    /// leaves no line of spaces behind, whatever the trailing-whitespace setting says.
+    trim_blank_lines: bool,
     /// The save rules of the window; `.editorconfig` wins over them.
     save: SaveOptions,
     /// Alt+Shift+Insert: Shift+arrows take a rectangle of the text.
@@ -354,6 +357,7 @@ impl EditorState {
             indent,
             new_file: text.is_empty(),
             saved_text: text.to_owned(),
+            trim_blank_lines: false,
             save: SaveOptions::default(),
             column_mode: false,
             block: None,
@@ -395,6 +399,7 @@ impl EditorState {
             indent: self.indent.clone(),
             new_file: self.new_file,
             saved_text: self.saved_text.clone(),
+            trim_blank_lines: self.trim_blank_lines,
             save: self.save,
             column_mode: self.column_mode,
             block: None,
@@ -577,12 +582,12 @@ impl EditorState {
             Some(trim) => trim,
             None => self.save.trim_trailing != TrimTrailing::None,
         };
-        if trim {
+        if trim || self.trim_blank_lines {
             let modified: Vec<bool> = match (
                 self.properties.trim_trailing_whitespace,
                 self.save.trim_trailing,
             ) {
-                (None, TrimTrailing::Modified) => modified_lines(text, &self.saved_text),
+                (None, TrimTrailing::Modified) if trim => modified_lines(text, &self.saved_text),
                 _ => Vec::new(),
             };
             let mut start = 0;
@@ -591,7 +596,8 @@ impl EditorState {
                 let kept = start + line.trim_end_matches([' ', '\t']).len();
                 let has_caret = carets.iter().any(|caret| (start..=end).contains(caret));
                 let wanted = modified.get(index).copied().unwrap_or(true);
-                if kept < end && wanted && !has_caret {
+                let blank = self.trim_blank_lines && line.trim().is_empty();
+                if kept < end && (blank || (trim && wanted && !has_caret)) {
                     edits.push(Edit::new(kept..end, ""));
                 }
                 start = end + 1;
@@ -846,13 +852,17 @@ impl EditorState {
 
     /// Line and column of the primary caret, from zero. The column counts characters.
     pub fn caret(&self) -> (usize, usize) {
+        self.position_of(self.buffer.selections().primary().head)
+    }
+
+    /// The line and the column, in characters and from zero, of a buffer offset.
+    pub fn position_of(&self, offset: usize) -> (usize, usize) {
         let store = self.buffer.store();
-        let head = self.buffer.selections().primary().head;
-        let line = store.offset_to_line(head);
+        let line = store.offset_to_line(offset);
         (
             line,
             store
-                .slice(store.line_to_offset(line)..head)
+                .slice(store.line_to_offset(line)..offset)
                 .chars()
                 .count(),
         )
@@ -1369,6 +1379,12 @@ impl EditorState {
     /// The save rules of the window, where `.editorconfig` says nothing.
     pub fn set_save_options(&mut self, save: SaveOptions) {
         self.save = save;
+    }
+
+    /// A file made from a template keeps the indentation of the line the caret waits on.
+    /// A save takes the spaces of such an empty line away, as if the setting asked for it.
+    pub fn set_trim_blank_lines(&mut self, trim: bool) {
+        self.trim_blank_lines = trim;
     }
 
     /// The Code Style defaults of the window, for a file that neither `.editorconfig`
