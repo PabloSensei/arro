@@ -3121,6 +3121,7 @@ impl SettingsView {
             {
                 let choice = tool_choice(settings, spec.name);
                 let name = spec.name;
+                let description = spec.description.lines().next().unwrap_or_default();
                 let enabled = div()
                     .id(SharedString::from(format!(
                         "settings-mcp-tool-{name}-enabled"
@@ -3174,12 +3175,24 @@ impl SettingsView {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(name)
+                                .overflow_hidden()
+                                .child(div().truncate().child(name))
                                 .child(
+                                    // One line, as a table of IDEA keeps it: a description
+                                    // that wraps would run into the next row. The whole
+                                    // text is in the tooltip.
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "settings-mcp-tool-{name}-description"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("settings-mcp-tool-{name}-description")
+                                        })
+                                        .truncate()
                                         .text_size(px(TEXT_SMALL))
                                         .text_color(theme.text_secondary)
-                                        .child(spec.description.lines().next().unwrap_or_default()),
+                                        .tooltip(move |_, cx| tooltip(description, None, cx))
+                                        .child(description),
                                 ),
                         )
                         .child(div().w(px(80.)).child(enabled))
@@ -3967,7 +3980,9 @@ impl Render for SettingsView {
                         .mt(px(0.)),
                     )
                 })
-                .children(content),
+                // A row keeps its height: in a page taller than the window, the rows would
+                // shrink to their least height and run into each other instead of scrolling.
+                .children(content.into_iter().map(|row| row.flex_none())),
             &theme,
             window,
             cx,

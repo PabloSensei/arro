@@ -1463,16 +1463,19 @@ pub fn groups_above(page: SettingsPage) -> Vec<SettingsPage> {
     groups
 }
 
-/// The pages with a setting that matches `query`, in the order of the tree. A page that is only
-/// the group of a matching page is left out, so a search opens the page that holds the match.
+/// The pages with a setting that matches `query`, or whose own name matches it, in the order
+/// of the tree. A page that is only the group of a matching page is left out, so a search
+/// opens the page that holds the match. A page of its own content, as Inspections, has no
+/// settings in the catalog and is found by its name.
 pub fn matching_pages(query: &str) -> Vec<SettingsPage> {
     SettingsPage::ALL
         .iter()
         .copied()
         .filter(|page| {
-            SETTINGS
-                .iter()
-                .any(|setting| setting.page == *page && setting.matches(query))
+            words_in(page.title(), query)
+                || SETTINGS
+                    .iter()
+                    .any(|setting| setting.page == *page && setting.matches(query))
         })
         .collect()
 }
@@ -2301,6 +2304,15 @@ pub fn mcp_config(
 #[cfg(test)]
 mod tests {
     use super::{SettingKind, find, search, toggle, value};
+
+    #[test]
+    fn a_page_of_its_own_content_is_found_by_its_name() {
+        let pages = super::matching_pages("inspections");
+        assert!(
+            pages.contains(&super::SettingsPage::EditorInspections),
+            "{pages:?}"
+        );
+    }
     use workspace::Settings;
 
     #[test]

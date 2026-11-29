@@ -620,9 +620,22 @@ pub fn submenu_position(
     size: Size<Pixels>,
     viewport: Size<Pixels>,
 ) -> Point<Pixels> {
+    submenu_position_toward(row, size, viewport, false)
+}
+
+/// Like [`submenu_position`], for a submenu of a menu that itself opened to the left of
+/// its row: it goes on to the left while it fits there, so that it never lies over the
+/// menus it came from.
+pub fn submenu_position_toward(
+    row: Bounds<Pixels>,
+    size: Size<Pixels>,
+    viewport: Size<Pixels>,
+    leftward: bool,
+) -> Point<Pixels> {
+    let left = row.left() - size.width;
     let mut x = row.right();
-    if x + size.width + SUBMENU_MARGIN > viewport.width {
-        x = row.left() - size.width;
+    if (leftward && left >= SUBMENU_MARGIN) || x + size.width + SUBMENU_MARGIN > viewport.width {
+        x = left;
     }
     let max_x = (viewport.width - size.width - SUBMENU_MARGIN).max(SUBMENU_MARGIN);
     let x = x.clamp(SUBMENU_MARGIN, max_x);
@@ -874,8 +887,14 @@ fn menu_level(
                 cx,
             );
             let row_bounds = geometry.row(&path);
+            // This level opened to the left of the row of its parent: its own submenus
+            // go on to the left.
+            let leftward = match (row_bounds, geometry.row(parent_path)) {
+                (Some(row), Some(parent)) if !parent_path.is_empty() => row.left() < parent.left(),
+                _ => false,
+            };
             let position = match (row_bounds, size) {
-                (Some(row), Some(size)) => submenu_position(row, size, *viewport),
+                (Some(row), Some(size)) => submenu_position_toward(row, size, *viewport, leftward),
                 (Some(row), None) => point(row.right(), row.top()),
                 _ => point(px(0.), px(0.)),
             };
@@ -1105,7 +1124,7 @@ pub fn notification(
 mod menu_tests {
     use super::{
         MenuEntry, MenuGeometry, MenuState, SUBMENU_MARGIN, menu_max_height, menu_position,
-        submenu_position,
+        submenu_position, submenu_position_toward,
     };
     use crate::gpui::{Bounds, point, px, size};
 
@@ -1213,6 +1232,25 @@ mod menu_tests {
         let row = Bounds::new(point(px(10.), px(80.)), size(px(20.), px(26.)));
         let at = submenu_position(row, size(px(900.), px(100.)), size(px(800.), px(600.)));
         assert_eq!(at.x, SUBMENU_MARGIN);
+    }
+
+    #[test]
+    fn a_submenu_of_a_menu_that_opened_to_the_left_goes_on_to_the_left() {
+        let row = Bounds::new(point(px(300.), px(100.)), size(px(160.), px(24.)));
+        let at = submenu_position_toward(
+            row,
+            size(px(180.), px(200.)),
+            size(px(800.), px(600.)),
+            true,
+        );
+        assert_eq!(at.x, px(120.));
+        let at = submenu_position_toward(
+            row,
+            size(px(180.), px(200.)),
+            size(px(800.), px(600.)),
+            false,
+        );
+        assert_eq!(at.x, px(460.));
     }
 
     #[test]
