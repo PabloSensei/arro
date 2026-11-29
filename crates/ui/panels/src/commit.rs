@@ -16,7 +16,7 @@ use workspace::{COMMIT_TOOL, FileIcons, Settings, Workspace};
 
 use crate::change_tree::{self, FOLDER_ICON, MODULE_ICON, NodeKind, TreeNode};
 use crate::changelists::{Changelists, Grouping};
-use crate::diff_view::DiffView;
+use crate::diff_view::{DiffColours, DiffView, read_diff_colours};
 use crate::git::{CommitOutcome, GitState, Kind, relative_of, short_commit};
 use crate::inspect::ActiveInspect;
 use crate::project_state::project_key;
@@ -273,6 +273,37 @@ struct ShelfPreview {
     base: String,
     current: String,
     hunks: Vec<vcs::Hunk>,
+    /// The syntax colours of both texts, read in the background after the diff.
+    colours: DiffColours,
+}
+
+/// The preview of the Shelf tab or the one of the Stash tab.
+#[derive(Clone, Copy)]
+enum PreviewOf {
+    Shelf,
+    Stash,
+}
+
+/// The text and the colour of each piece of the lines of a preview, as the preview paints them.
+#[cfg(test)]
+fn preview_runs(preview: Option<&ShelfPreview>, cx: &App) -> Vec<(String, Hsla)> {
+    let Some(preview) = preview else {
+        return Vec::new();
+    };
+    let theme = *cx.global::<Theme>();
+    preview
+        .hunks
+        .iter()
+        .flat_map(|hunk| {
+            crate::diff_view::hunk_runs(
+                &preview.base,
+                &preview.current,
+                &preview.colours,
+                hunk,
+                &theme,
+            )
+        })
+        .collect()
 }
 
 /// How the ticks under a row add up.
@@ -861,6 +892,18 @@ impl CommitPanel {
             .map_or(0, |preview| preview.hunks.len())
     }
 
+    /// The text and the colour of each piece of the lines of the shelf preview, for tests.
+    #[cfg(test)]
+    pub fn shelf_preview_runs(&self, cx: &App) -> Vec<(String, Hsla)> {
+        preview_runs(self.shelf_preview.as_ref(), cx)
+    }
+
+    /// The text and the colour of each piece of the lines of the stash preview, for tests.
+    #[cfg(test)]
+    pub fn stash_preview_runs(&self, cx: &App) -> Vec<(String, Hsla)> {
+        preview_runs(self.stash_preview.as_ref(), cx)
+    }
+
     pub fn set_message(&mut self, text: &str, cx: &mut Context<Self>) {
         let text = text.to_string();
         self.change(cx, |draft| draft.message.text = text);
@@ -1216,6 +1259,7 @@ impl CommitPanel {
             return;
         };
         let absolute = self.root.join(&file);
+        let path = absolute.clone();
         let patch = shelf.patch.clone();
         let job = cx.background_executor().spawn(async move {
             let relative = relative_of(repo.root(), &absolute);
@@ -1231,7 +1275,9 @@ impl CommitPanel {
                     base: diff.base,
                     current: diff.current,
                     hunks: diff.hunks,
+                    colours: DiffColours::default(),
                 });
+                this.colour_preview(PreviewOf::Shelf, serial, &path, cx);
                 cx.notify();
             })
             .ok();
@@ -1362,6 +1408,7 @@ impl CommitPanel {
             self.stash_preview = None;
             return;
         };
+        let path = self.root.join(&file);
         let job = cx.background_executor().spawn(async move {
             let Ok(mut blobs) = repo.blobs() else {
                 return None;
@@ -1378,8 +1425,41 @@ impl CommitPanel {
                     base: diff.base,
                     current: diff.current,
                     hunks: diff.hunks,
+                    colours: DiffColours::default(),
                 });
+                this.colour_preview(PreviewOf::Stash, serial, &path, cx);
                 cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the syntax colours of both texts of the preview in the background, once for its
+    /// file. They reach the preview when they are read, and only while the serial the preview was
+    /// read with is still the current one: a file selected since keeps its own colours.
+    fn colour_preview(&self, which: PreviewOf, serial: u64, path: &Path, cx: &mut Context<Self>) {
+        let preview = match which {
+            PreviewOf::Shelf => self.shelf_preview.as_ref(),
+            PreviewOf::Stash => self.stash_preview.as_ref(),
+        };
+        let Some(preview) = preview.filter(|preview| !preview.hunks.is_empty()) else {
+            return;
+        };
+        let Some(task) = read_diff_colours(path, &preview.base, &preview.current, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let colours = task.await;
+            this.update(cx, |this, cx| {
+                let (current, slot) = match which {
+                    PreviewOf::Shelf => (this.preview_serial, &mut this.shelf_preview),
+                    PreviewOf::Stash => (this.stash_preview_serial, &mut this.stash_preview),
+                };
+                if let Some(preview) = slot.as_mut().filter(|_| current == serial) {
+                    preview.colours = colours;
+                    cx.notify();
+                }
             })
             .ok();
         })
@@ -3882,6 +3962,7 @@ impl CommitPanel {
                     let rows = crate::diff_view::code_hunk_lines(
                         &preview.base,
                         &preview.current,
+                        &preview.colours,
                         hunk,
                         theme,
                     );
@@ -4182,6 +4263,7 @@ impl CommitPanel {
                     let rows = crate::diff_view::code_hunk_lines(
                         &preview.base,
                         &preview.current,
+                        &preview.colours,
                         hunk,
                         theme,
                     );

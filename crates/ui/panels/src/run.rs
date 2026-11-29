@@ -7439,6 +7439,7 @@ fn run_tab(
         id: ElementId::Name(id.clone()),
         close_id: ElementId::Name(format!("{id}-close").into()),
         group: format!("{id}-group").into(),
+        tooltip: label.clone(),
         label,
         icon: "run/run",
         selected,

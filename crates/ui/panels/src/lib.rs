@@ -2707,3 +2707,9 @@ mod window_tests_editor_menu_idea;
 
 #[cfg(test)]
 mod window_tests_t0520;
+
+#[cfg(test)]
+mod window_tests_database_action_bar;
+
+#[cfg(test)]
+mod window_tests_t0522;

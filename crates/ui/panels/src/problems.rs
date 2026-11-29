@@ -204,26 +204,8 @@ impl ProblemsState {
             .iter()
             .map(|problem| item_in_file(path, problem))
             .collect();
-        let relative = path.strip_prefix(root).unwrap_or(path);
-        let name = relative.file_name().map_or_else(
-            || relative.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        );
-        let folder = relative
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .map(|parent| parent.display().to_string().replace('\\', "/"));
-        let hint = match folder {
-            Some(folder) => format!("{folder} ({})", items.len()),
-            None => items.len().to_string(),
-        };
         let mut rows = Vec::with_capacity(items.len() + 1);
-        rows.push(PanelRow::Group {
-            label: name,
-            depth: 0,
-            icon: icons.icon_for(path),
-            hint: Some(hint),
-        });
+        rows.push(file_group(root, path, items.len(), icons));
         rows.extend((0..items.len()).map(|index| PanelRow::Item {
             index,
             depth: 1,
@@ -237,13 +219,7 @@ impl ProblemsState {
         let mut items = Vec::new();
         let mut rows = Vec::new();
         for (path, problems) in &self.files {
-            let relative = path.strip_prefix(root).unwrap_or(path);
-            rows.push(PanelRow::Group {
-                label: relative.display().to_string().replace('\\', "/"),
-                depth: 0,
-                icon: icons.icon_for(path),
-                hint: None,
-            });
+            rows.push(file_group(root, path, problems.len(), icons));
             for problem in problems {
                 let index = items.len();
                 rows.push(PanelRow::Item {
@@ -251,7 +227,7 @@ impl ProblemsState {
                     depth: 1,
                     excluded: false,
                 });
-                items.push(item_of(root, path, problem));
+                items.push(item_in_file(path, problem));
             }
         }
         (items, rows)
@@ -282,6 +258,30 @@ fn same_path(left: &Path, right: &Path) -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// The row of a file over its problems: the name of the file, then its folder and the
+/// number of its problems in grey, as the Problems window of IDEA writes it.
+fn file_group(root: &Path, path: &Path, count: usize, icons: &FileIcons) -> PanelRow {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    let name = relative.file_name().map_or_else(
+        || relative.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let folder = relative
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.display().to_string().replace('\\', "/"));
+    let hint = match folder {
+        Some(folder) => format!("{folder} ({count})"),
+        None => count.to_string(),
+    };
+    PanelRow::Group {
+        label: name,
+        depth: 0,
+        icon: icons.icon_for(path),
+        hint: Some(hint),
     }
 }
 
@@ -811,5 +811,30 @@ mod tests {
         assert_eq!(items[1].hint, "B.txt:2");
         assert_eq!(items[1].icon, "status/error");
         assert_eq!(items[2].icon, "status/warning");
+    }
+
+    #[test]
+    fn project_errors_name_each_file_once_and_its_problems_by_line() {
+        let mut state = ProblemsState::default();
+        state.set_file(
+            PathBuf::from("/p/src/A.txt"),
+            vec![problem(2, 0, Severity::Error, "bad")],
+        );
+        let icons = workspace::FileIcons {
+            by_name: Vec::new(),
+            fallback: "fileTypes/text",
+        };
+        let (items, rows) = state.project_view(Path::new("/p"), &icons);
+        match &rows[0] {
+            crate::items::PanelRow::Group { label, hint, .. } => {
+                assert_eq!(label, "A.txt");
+                assert_eq!(hint.as_deref(), Some("src (1)"));
+            }
+            other => panic!("the first row is the file: {other:?}"),
+        }
+        assert_eq!(
+            items[0].hint, ":3",
+            "the path is not repeated under the file"
+        );
     }
 }

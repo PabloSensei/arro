@@ -15,6 +15,8 @@ pub struct TabStyle {
     pub group: SharedString,
     pub label: SharedString,
     pub icon: &'static str,
+    /// What the pointer says over the tab: the path of its file, as the window names it.
+    pub tooltip: SharedString,
     pub selected: bool,
     pub dirty: bool,
     /// The file of the tab is gone from disk while the tab keeps its text: the label shows in
@@ -35,6 +37,7 @@ pub fn tab(
         group,
         label,
         icon: icon_name,
+        tooltip: tab_tooltip,
         selected,
         dirty,
         deleted,
@@ -71,6 +74,8 @@ pub fn tab(
                 .hover(move |style| style.bg(hover))
         })
         .active(move |style| style.bg(pressed))
+        .tooltip(move |_, cx| tooltip(tab_tooltip.clone(), None, cx))
+        .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
         .child(icon(icon_name, theme))
         .child(
             div()

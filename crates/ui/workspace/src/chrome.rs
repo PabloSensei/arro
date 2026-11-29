@@ -4184,6 +4184,7 @@ impl Render for TabBarView {
                         item.pinned,
                         item.title.clone(),
                         item.icon,
+                        item.path.clone(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -4196,13 +4197,14 @@ impl Render for TabBarView {
         let pane = self.pane;
         let items = tabs
             .into_iter()
-            .map(|(index, dirty, deleted, pinned, title, icon)| {
+            .map(|(index, dirty, deleted, pinned, title, icon, path)| {
                 let id = tab_id(pane, index);
                 let style = TabStyle {
                     id: ("tab", id).into(),
                     close_id: ("tab-close", id).into(),
                     group: format!("tab-{id}").into(),
                     label: title.clone(),
+                    tooltip: path.display().to_string().into(),
                     icon,
                     selected: index == active,
                     dirty,

@@ -33,7 +33,7 @@ use tool_gateway::{
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
-use workspace::{DATABASE_TOOL, Settings, Stop, Workspace};
+use workspace::{DATABASE_TOOL, Settings, Stop, TabTitles, Workspace};
 
 use crate::database_data::DatabaseDataView;
 use crate::database_password;
@@ -738,6 +738,9 @@ pub struct DatabasePanel {
     manual: HashMap<SourceId, bool>,
     /// The source the user picked for a `.sql` script of the project, by path.
     file_sources: HashMap<PathBuf, SourceId>,
+    /// The editor of each open SQL file, for the row above it: the row shows the state of
+    /// this window and follows it without waiting for the file to be typed in again.
+    sql_views: HashMap<PathBuf, WeakEntity<EditorView>>,
     /// The statements that changed rows of each source since its last Commit or Rollback.
     pending: HashMap<SourceId, u32>,
     /// The transaction commands the helper has not answered yet.
@@ -875,6 +878,7 @@ impl DatabasePanel {
                 selected_cell: None,
                 manual: HashMap::new(),
                 file_sources: HashMap::new(),
+                sql_views: HashMap::new(),
                 pending: HashMap::new(),
                 transaction_ids: HashMap::new(),
                 question: None,
@@ -1577,6 +1581,7 @@ impl DatabasePanel {
         }) {
             view.update(cx, |view, cx| view.attach_support(cx));
         }
+        self.refresh_sql_bars(cx);
         cx.notify();
     }
 
@@ -2381,6 +2386,11 @@ impl DatabasePanel {
     }
 
     fn event(&mut self, source: SourceId, event: Event, cx: &mut Context<Self>) {
+        self.handle_event(source, event, cx);
+        self.refresh_sql_bars(cx);
+    }
+
+    fn handle_event(&mut self, source: SourceId, event: Event, cx: &mut Context<Self>) {
         if self.history_event(&source, event.clone(), cx) {
             return;
         }
@@ -2658,6 +2668,7 @@ impl DatabasePanel {
                 self.count_ids.insert(id, tab_id);
                 self.query_ids.insert(source, id);
                 self.mark_counting(tab_id, true, cx);
+                self.refresh_sql_bars(cx);
                 return;
             }
             // A scripted connection knows its answer: the window test reads the count.
@@ -3313,6 +3324,7 @@ impl DatabasePanel {
             });
         }
         self.run_next(cx);
+        self.refresh_sql_bars(cx);
     }
 
     /// Reads the schema again of every source whose console changed its structure, once the
@@ -3862,6 +3874,12 @@ impl DatabasePanel {
         let Some(path) = self.console_path(&source) else {
             return;
         };
+        self.execute_file(source, path, cx);
+    }
+
+    /// Runs the statement under the caret or the selection of a `.sql` file: the console
+    /// of a source or a script of the project, which the row above the text runs.
+    fn execute_file(&mut self, source: SourceId, path: PathBuf, cx: &mut Context<Self>) {
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
@@ -3869,24 +3887,37 @@ impl DatabasePanel {
             .read(cx)
             .view_of(&path)
             .and_then(|view| view.downcast::<EditorView>().ok());
-        let Some(view) = view else {
-            // No tab of the console is open: the file still holds the statements the
-            // button runs.
-            if let Ok(text) = std::fs::read_to_string(&path) {
-                self.run_sql(source, text, Some(self.console_rows(cx)), cx);
+        let text = match view {
+            Some(view) => {
+                let selection = view.read(cx).selected_text();
+                selection.or_else(|| {
+                    let caret = view.read(cx).caret().0;
+                    view.read(cx)
+                        .text()
+                        .and_then(|text| database::statement_at(&text, caret))
+                })
             }
-            return;
+            // No tab of the file is open: the file still holds the statements the button
+            // runs, and the first one is the one the caret would stand in.
+            None => std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| database::statement_at(&text, 0)),
         };
-        let selection = view.read(cx).selected_text();
-        let text = selection.or_else(|| {
-            let caret = view.read(cx).caret().0;
-            view.read(cx)
-                .text()
-                .and_then(|text| database::statement_at(&text, caret))
-        });
         if let Some(text) = text {
             self.run_sql(source, text, Some(self.console_rows(cx)), cx);
         }
+    }
+
+    /// Repaints the rows above the open SQL files: they show the mode, the schema and the
+    /// statement in flight of the very state this window changes.
+    fn refresh_sql_bars(&mut self, cx: &mut App) {
+        self.sql_views.retain(|_, view| {
+            let Some(view) = view.upgrade() else {
+                return false;
+            };
+            view.update(cx, |_, cx| cx.notify());
+            true
+        });
     }
 
     /// The rows a console statement reads at a time.
@@ -3916,6 +3947,7 @@ impl DatabasePanel {
                 commands.push(ScriptedCommand::Cancel);
             }
             self.finish_cancelled(&source, id, cx);
+            self.refresh_sql_bars(cx);
             return;
         }
         if let Some(session) = self.sessions.get(&source) {
@@ -3923,6 +3955,7 @@ impl DatabasePanel {
         }
         self.status = Some("Stopping the statement…".to_owned());
         cx.notify();
+        self.refresh_sql_bars(cx);
     }
 
     /// The answer of a stopped statement that has no helper, as a scripted connection.
@@ -4514,6 +4547,7 @@ impl DatabasePanel {
         if on {
             self.pending.remove(&source);
         }
+        self.refresh_sql_bars(cx);
         if let Some(scripted) = &self.scripted {
             if scripted.source != source {
                 return;
@@ -4566,6 +4600,7 @@ impl DatabasePanel {
             if let Some(action) = after {
                 self.perform(action, cx);
             }
+            self.refresh_sql_bars(cx);
             cx.notify();
             return;
         }
@@ -6100,9 +6135,43 @@ impl DatabasePanel {
                     panel.update(cx, |panel, cx| {
                         panel.default_schemas.insert(source.clone(), chosen.clone());
                         panel.sync_schema(&source, cx);
+                        panel.refresh_sql_bars(cx);
                         cx.notify();
                     });
                 })
+            })
+            .collect();
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, entries, cx)
+        });
+    }
+
+    /// The transaction mode of a console as a menu, as the Tx button above its text offers
+    /// it: Auto-commit runs each statement at once, Manual keeps it for Commit or Rollback.
+    fn transaction_menu(
+        &mut self,
+        source: SourceId,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        let manual = !self.auto_commit(&source);
+        let entries: Vec<MenuEntry> = [("Auto-commit", true), ("Manual", false)]
+            .into_iter()
+            .map(|(label, on)| {
+                let panel = panel.clone();
+                let id = source.clone();
+                let entry = MenuEntry::new(label, move |_, cx| {
+                    let _ = panel.update(cx, |panel, cx| panel.set_auto_commit(id.clone(), on, cx));
+                });
+                if on != manual {
+                    entry.icon("general/check")
+                } else {
+                    entry
+                }
             })
             .collect();
         let Some(workspace) = self.workspace.upgrade() else {
@@ -7269,9 +7338,29 @@ pub(crate) fn install(state_dir: PathBuf, cx: &mut App) {
                 .or_else(|| bar.as_ref().and_then(|bar| bar(path, window, cx)))
         },
     )));
+    let titles = cx.try_global::<TabTitles>().map(|titles| titles.0.clone());
+    let title_root = state_dir.clone();
+    cx.set_global(TabTitles(Rc::new(move |path: &Path, cx: &App| {
+        console_tab_title(&title_root, path, cx)
+            .or_else(|| titles.as_ref().and_then(|titles| titles(path, cx)))
+    })));
 }
 
-/// The row above a `.sql` script of the project: the source its statements run against.
+/// The name and the icon of the tab of a console: the source it belongs to, as DataGrip
+/// names the tab of a console, rather than `console.sql` of a folder of the state.
+fn console_tab_title(
+    state_dir: &Path,
+    path: &Path,
+    cx: &App,
+) -> Option<(&'static str, SharedString)> {
+    let source = database::source_of_console(state_dir, path)?;
+    let panel = cx.try_global::<ActiveDatabase>()?.0.clone();
+    let title = panel.read_with(cx, |panel, _| panel.source_title(&source));
+    Some(("toolwindows/database", title.into()))
+}
+
+/// The row above the text of a SQL console or a `.sql` script of the project: what runs
+/// its statements and how, as the toolbar of the Database window over its results.
 fn sql_file_bar(
     path: &Path,
     _window: &mut Window,
@@ -7281,43 +7370,207 @@ fn sql_file_bar(
         return None;
     }
     let root = cx.try_global::<DatabaseConsoleRoot>()?.0.clone();
-    if database::source_of_console(&root, path).is_some() {
-        return None;
-    }
+    let console_source = database::source_of_console(&root, path);
     let panel = cx.try_global::<ActiveDatabase>()?.0.clone();
+    // The row follows the window without a redraw of the file: the window keeps the
+    // editor of each SQL file and notifies it when the state the row shows changes.
+    let view = cx.entity().downgrade();
+    let bar_path = path.to_path_buf();
+    panel.update(cx, |panel, _| {
+        panel.sql_views.insert(bar_path, view);
+    });
     let theme = *cx.global::<Theme>();
-    let label = panel
-        .read_with(cx, |panel, _| {
-            panel
-                .file_sources
-                .get(path)
-                .and_then(|id| panel.sources.iter().find(|source| &source.id == id))
-                .map(|source| source.name.clone())
-        })
-        .unwrap_or_else(|| "No data source".to_owned());
     let target = path.to_path_buf();
-    let click = panel.clone();
-    let button = toolbar_dropdown("database-sql-source", None, label, &theme)
-        .debug_selector(|| "database-sql-source".to_owned())
-        .on_click(move |_, window, cx| {
-            let target = target.clone();
-            click.update(cx, |panel, cx| {
-                panel.show_sql_source_menu(target, window, cx)
-            });
+    let (source, source_label, running, manual, schemas, schema) =
+        panel.read_with(cx, |panel, _| {
+            let source = console_source
+                .clone()
+                .or_else(|| panel.file_sources.get(path).cloned());
+            let label = source
+                .as_ref()
+                .map_or_else(|| "No data source".to_owned(), |id| panel.source_title(id));
+            let running = source
+                .as_ref()
+                .is_some_and(|id| panel.query_ids.contains_key(id));
+            let manual = source.as_ref().is_some_and(|id| !panel.auto_commit(id));
+            let schemas = source
+                .as_ref()
+                .map(|id| panel.schemas_of(id))
+                .unwrap_or_default();
+            let schema = source.as_ref().and_then(|id| panel.default_schema(id));
+            (source, label, running, manual, schemas, schema)
         });
-    Some(
-        div()
-            .id("database-sql-file-bar")
-            .flex()
-            .items_center()
-            .gap(px(SPACE_S))
-            .h(px(CONTROL_HEIGHT))
-            .px(px(SPACE_S))
-            .border_b_1()
-            .border_color(theme.border)
-            .child(button)
-            .into_any_element(),
+    let mut bar = div()
+        .id("database-sql-file-bar")
+        .debug_selector(|| "database-sql-file-bar".to_owned())
+        .flex()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .h(px(CONTROL_HEIGHT))
+        .px(px(SPACE_S))
+        .border_b_1()
+        .border_color(theme.border);
+    let execute = icon_button(
+        "database-sql-execute",
+        "run/run",
+        "Execute",
+        Some("Ctrl+Enter".into()),
+        &theme,
     )
+    .debug_selector(|| "database-sql-execute".to_owned());
+    // Execute connects a source that is not connected yet, as Ctrl+Enter does, and opens
+    // the Database window where the result shows.
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let target = target.clone();
+            execute.on_click(move |_, window, cx: &mut App| {
+                let workspace = panel.read(cx).workspace.clone();
+                workspace
+                    .update(cx, |workspace, cx| {
+                        workspace.show_tool(DATABASE_TOOL, window, cx)
+                    })
+                    .ok();
+                panel.update(cx, |panel, cx| {
+                    panel.execute_file(source.clone(), target.clone(), cx)
+                });
+            })
+        }
+        None => execute.opacity(0.4),
+    });
+    // Stop keeps its place without a statement in flight, grey as in DataGrip, so the row
+    // does not move under the pointer when a statement starts.
+    let stop = icon_button(
+        "database-sql-stop",
+        "run/stop",
+        "Stop",
+        Some("Ctrl+F2".into()),
+        &theme,
+    )
+    .debug_selector(|| "database-sql-stop".to_owned());
+    bar = bar.child(match (&source, running) {
+        (Some(source), true) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            stop.on_click(move |_, _, cx: &mut App| {
+                panel.update(cx, |panel, cx| panel.stop_source(source.clone(), cx));
+            })
+        }
+        _ => stop.opacity(0.4),
+    });
+    bar = bar.child(bar_separator(&theme));
+    let mode = if manual { "Tx: Manual" } else { "Tx: Auto" };
+    let tx = toolbar_dropdown("database-sql-tx", None, mode, &theme)
+        .debug_selector(|| "database-sql-tx".to_owned());
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            tx.on_click(move |event: &ClickEvent, _, cx: &mut App| {
+                panel.update(cx, |panel, cx| {
+                    panel.transaction_menu(source.clone(), event.position(), cx)
+                });
+            })
+        }
+        None => tx.opacity(0.4),
+    });
+    if manual && let Some(source) = &source {
+        let commit_panel = panel.clone();
+        let commit_source = source.clone();
+        bar = bar.child(
+            small_button("database-sql-commit", "Commit", &theme)
+                .debug_selector(|| "database-sql-commit".to_owned())
+                .tooltip(|_, cx| tooltip("Commit the transaction", None, cx))
+                .on_click(move |_, _, cx: &mut App| {
+                    commit_panel.update(cx, |panel, cx| {
+                        panel.decide_transaction(commit_source.clone(), false, None, cx)
+                    });
+                }),
+        );
+        let rollback_panel = panel.clone();
+        let rollback_source = source.clone();
+        bar = bar.child(
+            small_button("database-sql-rollback", "Rollback", &theme)
+                .debug_selector(|| "database-sql-rollback".to_owned())
+                .tooltip(|_, cx| tooltip("Roll back the transaction", None, cx))
+                .on_click(move |_, _, cx: &mut App| {
+                    rollback_panel.update(cx, |panel, cx| {
+                        panel.decide_transaction(rollback_source.clone(), true, None, cx)
+                    });
+                }),
+        );
+    }
+    bar = bar.child(bar_separator(&theme));
+    let history = icon_button(
+        "database-sql-history",
+        "general/history",
+        "Browse Query History",
+        None,
+        &theme,
+    )
+    .debug_selector(|| "database-sql-history".to_owned());
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            history.on_click(move |event: &ClickEvent, _, cx: &mut App| {
+                panel.update(cx, |panel, cx| {
+                    panel.history_menu(source.clone(), event.position(), cx)
+                });
+            })
+        }
+        None => history.opacity(0.4),
+    });
+    bar = bar.child(div().flex_1());
+    // The right end names what the statements run against: a console follows its source,
+    // a script of the project picks one.
+    let is_console = console_source.is_some();
+    let source_button = toolbar_dropdown(
+        "database-sql-source",
+        Some(icon_sized("toolwindows/database", TEXT_SMALL, &theme).into_any_element()),
+        source_label,
+        &theme,
+    )
+    .debug_selector(|| "database-sql-source".to_owned());
+    bar = bar.child(if is_console {
+        source_button.cursor_default()
+    } else {
+        let panel = panel.clone();
+        let target = target.clone();
+        source_button.on_click(move |_, window, cx: &mut App| {
+            panel.update(cx, |panel, cx| {
+                panel.show_sql_source_menu(target.clone(), window, cx)
+            });
+        })
+    });
+    if !schemas.is_empty()
+        && let Some(source) = &source
+    {
+        let panel = panel.clone();
+        let source = source.clone();
+        let label = schema.unwrap_or_else(|| "default".to_owned());
+        bar = bar.child(
+            toolbar_dropdown("database-sql-schema", None, label, &theme)
+                .debug_selector(|| "database-sql-schema".to_owned())
+                .on_click(move |event: &ClickEvent, _, cx: &mut App| {
+                    panel.update(cx, |panel, cx| {
+                        panel.schema_menu(source.clone(), event.position(), cx)
+                    });
+                }),
+        );
+    }
+    Some(bar.into_any_element())
+}
+
+/// The thin line between the groups of the row above a SQL file.
+fn bar_separator(theme: &Theme) -> Div {
+    div()
+        .flex_none()
+        .w(px(1.))
+        .h(px(16.))
+        .mx(px(SPACE_XS))
+        .bg(theme.border)
 }
 
 /// Runs the selection or the statement at `line` of a `.sql` console or script. The

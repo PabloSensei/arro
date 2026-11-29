@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use editor_view::{
-    EditorEvent, EditorOptions, EditorStyle, EditorView, GutterKind, GutterMark, PaneDecor,
+    EditorEvent, EditorOptions, EditorStyle, EditorView, GutterKind, GutterMark, HighlightSpan,
+    PaneDecor,
 };
 use text_core::FileFormat;
 use ui_kit::metrics::*;
@@ -3643,29 +3644,116 @@ fn paint_connectors(bounds: Bounds<Pixels>, spans: &[(f32, f32, Hsla)], window: 
     }
 }
 
-/// A line of text with the ranges that differ painted over it.
-fn marked_text(text: &str, ranges: &[Range<usize>], color: Option<Hsla>, theme: &Theme) -> Div {
-    let mut row = div().flex().whitespace_nowrap().text_color(theme.text);
-    if ranges.is_empty() {
-        return row.child(text.to_owned());
+/// The syntax colour of a range of a line.
+#[derive(Clone)]
+pub(crate) struct ColouredRange {
+    pub(crate) range: Range<usize>,
+    pub(crate) colour: Hsla,
+}
+
+/// A piece of a line: its text, the colour of its syntax if it has one, and whether the mark
+/// of a changed word covers it.
+pub(crate) struct LinePiece {
+    pub(crate) text: String,
+    pub(crate) colour: Option<Hsla>,
+    pub(crate) marked: bool,
+}
+
+/// The pieces of a line, cut where a colour range or a changed word starts or ends, so that
+/// each piece has one colour and one mark. Ranges that do not fit the line are left out. The
+/// colour ranges are in order and do not overlap, as `coloured_ranges` makes them.
+pub(crate) fn line_pieces(
+    text: &str,
+    marks: &[Range<usize>],
+    colours: &[ColouredRange],
+) -> Vec<LinePiece> {
+    if text.is_empty() {
+        return vec![LinePiece {
+            text: String::new(),
+            colour: None,
+            marked: false,
+        }];
     }
-    let mut at = 0;
-    for range in ranges {
-        if range.start < at || range.end > text.len() || range.start >= range.end {
+    let marks: Vec<&Range<usize>> = marks
+        .iter()
+        .filter(|range| range.start < range.end && range.end <= text.len())
+        .collect();
+    let mut cuts = vec![0, text.len()];
+    for range in marks
+        .iter()
+        .copied()
+        .chain(colours.iter().map(|colour| &colour.range))
+    {
+        cuts.extend([range.start, range.end]);
+    }
+    cuts.retain(|&at| at <= text.len() && text.is_char_boundary(at));
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts.windows(2)
+        .filter_map(|pair| {
+            let (start, end) = (pair[0], pair[1]);
+            // The first colour range that ends after the piece starts is the only one
+            // that can hold it.
+            let colour = colours
+                .get(colours.partition_point(|colour| colour.range.end <= start))
+                .filter(|colour| colour.range.start <= start);
+            Some(LinePiece {
+                text: text.get(start..end)?.to_owned(),
+                colour: colour.map(|colour| colour.colour),
+                marked: marks
+                    .iter()
+                    .any(|range| range.start <= start && end <= range.end),
+            })
+        })
+        .collect()
+}
+
+/// The syntax spans that reach into a line, cut to the line and moved to the offsets of the
+/// line's text. The spans of a text are in order and do not overlap, as the highlighter gives
+/// them.
+fn coloured_ranges(
+    spans: &[HighlightSpan],
+    line: Range<usize>,
+    style: &EditorStyle,
+) -> Vec<ColouredRange> {
+    let first = spans.partition_point(|span| (span.end as usize) <= line.start);
+    spans[first..]
+        .iter()
+        .take_while(|span| (span.start as usize) < line.end)
+        .filter_map(|span| {
+            let start = (span.start as usize).max(line.start);
+            let end = (span.end as usize).min(line.end);
+            (start < end).then(|| ColouredRange {
+                range: start - line.start..end - line.start,
+                colour: style.color_of(span.kind),
+            })
+        })
+        .collect()
+}
+
+/// A line of text with the ranges that differ painted over it, in the syntax colours of the
+/// line. The mark of a changed word stays over the colour of its text.
+fn marked_text(
+    text: &str,
+    ranges: &[Range<usize>],
+    mark: Option<Hsla>,
+    colours: &[ColouredRange],
+    theme: &Theme,
+) -> Div {
+    let mut row = div().flex().whitespace_nowrap().text_color(theme.text);
+    for piece in line_pieces(text, ranges, colours) {
+        if piece.colour.is_none() && !piece.marked {
+            row = row.child(piece.text);
             continue;
-        }
-        if at < range.start {
-            row = row.child(text[at..range.start].to_owned());
         }
         row = row.child(
             div()
-                .when_some(color, |mark, color| mark.bg(color.opacity(0.4)))
-                .child(text[range.clone()].to_owned()),
+                .when_some(piece.colour, |this, colour| this.text_color(colour))
+                .when(piece.marked, |this| {
+                    this.when_some(mark, |this, mark| this.bg(mark.opacity(0.4)))
+                })
+                .child(piece.text),
         );
-        at = range.end;
-    }
-    if at < text.len() {
-        row = row.child(text[at..].to_owned());
     }
     row
 }
@@ -3687,13 +3775,15 @@ fn line(text: &str, sign: &'static str, tint: Option<Hsla>, theme: &Theme) -> Di
         .child(div().whitespace_nowrap().child(text.to_string()))
 }
 
-/// One line of the unified list with its number, its sign and the marks of the words that
-/// differ. Shared by the unified list and the preview of the Shelf tab.
+/// One line of the unified list with its number, its sign, the marks of the words that differ
+/// and the syntax colours of its text. Shared by the unified list and the previews of the Shelf
+/// and Stash tabs.
 fn unified_line(
     line: Option<&DiffLine>,
     sign: &'static str,
     kind: Option<Kind>,
     right: bool,
+    colours: &[ColouredRange],
     theme: &Theme,
 ) -> AnyElement {
     let Some(line) = line else {
@@ -3725,56 +3815,162 @@ fn unified_line(
                 .text_color(theme.text_secondary)
                 .child(sign),
         )
-        .child(marked_text(&line.text, &line.words, words, theme))
+        .child(marked_text(&line.text, &line.words, words, colours, theme))
         .into_any_element()
 }
 
-/// The lines of one hunk between `base` and `current` as the unified list of the Diff window
-/// draws them: the code font, the numbers of the lines and the signs, with a little context
-/// around. The preview of the Shelf tab is made of these rows.
-pub(crate) fn code_hunk_lines(base: &str, current: &str, hunk: &Hunk, theme: &Theme) -> Div {
-    let before: Vec<&str> = base.split('\n').collect();
-    let after: Vec<&str> = current.split('\n').collect();
+/// The syntax spans of the two texts of a diff: the base text colours the removed lines, the
+/// current text the others. Empty until they are read; the lines keep one colour meanwhile.
+#[derive(Clone, Default)]
+pub(crate) struct DiffColours {
+    pub(crate) base: Vec<HighlightSpan>,
+    pub(crate) current: Vec<HighlightSpan>,
+}
+
+/// Starts the syntax spans of both texts of a diff in the background, the way the editor of
+/// `path` colours them. `None` when the file has no grammar, and its lines keep one colour.
+pub(crate) fn read_diff_colours(
+    path: &Path,
+    base: &str,
+    current: &str,
+    cx: &mut App,
+) -> Option<Task<DiffColours>> {
+    let base_task = editor_view::highlight_text(path, base.to_owned(), cx)?;
+    let current_task = editor_view::highlight_text(path, current.to_owned(), cx)?;
+    Some(cx.background_executor().spawn(async move {
+        DiffColours {
+            base: base_task.await,
+            current: current_task.await,
+        }
+    }))
+}
+
+/// The lines of a text, each with the byte offset its first byte has in the text.
+fn numbered_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut at = 0;
+    text.split('\n')
+        .map(|line| {
+            let start = at;
+            at += line.len() + 1;
+            (start, line)
+        })
+        .collect()
+}
+
+/// One row of a hunk: the line, its sign and kind, and the syntax colours of its text.
+struct HunkRow {
+    line: DiffLine,
+    sign: &'static str,
+    kind: Option<Kind>,
+    right: bool,
+    colours: Vec<ColouredRange>,
+}
+
+/// The rows of one hunk between `base` and `current` with a little context around, in the order
+/// the preview draws them: the context before, the removed lines, the added lines and the context
+/// after. The removed lines take their colours from the base text, the others from the current.
+fn hunk_rows(
+    base: &str,
+    current: &str,
+    colours: &DiffColours,
+    hunk: &Hunk,
+    style: &EditorStyle,
+) -> Vec<HunkRow> {
+    let before = numbered_lines(base);
+    let after = numbered_lines(current);
     let clamp = |line: u32| (line as usize).min(after.len());
     let (start, end) = (clamp(hunk.after.start), clamp(hunk.after.end));
     let from = start.saturating_sub(CONTEXT_LINES);
     let to = (end + CONTEXT_LINES).min(after.len());
     let removed_from = (hunk.before.start as usize).min(before.len());
     let removed_to = (hunk.before.end as usize).min(before.len());
-    let line = |index: usize, text: &str, sign, kind, right| {
-        let row = DiffLine {
-            number: index + 1,
-            text: text.to_owned(),
-            words: Vec::new(),
-        };
-        unified_line(Some(&row), sign, kind, right, theme)
-    };
 
+    let mut rows = Vec::new();
+    let mut push = |lines: &[(usize, &str)],
+                    first: usize,
+                    spans: &[HighlightSpan],
+                    sign: &'static str,
+                    kind: Option<Kind>,
+                    right: bool| {
+        for (offset, &(at, text)) in lines.iter().enumerate() {
+            rows.push(HunkRow {
+                line: DiffLine {
+                    number: first + offset + 1,
+                    text: text.to_owned(),
+                    words: Vec::new(),
+                },
+                sign,
+                kind,
+                right,
+                colours: coloured_ranges(spans, at..at + text.len(), style),
+            });
+        }
+    };
+    let context_before = after.get(from..start).unwrap_or_default();
+    let removed = before.get(removed_from..removed_to).unwrap_or_default();
+    let added = after.get(start..end).unwrap_or_default();
+    let context_after = after.get(end..to).unwrap_or_default();
+    push(context_before, from, &colours.current, " ", None, true);
+    push(
+        removed,
+        removed_from,
+        &colours.base,
+        "-",
+        Some(Kind::Deleted),
+        false,
+    );
+    push(added, start, &colours.current, "+", Some(Kind::Added), true);
+    push(context_after, end, &colours.current, " ", None, true);
+    rows
+}
+
+/// The lines of one hunk between `base` and `current` as the unified list of the Diff window
+/// draws them: the code font, the numbers of the lines and the signs, with a little context
+/// around, and the syntax colours of the text. The previews of the Shelf and Stash tabs are made
+/// of these rows.
+pub(crate) fn code_hunk_lines(
+    base: &str,
+    current: &str,
+    colours: &DiffColours,
+    hunk: &Hunk,
+    theme: &Theme,
+) -> Div {
+    let style = EditorStyle::from_theme(theme);
     let mut rows = div()
         .flex()
         .flex_col()
         .font_family(MONO_FONT)
         .text_size(px(CODE_SIZE))
         .debug_selector(|| "diff-code-hunk".to_owned());
-    for (offset, text) in after[from..start].iter().copied().enumerate() {
-        rows = rows.child(line(from + offset, text, " ", None, true));
-    }
-    for (offset, text) in before[removed_from..removed_to].iter().copied().enumerate() {
-        rows = rows.child(line(
-            removed_from + offset,
-            text,
-            "-",
-            Some(Kind::Deleted),
-            false,
+    for row in hunk_rows(base, current, colours, hunk, &style) {
+        rows = rows.child(unified_line(
+            Some(&row.line),
+            row.sign,
+            row.kind,
+            row.right,
+            &row.colours,
+            theme,
         ));
     }
-    for (offset, text) in after[start..end].iter().copied().enumerate() {
-        rows = rows.child(line(start + offset, text, "+", Some(Kind::Added), true));
-    }
-    for (offset, text) in after[end..to].iter().copied().enumerate() {
-        rows = rows.child(line(end + offset, text, " ", None, true));
-    }
     rows
+}
+
+/// The text and the colour of each piece of the lines of a hunk, in the order the preview paints
+/// them. A piece without a syntax colour has the colour of the text. For tests.
+#[cfg(test)]
+pub(crate) fn hunk_runs(
+    base: &str,
+    current: &str,
+    colours: &DiffColours,
+    hunk: &Hunk,
+    theme: &Theme,
+) -> Vec<(String, Hsla)> {
+    let style = EditorStyle::from_theme(theme);
+    hunk_rows(base, current, colours, hunk, &style)
+        .iter()
+        .flat_map(|row| line_pieces(&row.line.text, &[], &row.colours))
+        .map(|piece| (piece.text, piece.colour.unwrap_or(theme.text)))
+        .collect()
 }
 
 /// The lines of one hunk between `base` and `current`, with a little context around:
@@ -3894,6 +4090,7 @@ impl Render for DiffView {
                                 "-",
                                 Some(Kind::Deleted),
                                 false,
+                                &[],
                                 &theme,
                             ));
                             rows.push(unified_line(
@@ -3901,6 +4098,7 @@ impl Render for DiffView {
                                 "+",
                                 Some(Kind::Added),
                                 true,
+                                &[],
                                 &theme,
                             ));
                         } else if row.kind.is_some() {
@@ -3910,6 +4108,7 @@ impl Render for DiffView {
                                     "-",
                                     Some(Kind::Deleted),
                                     false,
+                                    &[],
                                     &theme,
                                 ));
                             }
@@ -3918,6 +4117,7 @@ impl Render for DiffView {
                                 "+",
                                 Some(Kind::Added),
                                 true,
+                                &[],
                                 &theme,
                             ));
                         } else {
@@ -3926,6 +4126,7 @@ impl Render for DiffView {
                                 " ",
                                 None,
                                 true,
+                                &[],
                                 &theme,
                             ));
                         }

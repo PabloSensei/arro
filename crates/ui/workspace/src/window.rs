@@ -66,6 +66,16 @@ pub const FILE_NEW_COMMANDS: [&str; 5] = [
     NEW_PACKAGE_COMMAND,
 ];
 
+/// The title and the icon a tab of a file takes, when the application names it by
+/// something other than the name of the file, such as a console named after its source.
+pub type TabTitleBuilder = dyn Fn(&Path, &App) -> Option<(&'static str, SharedString)>;
+
+/// The name of a tab of a file, set by the application. The path of the tab stays the
+/// path of the file, so the tooltip and the status bar still name it in full.
+pub struct TabTitles(pub Rc<TabTitleBuilder>);
+
+impl Global for TabTitles {}
+
 /// A long task the status bar shows while it runs: what it does and, when it can stop,
 /// the callback of its Cancel button.
 #[derive(Clone)]
@@ -3317,13 +3327,25 @@ impl Workspace {
             .find_map(|(pane, item)| Some((pane, item.position(path)?)))
     }
 
-    fn tab_for(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Tab {
+    /// The title and the icon of the tab of a file: the name the application gives it, or
+    /// its file name and the icon of its type.
+    fn tab_label(&self, path: &Path, cx: &App) -> (SharedString, &'static str) {
+        if let Some(titles) = cx.try_global::<TabTitles>()
+            && let Some((icon, title)) = (titles.0)(path, cx)
+        {
+            return (title, icon);
+        }
         let title = path.file_name().unwrap_or_default().to_string_lossy();
+        (title.into_owned().into(), self.icons.icon_for(path))
+    }
+
+    fn tab_for(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Tab {
+        let (title, icon) = self.tab_label(&path, cx);
         let factory = self.editor_factory.as_ref();
         let factory = factory.expect("setup gives the workspace an editor factory");
         Tab {
-            title: title.into_owned().into(),
-            icon: self.icons.icon_for(&path),
+            title,
+            icon,
             editor: factory(path.clone(), window, cx),
             path,
             pinned: false,
@@ -3342,10 +3364,10 @@ impl Workspace {
         if let Some(found) = found
             && let Some(editor) = self.buffers.remove(&found)
         {
-            let title = path.file_name().unwrap_or_default().to_string_lossy();
+            let (title, icon) = self.tab_label(&path, cx);
             return Tab {
-                title: title.into_owned().into(),
-                icon: self.icons.icon_for(&path),
+                title,
+                icon,
                 editor,
                 path,
                 pinned: false,

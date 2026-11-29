@@ -83,7 +83,7 @@ pub use window::{
     SELECTION_HISTORY_TOOL, SERVICES_TOOL, STACK_TRACE_TOOL, STRUCTURE_TOOL, SelectIn,
     SelectInProject, ShowBranches, ShowCommit, ShowSearch, ShowSettings, SplitRight,
     StatusProgress, StepInto, StepOut, StepOver, Stop, TASKS_TOOL, TERMINAL_TOOL, TODO_TOOL,
-    TRUST_PROJECT_COMMAND, TYPE_HIERARCHY_TOOL, TabListener, ToggleAi, ToggleBookmarks,
+    TRUST_PROJECT_COMMAND, TYPE_HIERARCHY_TOOL, TabListener, TabTitles, ToggleAi, ToggleBookmarks,
     ToggleBreakpoint, ToggleCommit, ToggleDatabase, ToggleDebug, ToggleEndpoints, ToggleFullScreen,
     ToggleHttp, ToggleLog, ToggleProject, ToggleRun, ToggleServices, ToggleStructure,
     ToggleTerminal, ToggleTheme, ToggleUsages, USAGES_TOOL, UpdateProject, VcsQuickList,
