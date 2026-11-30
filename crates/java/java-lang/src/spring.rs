@@ -2798,6 +2798,7 @@ impl SpringConfigSupport {
         Some(CompletionList {
             entries,
             complete: true,
+            expression_type: None,
         })
     }
 
@@ -2842,6 +2843,7 @@ impl Provider<DocumentSpot, CompletionList> for SpringConfigSupport {
                 CompletionList {
                     entries,
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SOURCE,

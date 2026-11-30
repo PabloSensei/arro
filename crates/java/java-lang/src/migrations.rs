@@ -707,6 +707,7 @@ impl Provider<DocumentSpot, CompletionList> for MigrationFiles {
             CompletionList {
                 entries,
                 complete: true,
+                expression_type: None,
             },
             Confidence::Certain,
             SOURCE,

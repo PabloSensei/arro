@@ -21,6 +21,9 @@ claude-bridge = { path = "../../ai/claude-bridge" }
 container.workspace = true
 kube.workspace = true
 crossbeam-channel = "0.5"
+# The screenshots of a scenario, `shot:NAME`: the crate is in the tree through the image
+# decoding of the window already.
+png = "0.18"
 editor-view = { path = "../editor-view" }
 fs-watch = { path = "../../foundation/fs-watch" }
 futures-channel = "0.3"

@@ -90,12 +90,12 @@ fn the_summary_counts_every_kind_and_leaves_out_the_zero_parts(cx: &mut TestAppC
 }
 
 #[ui_kit::gpui::test]
-fn an_empty_list_says_no_problems(cx: &mut TestAppContext) {
+fn an_empty_list_is_titled_problems_without_counts(cx: &mut TestAppContext) {
     let (_root, window) = open_sample_window(cx, "problems-empty");
     show_tool(cx, window, PROBLEMS_TOOL);
     let problems = cx.update(|cx| cx.global::<ActiveProblems>().0.clone());
 
-    assert_eq!(title(cx, &problems), "No problems");
+    assert_eq!(title(cx, &problems), "Problems");
 }
 
 #[ui_kit::gpui::test]

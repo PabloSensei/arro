@@ -685,6 +685,8 @@ pub struct Workspace {
     pub(crate) root: PathBuf,
     pub(crate) name: SharedString,
     pub(crate) branch: Option<SharedString>,
+    /// The project is known to be outside any Git repository, see [`Workspace::set_no_repository`].
+    pub(crate) no_repository: bool,
     pub(crate) focus_handle: FocusHandle,
     /// The signal that editor events go through to the status bar and the tabs.
     pub(crate) chrome_signal: Entity<EditorChromeSignal>,
@@ -1149,6 +1151,7 @@ impl Workspace {
         let mut workspace = Self {
             name,
             branch: None,
+            no_repository: false,
             focus_handle,
             chrome_signal,
             status_view,
@@ -1896,6 +1899,23 @@ impl Workspace {
     /// The text of the branch in the status bar, for scripts and tests.
     pub fn branch_text(&self) -> Option<&str> {
         self.branch.as_deref()
+    }
+
+    /// Whether the project is outside any Git repository. Whoever looks for the repository
+    /// sets it: the VCS section of the main menu and the Commit window show what a project
+    /// without one can do. A project is taken for one with a repository until it is known
+    /// otherwise.
+    pub fn set_no_repository(&mut self, missing: bool, cx: &mut Context<Self>) {
+        if self.no_repository != missing {
+            self.no_repository = missing;
+            self.refresh_platform_menus(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the project is known to be outside any Git repository.
+    pub fn no_repository(&self) -> bool {
+        self.no_repository
     }
 
     /// The open editors with their paths, for panels that decorate them.

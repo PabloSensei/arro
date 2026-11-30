@@ -769,6 +769,7 @@ impl MessageBundles {
         Some(CompletionList {
             entries,
             complete: true,
+            expression_type: None,
         })
     }
 
@@ -2457,6 +2458,46 @@ impl JavaMessages {
         let offset = offset_in(&text, point);
         config_key_hint(&text, offset).then_some((text, offset))
     }
+
+    /// Passes a completion to `provider` and names the type of the expression its members
+    /// belong to, read from the text of the open document: the editor puts the members of
+    /// that type before the members of its supertypes. The text is read off the caller's
+    /// thread, at the same time as the server is asked.
+    fn forward_completion(
+        &self,
+        provider: Arc<dyn Provider<DocumentSpot, CompletionList>>,
+        query: DocumentSpot,
+        cancel: Cancel,
+        mut reply: Reply<CompletionList>,
+    ) {
+        let text = self.text_of(&query.uri);
+        let runtime = self.runtime.clone();
+        runtime.spawn(async move {
+            let (inner_reply, mut replies) = lang_api::channel::<CompletionList>();
+            provider.start(query.clone(), cancel.clone(), inner_reply);
+            let expression_type = match text {
+                Some(text) => {
+                    let offset = offset_in(&text, query.point);
+                    tokio::task::spawn_blocking(move || {
+                        crate::live_templates::receiver_type(&text, offset)
+                    })
+                    .await
+                    .ok()
+                    .flatten()
+                }
+                None => None,
+            };
+            while let Some(mut answer) = replies.next().await {
+                if cancel.is_cancelled() || reply.is_cancelled() {
+                    return;
+                }
+                if answer.value.expression_type.is_none() {
+                    answer.value.expression_type = expression_type.clone();
+                }
+                let _ = reply.send(answer);
+            }
+        });
+    }
 }
 
 /// Whether an annotation that names a configuration key is close to the offset.
@@ -2509,11 +2550,12 @@ impl Provider<DocumentSpot, CompletionList> for JavaMessages {
                 });
                 return;
             }
-            match &self.data_completion {
-                Some(provider) => provider.start(query, cancel, reply),
-                None => (self.inner.as_ref() as &dyn Provider<DocumentSpot, CompletionList>)
-                    .start(query, cancel, reply),
-            }
+            let provider: Arc<dyn Provider<DocumentSpot, CompletionList>> =
+                match &self.data_completion {
+                    Some(provider) => provider.clone(),
+                    None => self.inner.clone(),
+                };
+            self.forward_completion(provider, query, cancel, reply);
             return;
         };
         let messages = self.messages.clone();

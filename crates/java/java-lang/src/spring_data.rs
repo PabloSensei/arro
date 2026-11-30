@@ -1865,6 +1865,7 @@ impl Provider<DocumentSpot, CompletionList> for NativeCompletion {
                 CompletionList {
                     entries,
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SOURCE,
@@ -2507,6 +2508,7 @@ interface OwnerRepository extends BaseRepo<Owner, Integer> {
                 CompletionList {
                     entries: Vec::new(),
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SOURCE,

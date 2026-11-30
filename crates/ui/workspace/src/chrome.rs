@@ -626,7 +626,7 @@ const MENU_ICONS: &[(&str, &str)] = &[
     ("Cut", "general/cut"),
     ("Copy", "general/copy"),
     ("Paste", "general/paste"),
-    ("Paste from History...", "general/history"),
+    ("Paste History...", "general/history"),
     ("Delete", "general/delete"),
     ("Delete...", "general/delete"),
     ("Find Usages", "codeInsight/search"),
@@ -1837,8 +1837,38 @@ impl Workspace {
         crate::native_menu::menus(self.info().name, &sections)
     }
 
-    /// The sections of the main menu, in IDEA's order, with the rows the window can run.
+    /// The sections of the main menu, in IDEA's order, with the rows the window can run. A
+    /// project outside any Git repository has the VCS section in place of Git.
     pub fn main_menu(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        self.menu_sections(cx, self.no_repository)
+    }
+
+    /// The main menu with the Git section whatever the project is: the keymap and Find Action
+    /// list every row of it.
+    pub fn full_main_menu(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        self.menu_sections(cx, false)
+    }
+
+    /// The VCS section of a project outside any Git repository: the rows of IDEA's VCS menu
+    /// that make sense before there is one. The rows of the repository wait for it.
+    fn vcs_menu(&self, weak: &WeakEntity<Workspace>) -> MenuEntry {
+        let mut rows = vec![self.command_row(weak, "git.init", "Create Git Repository...")];
+        if self.commands().get("git.clone").is_some() {
+            rows.push(self.command_row(weak, "git.clone", "Get from Version Control..."));
+        }
+        rows.push(MenuEntry::separator());
+        rows.push(MenuEntry::submenu(
+            "Local History",
+            vec![
+                self.command_row(weak, "local_history.show", "Show History"),
+                self.command_row(weak, "local_history.show_project", "Show Project History"),
+                self.command_row(weak, "local_history.put_label", "Put Label..."),
+            ],
+        ));
+        MenuEntry::submenu("VCS", rows)
+    }
+
+    fn menu_sections(&self, cx: &mut Context<Self>, without_repository: bool) -> Vec<MenuEntry> {
         let weak = cx.weak_entity();
         let command = |id: &'static str, label: &'static str| self.command_row(&weak, id, label);
 
@@ -2004,30 +2034,20 @@ impl Workspace {
             ],
         );
 
-        let edit = MenuEntry::submenu(
-            "Edit",
+        let find = MenuEntry::submenu(
+            "Find",
             vec![
-                command(editor_keys::UNDO, "Undo"),
-                command(editor_keys::REDO, "Redo"),
-                MenuEntry::separator(),
-                command(editor_keys::CUT, "Cut"),
-                command(editor_keys::COPY, "Copy"),
-                command(editor_keys::PASTE, "Paste"),
-                command(editor_keys::PASTE_HISTORY, "Paste History..."),
-                command(editor_keys::DELETE, "Delete"),
-                MenuEntry::separator(),
                 command(editor_keys::FIND, "Find..."),
+                command(editor_keys::REPLACE, "Replace..."),
                 command(editor_keys::FIND_NEXT, "Find Next"),
                 command(editor_keys::FIND_PREVIOUS, "Find Previous"),
-                command(editor_keys::REPLACE, "Replace..."),
+                MenuEntry::separator(),
                 command(workspace_keys::FIND_IN_FILES, "Find in Files..."),
                 command(workspace_keys::REPLACE_IN_FILES, "Replace in Files..."),
+                MenuEntry::separator(),
                 command("workspace.search_structurally", "Search Structurally..."),
                 command("workspace.replace_structurally", "Replace Structurally..."),
                 MenuEntry::separator(),
-                command(editor_keys::SELECT_ALL, "Select All"),
-                command(editor_keys::EXTEND_SELECTION, "Extend Selection"),
-                command(editor_keys::SHRINK_SELECTION, "Shrink Selection"),
                 command(
                     editor_keys::SELECT_NEXT_OCCURRENCE,
                     "Add Selection for Next Occurrence",
@@ -2036,26 +2056,35 @@ impl Workspace {
                     editor_keys::SELECT_ALL_OCCURRENCES,
                     "Select All Occurrences",
                 ),
+            ],
+        );
+
+        let edit = MenuEntry::submenu(
+            "Edit",
+            vec![
+                command(editor_keys::UNDO, "Undo"),
+                command(editor_keys::REDO, "Redo"),
+                MenuEntry::separator(),
+                command(editor_keys::CUT, "Cut"),
+                command(editor_keys::COPY, "Copy"),
+                command(editor_keys::COPY_REFERENCE, "Copy Reference"),
+                command(editor_keys::PASTE, "Paste"),
+                command(editor_keys::PASTE_HISTORY, "Paste History..."),
+                command(editor_keys::DELETE, "Delete"),
+                MenuEntry::separator(),
+                find,
+                MenuEntry::separator(),
+                command(editor_keys::SELECT_ALL, "Select All"),
+                command(editor_keys::EXTEND_SELECTION, "Extend Selection"),
+                command(editor_keys::SHRINK_SELECTION, "Shrink Selection"),
                 command(editor_keys::COLUMN_MODE, "Column Selection Mode"),
                 MenuEntry::separator(),
-                command(editor_keys::DUPLICATE, "Duplicate Line"),
-                command(editor_keys::DELETE_LINE, "Delete Line"),
-                command(editor_keys::MOVE_LINE_UP, "Move Line Up"),
-                command(editor_keys::MOVE_LINE_DOWN, "Move Line Down"),
                 command(editor_keys::JOIN_LINES, "Join Lines"),
-                command(editor_keys::TOGGLE_COMMENT, "Comment Line"),
-                command(editor_keys::BLOCK_COMMENT, "Comment Block"),
-                command(editor_keys::COMPLETE_STATEMENT, "Complete Statement"),
-                MenuEntry::separator(),
-                command(editor_keys::REFORMAT, "Reformat Code"),
-                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
-                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
-                command(editor_keys::TOGGLE_CASE, "Toggle Case"),
+                command(editor_keys::DUPLICATE, "Duplicate Line or Selection"),
+                command(editor_keys::DELETE_LINE, "Delete Line"),
                 command(editor_keys::INDENT_SELECTION, "Indent Selection"),
-                command(editor_keys::UNINDENT, "Unindent Selection"),
-                MenuEntry::separator(),
-                command(editor_keys::SORT_LINES, "Sort Lines"),
-                command(editor_keys::REVERSE_LINES, "Reverse Lines"),
+                command(editor_keys::UNINDENT, "Unindent Line or Selection"),
+                command(editor_keys::TOGGLE_CASE, "Toggle Case"),
                 MenuEntry::submenu(
                     "Convert Indents",
                     vec![
@@ -2063,6 +2092,9 @@ impl Workspace {
                         command(editor_keys::CONVERT_INDENTS_TO_TABS, "To Tabs"),
                     ],
                 ),
+                command(editor_keys::SORT_LINES, "Sort Lines"),
+                command(editor_keys::REVERSE_LINES, "Reverse Lines"),
+                MenuEntry::separator(),
                 command("editor.toggle_read_only", "Toggle Read-Only Attribute"),
             ],
         );
@@ -2161,9 +2193,6 @@ impl Workspace {
                 command(editor_keys::GOTO_TYPE_DECLARATION, "Type Declaration"),
                 command(editor_keys::CALL_HIERARCHY, "Call Hierarchy"),
                 command(editor_keys::QUICK_DEFINITION, "Quick Definition"),
-                command(editor_keys::COPY_REFERENCE, "Copy Reference"),
-                command(editor_keys::OVERRIDE_METHODS, "Override Methods..."),
-                command(editor_keys::IMPLEMENT_METHODS, "Implement Methods..."),
                 command(editor_keys::METHOD_HIERARCHY, "Method Hierarchy"),
             ],
         );
@@ -2171,6 +2200,10 @@ impl Workspace {
         let code = MenuEntry::submenu(
             "Code",
             vec![
+                // As in IDEA, the Code menu starts with the members a class takes over.
+                command(editor_keys::OVERRIDE_METHODS, "Override Methods..."),
+                command(editor_keys::IMPLEMENT_METHODS, "Implement Methods..."),
+                MenuEntry::separator(),
                 command(editor_keys::SHOW_ACTIONS, "Show Context Actions"),
                 command(editor_keys::GENERATE, "Generate..."),
                 command(editor_keys::INSERT_TEMPLATE, "Insert Live Template..."),
@@ -2179,21 +2212,6 @@ impl Workspace {
                     "Code Completion",
                     vec![command(editor_keys::COMPLETE, "Basic")],
                 ),
-                MenuEntry::separator(),
-                command(editor_keys::TOGGLE_COMMENT, "Comment Line"),
-                command(editor_keys::BLOCK_COMMENT, "Comment Block"),
-                command(editor_keys::REFORMAT, "Reformat Code"),
-                command(workspace_keys::SHOW_REFORMAT_DIALOG, "Reformat File..."),
-                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
-                command(editor_keys::SORT_MEMBERS, "Sort Members"),
-                command(editor_keys::ADD_FINAL_MODIFIERS, "Add final Modifiers"),
-                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
-                MenuEntry::separator(),
-                command(workspace_keys::INSPECT_CODE, "Inspect Code..."),
-                command(workspace_keys::RUN_INSPECTION, "Run Inspection by Name..."),
-                command(workspace_keys::CODE_CLEANUP, "Code Cleanup..."),
-                MenuEntry::separator(),
-                command("workspace.analyze_stack_trace", "Analyze Stack Trace..."),
                 MenuEntry::separator(),
                 MenuEntry::submenu(
                     "Folding",
@@ -2204,6 +2222,30 @@ impl Workspace {
                         command(editor_keys::UNFOLD_ALL, "Unfold All"),
                     ],
                 ),
+                MenuEntry::separator(),
+                command(editor_keys::MOVE_STATEMENT_DOWN, "Move Statement Down"),
+                command(editor_keys::MOVE_STATEMENT_UP, "Move Statement Up"),
+                command(editor_keys::MOVE_LINE_DOWN, "Move Line Down"),
+                command(editor_keys::MOVE_LINE_UP, "Move Line Up"),
+                MenuEntry::separator(),
+                command(editor_keys::TOGGLE_COMMENT, "Comment with Line Comment"),
+                command(editor_keys::BLOCK_COMMENT, "Comment with Block Comment"),
+                MenuEntry::separator(),
+                command(editor_keys::REFORMAT, "Reformat Code"),
+                command(workspace_keys::SHOW_REFORMAT_DIALOG, "Reformat File..."),
+                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
+                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
+                command(editor_keys::SORT_MEMBERS, "Sort Members"),
+                command(editor_keys::ADD_FINAL_MODIFIERS, "Add final Modifiers"),
+                command(
+                    editor_keys::COMPLETE_STATEMENT,
+                    "Complete Current Statement",
+                ),
+                MenuEntry::separator(),
+                command(workspace_keys::INSPECT_CODE, "Inspect Code..."),
+                command(workspace_keys::RUN_INSPECTION, "Run Inspection by Name..."),
+                command(workspace_keys::CODE_CLEANUP, "Code Cleanup..."),
+                command("workspace.analyze_stack_trace", "Analyze Stack Trace..."),
             ],
         );
 
@@ -2280,15 +2322,21 @@ impl Workspace {
         let build = MenuEntry::submenu("Build", build_rows);
 
         let run_state = self.run_state(cx);
-        let profile_label = match run_state.selected {
-            Some(_) => format!("Profile '{}'", run_state.label()),
-            None => "Profile".to_owned(),
+        let named = |verb: &str| match run_state.selected {
+            Some(_) => format!("{verb} '{}'", run_state.label()),
+            None => verb.to_owned(),
         };
+        let profile_label = named("Profile");
+        // Stop and the steps of the debugger wait for something to stop or a paused
+        // session, as IDEA greys them out otherwise.
+        let debug_state = self.debug_state(cx);
+        let can_stop = run_state.running || debug_state.active;
+        let paused = debug_state.active && debug_state.stopped;
         let run = MenuEntry::submenu(
             "Run",
             vec![
-                self.action_row("Run", Run),
-                self.action_row("Debug", Debug),
+                self.action_row_named(named("Run"), Run),
+                self.action_row_named(named("Debug"), Debug),
                 self.action_row("Run with Coverage", RunWithCoverage),
                 self.action_row_named(profile_label, RunWithProfiler),
                 self.action_row("Run Tests with Coverage", RunTestsWithCoverage),
@@ -2299,15 +2347,17 @@ impl Workspace {
                 self.action_row("Rerun Tests", RerunTests),
                 command("window.rerun_failed_tests", "Rerun Failed Tests"),
                 MenuEntry::separator(),
-                self.action_row("Stop", Stop),
+                self.action_row("Stop", Stop).enabled(can_stop),
                 self.action_row("Stop Background Processes", StopBackgroundProcesses),
                 MenuEntry::separator(),
-                self.action_row("Step Over", StepOver),
-                self.action_row("Force Step Over", ForceStepOver),
-                self.action_row("Step Into", StepInto),
-                self.action_row("Step Out", StepOut),
-                self.action_row("Resume", Resume),
-                self.action_row("Evaluate Expression...", Evaluate),
+                self.action_row("Step Over", StepOver).enabled(paused),
+                self.action_row("Force Step Over", ForceStepOver)
+                    .enabled(paused),
+                self.action_row("Step Into", StepInto).enabled(paused),
+                self.action_row("Step Out", StepOut).enabled(paused),
+                self.action_row("Resume", Resume).enabled(paused),
+                self.action_row("Evaluate Expression...", Evaluate)
+                    .enabled(paused),
                 self.action_row("Toggle Breakpoint", ToggleBreakpoint),
                 self.action_row("Toggle Temporary Breakpoint", ToggleTemporaryLineBreakpoint),
                 self.action_row("View Breakpoints...", ViewBreakpoints),
@@ -2402,6 +2452,11 @@ impl Workspace {
                 command(workspace_keys::PREVIOUS_CHANGE, "Show Previous Change"),
             ],
         );
+        let git = if without_repository {
+            self.vcs_menu(&weak)
+        } else {
+            git
+        };
 
         let editor_tabs = MenuEntry::submenu(
             "Editor Tabs",
@@ -2615,6 +2670,10 @@ impl Workspace {
                 this.menu_bar_hovered(index, *entered, window, cx)
             }))
             .child(measure)
+            .child(script_spot(
+                cx.has_global::<ScriptSpots>(),
+                format!("menu-bar-{index}"),
+            ))
             .child(label)
     }
 
@@ -2809,7 +2868,12 @@ impl Workspace {
             }
             match key {
                 "left" => self.menu_bar_step(open, -1, window, cx),
-                "right" => self.menu_bar_step(open, 1, window, cx),
+                "right" => {
+                    if self.menu_row_opens_submenu() {
+                        return false;
+                    }
+                    self.menu_bar_step(open, 1, window, cx)
+                }
                 _ => return false,
             }
             return true;
@@ -2841,6 +2905,16 @@ impl Workspace {
 
     fn menu_at_top(&self) -> bool {
         matches!(&self.overlay, Some(Overlay::Menu { state, .. }) if state.open_path().is_empty())
+    }
+
+    /// The highlighted row of an open section opens a submenu of its own, so the Right
+    /// arrow opens it rather than moving to the next section of the bar.
+    fn menu_row_opens_submenu(&self) -> bool {
+        matches!(
+            &self.overlay,
+            Some(Overlay::Menu { entries, state, .. })
+                if state.current(entries).is_some_and(MenuEntry::has_submenu)
+        )
     }
 
     fn menu_bar_move(&mut self, delta: isize, cx: &mut Context<Self>) {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use dap_client::{
     Breakpoint, BreakpointSpec, Command, ConsoleLine, DataAccessType, DataBreakpointSpec,
     DebugService, DebugSessionToken, DebugState, Debugger, Frame, FunctionBreakpointSpec, Scope,
-    Snapshot, StepTarget, Thread, TypeRenderer, Variable,
+    Snapshot, StepTarget, Thread, TypeRenderer, ValueShape, Variable,
 };
 use runner::{Console, ConsoleEvent, RunPlan, Step, Stream};
 use serde::{Deserialize, Serialize};
@@ -2599,10 +2599,36 @@ impl DebugPanel {
         }
     }
 
+    /// The value a variable row shows: the text of a boxed value whose only child has no
+    /// name, which the adapter details in that child. The session puts the text in the row
+    /// of the values of a frame; a box inside an object gets it when the user opens it.
+    fn shown_value(&self, variable: &Variable, open: bool) -> String {
+        let details = open
+            .then(|| self.snapshot.variables.get(&variable.reference))
+            .flatten()
+            .and_then(|children| match children.as_slice() {
+                [child] if child.name.trim().is_empty() => Some(child.value.trim()),
+                _ => None,
+            });
+        match details {
+            // The text of the details repeats the identity of the box.
+            Some(details) if details.contains(variable.value.trim()) => details.to_owned(),
+            Some(details) => format!("{} {details}", variable.value.trim_end()),
+            None => variable.value.clone(),
+        }
+    }
+
     /// The value of a variable or a watch in the pieces the rows draw: its identity in
-    /// braces, and the label of the object when the user marked it.
-    fn value_pieces_of(&self, reference: i64, type_name: &str, value: &str) -> Vec<Piece> {
-        let mut pieces = debug_values::value_pieces(value, type_name, reference);
+    /// braces, the text of a boxed value after it, and the label of the object when the
+    /// user marked it.
+    fn value_pieces_of(
+        &self,
+        reference: i64,
+        type_name: &str,
+        value: &str,
+        shape: ValueShape,
+    ) -> Vec<Piece> {
+        let mut pieces = debug_values::value_pieces(value, type_name, reference, shape);
         if let Some(label) = self.label(reference, type_name) {
             pieces.push(Piece::new(format!(" ({label}_DebugLabel)"), Tone::Muted));
         }
@@ -2721,6 +2747,27 @@ impl DebugPanel {
             .iter()
             .find(|variable| variable.name == name)?;
         Some(self.display_value(variable.reference, &variable.type_name, &variable.value))
+    }
+
+    /// The pieces of the value of a variable as the tree draws them, for tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn variable_pieces_for_test(
+        &self,
+        reference: i64,
+        name: &str,
+    ) -> Option<Vec<Piece>> {
+        let variable = self
+            .snapshot
+            .variables
+            .get(&reference)?
+            .iter()
+            .find(|variable| variable.name == name)?;
+        Some(self.value_pieces_of(
+            variable.reference,
+            &variable.type_name,
+            &variable.value,
+            variable.shape,
+        ))
     }
 
     /// The label of an object, for tests.
@@ -5596,9 +5643,9 @@ impl DebugPanel {
             .ok();
     }
 
-    /// The state of the session for the right end of the toolbar. Nothing before the
-    /// first session: the empty body says it in place. A build before the program shows
-    /// its own state, and so does a build that failed.
+    /// The state of the session, which the toolbar no longer writes: the buttons and the
+    /// body of the Debugger tab show it, as IDEA does.
+    #[cfg(all(test, windows))]
     pub(crate) fn state_text(&self) -> Option<&str> {
         if self.build.is_some() {
             return Some("Building…");
@@ -6121,7 +6168,12 @@ impl DebugPanel {
                 ),
                 None => (
                     format!("{} = ", watch.expression),
-                    self.value_pieces_of(watch.reference, &watch.type_name, &watch.value),
+                    self.value_pieces_of(
+                        watch.reference,
+                        &watch.type_name,
+                        &watch.value,
+                        ValueShape::Plain,
+                    ),
                 ),
             };
             let expression = watch.expression.clone();
@@ -6692,6 +6744,11 @@ impl DebugPanel {
             return;
         };
         for variable in variables {
+            if variable.name.trim().is_empty() {
+                // The adapter details a boxed value in a child without a name; that text
+                // stands in the row of the value itself.
+                continue;
+            }
             self.push_variable(
                 variable,
                 Holder::Scope {
@@ -6728,7 +6785,8 @@ impl DebugPanel {
             "▸ "
         };
         let role = debug_values::role_of(&variable.name, &variable.hint, holder);
-        let pieces = self.value_pieces_of(reference, &variable.type_name, &variable.value);
+        let value = self.shown_value(variable, open);
+        let pieces = self.value_pieces_of(reference, &variable.type_name, &value, variable.shape);
         let lead = format!("{}{arrow}", indent(depth));
         let name = variable.name.clone();
         let target = VariableTarget {
@@ -6834,6 +6892,9 @@ impl DebugPanel {
             return;
         };
         for child in children {
+            if child.name.trim().is_empty() {
+                continue;
+            }
             self.push_variable(
                 child,
                 Holder::Object { reference },
@@ -8865,17 +8926,6 @@ impl Render for DebugPanel {
                     }))
                 }),
             );
-        let state = self.state_text().map(str::to_owned);
-        let toolbar = match state {
-            Some(state) => toolbar.child(div().flex_1()).child(
-                div()
-                    .px(px(SPACE_S))
-                    .text_size(px(TEXT_SMALL))
-                    .text_color(theme.text_secondary)
-                    .child(state),
-            ),
-            None => toolbar,
-        };
         let body = div()
             .flex()
             .flex_1()

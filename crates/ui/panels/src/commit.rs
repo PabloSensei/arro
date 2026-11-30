@@ -3578,6 +3578,47 @@ impl CommitPanel {
         }
     }
 
+    /// The body of the Commit window in a project outside any repository: what the window is
+    /// for, and the link that makes a repository, which runs VCS > Create Git Repository....
+    fn no_repository_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(SPACE_S))
+            .p(px(SPACE_M))
+            .child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .child("Version control integration is not enabled"),
+            )
+            .child(
+                div()
+                    .id("commit-create-repository")
+                    .debug_selector(|| "commit-create-repository".to_owned())
+                    .text_color(theme.link)
+                    .underline()
+                    .cursor_pointer()
+                    .child("Create Git Repository...")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.create_repository(window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The link of the empty Commit window: the command of VCS > Create Git Repository....
+    fn create_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.run_command("git.init", window, cx);
+            })
+            .ok();
+    }
+
     fn tab_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let tab = |id: &'static str,
                    label: &'static str,
@@ -4764,7 +4805,13 @@ impl Render for CommitPanel {
         let rows = self.tree_elements(&icons, &theme, cx);
         let message_empty = self.message.text.is_empty();
         let message_shown = !self.files_focused;
-        let head = self.tab_row(&theme, cx);
+        // Without a repository the header names the window and has no tabs.
+        let missing = self.git.read(cx).repository_missing();
+        let head = if missing {
+            div().text_color(theme.text).child("Commit")
+        } else {
+            self.tab_row(&theme, cx)
+        };
         // A primary button that cannot act is drawn as a plain one with grey text, not as a
         // faded accent.
         let commit_button = self.button("commit-go", "Commit", can_commit, &theme);
@@ -4789,6 +4836,7 @@ impl Render for CommitPanel {
                 .tooltip(move |_, cx| tooltip(idle_hint, None, cx))
         };
         let body = match self.tab {
+            _ if missing => self.no_repository_body(&theme, cx),
             Tab::Shelf => self.shelf_body(&theme, window, cx),
             Tab::Stash => self.stash_body(&theme, window, cx),
             Tab::Commit => div()

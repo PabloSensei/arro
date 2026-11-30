@@ -21,12 +21,13 @@ fn palette(cx: &TestAppContext, window: WindowHandle<Workspace>) -> gpui::Entity
         .expect("the popup is the palette")
 }
 
-/// The commands on screen: the title, the key at the right edge and the icon at the left.
+/// Every command and tool window Find Action lists, with the key and the icon of each: the
+/// list is read whatever the query, since Find Action without one lists nothing.
 fn commands(
     cx: &TestAppContext,
     window: WindowHandle<Workspace>,
 ) -> Vec<(String, Option<String>, &'static str)> {
-    palette(cx, window).read_with(cx, |palette, _| palette.action_rows_text())
+    palette(cx, window).read_with(cx, |palette, _| palette.command_entries())
 }
 
 /// The icon of the command with this title.

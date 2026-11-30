@@ -1687,6 +1687,25 @@ fn register_git_commands(workspace: &mut Workspace) {
             git.update(cx, |git, cx| git.show_stashes(position, cx));
         },
     );
+    workspace.register_command("git.init", "Create Git Repository...", |_, _, cx| {
+        let Some(git) = cx.try_global::<ActiveGit>().map(|git| git.0.clone()) else {
+            return;
+        };
+        // The window is being updated while its command runs: the repository is created once
+        // that update is over, so a failure can notify the window.
+        cx.defer(move |cx| git.update(cx, |git, cx| git.create_repository(cx)));
+    });
+    workspace.register_command(
+        "git.clone",
+        "Get from Version Control...",
+        |workspace, window, cx| {
+            crate::start::open_clone_window(
+                workspace.state_dir().to_path_buf(),
+                Some(workspace::window_center(window, cx)),
+                cx,
+            );
+        },
+    );
     workspace.register_command("git.add_to_vcs", "Add to VCS", |workspace, window, cx| {
         let Some(path) = current_path(workspace, window, cx) else {
             return;

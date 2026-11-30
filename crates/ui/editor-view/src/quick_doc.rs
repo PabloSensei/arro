@@ -235,9 +235,10 @@ pub(crate) fn parse_with_lines(text: &str) -> (Vec<DocBlock>, Vec<usize>) {
     (blocks, lines)
 }
 
-/// How a text is read. An answer of a server keeps its line breaks, as the servers write
-/// them, and its HTML becomes markdown first. A file reads the way CommonMark does: a line
-/// break inside a paragraph is a space, and its HTML is read as it is.
+/// How a text is read. An answer of a server has its HTML turned into markdown first, and a
+/// line end inside a paragraph is a space, unless the line is a label such as `Specified by:`.
+/// A file reads the way CommonMark does: a line break inside a paragraph is a space, and its
+/// HTML is read as it is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reading {
     Answer,
@@ -298,7 +299,14 @@ fn push_blocks(
         }
         match node {
             mdast::Node::Paragraph(paragraph) => {
-                if let Some((alt, url)) = single_image(&paragraph.children) {
+                if reading == Reading::Answer
+                    && let Some(name) = section_of(paragraph.children.first())
+                {
+                    blocks.push(section_block(
+                        name,
+                        section_entries(&paragraph.children[1..]),
+                    ));
+                } else if let Some((alt, url)) = single_image(&paragraph.children) {
                     blocks.push(DocBlock::Image { alt, url });
                 } else {
                     let inlines = inlines_of(&paragraph.children, reading);
@@ -323,20 +331,21 @@ fn push_blocks(
                     let mdast::Node::ListItem(item) = child else {
                         continue;
                     };
+                    // A section of an answer is a block of its own, without a bullet.
+                    if reading == Reading::Answer
+                        && let Some(section) = section_item(item)
+                    {
+                        push_list(blocks, list, &mut items, &mut nested);
+                        blocks.push(section);
+                        continue;
+                    }
                     let (inlines, below) = list_item(item, reading);
                     if !inlines.is_empty() || !below.is_empty() {
                         items.push(inlines);
                         nested.push(below);
                     }
                 }
-                if !items.is_empty() {
-                    blocks.push(DocBlock::List {
-                        ordered: list.ordered,
-                        start: list.start.unwrap_or(1),
-                        items,
-                        nested,
-                    });
-                }
+                push_list(blocks, list, &mut items, &mut nested);
             }
             mdast::Node::Code(code) => blocks.push(DocBlock::Code {
                 language: code.lang.clone(),
@@ -766,6 +775,9 @@ fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
 }
 
 fn inlines_of(nodes: &[mdast::Node], reading: Reading) -> Vec<DocInline> {
+    if reading == Reading::Answer {
+        return answer_inlines(nodes);
+    }
     let mut inlines = Vec::new();
     for node in nodes {
         push_inline(node, &mut inlines, reading);
@@ -773,13 +785,320 @@ fn inlines_of(nodes: &[mdast::Node], reading: Reading) -> Vec<DocInline> {
     inlines
 }
 
-/// The text of a run as the reading shows it. A file's line break that is not a hard one
-/// is a space, so a paragraph runs on to the width of its place.
-fn text_run(value: &str, reading: Reading) -> String {
-    match reading {
-        Reading::Answer => value.to_owned(),
-        Reading::File => value.replace("\r\n", " ").replace(['\r', '\n'], " "),
+/// The sections that a server writes under a bold label with a colon, such as
+/// `**Parameters:**`. Each entry under a label is a line of the section.
+const SECTIONS: [&str; 6] = [
+    "Type Parameters",
+    "Parameters",
+    "Returns",
+    "Throws",
+    "Since",
+    "See Also",
+];
+
+/// The sections whose entries begin with the name they describe, as a parameter does. Their
+/// entries read as `name — description`.
+const NAMED_SECTIONS: [&str; 3] = ["Type Parameters", "Parameters", "Throws"];
+
+/// A piece of a paragraph of an answer while its runs are gathered.
+enum AnswerPart {
+    Run(DocInline),
+    /// A line end of the text inside a paragraph.
+    Soft,
+    /// A hard break: a markdown break or a line break tag.
+    Hard,
+}
+
+/// The pieces of a paragraph of an answer. The text of a run keeps its spaces until it is
+/// collapsed, and each line end of a text is a soft break.
+fn answer_parts(nodes: &[mdast::Node]) -> Vec<AnswerPart> {
+    let mut parts = Vec::new();
+    for node in nodes {
+        match node {
+            mdast::Node::Text(text) => {
+                let value = text.value.replace("\r\n", "\n").replace('\r', "\n");
+                for (at, line) in value.split('\n').enumerate() {
+                    if at > 0 {
+                        parts.push(AnswerPart::Soft);
+                    }
+                    if !line.is_empty() {
+                        parts.push(AnswerPart::Run(DocInline::Text(line.to_owned())));
+                    }
+                }
+            }
+            mdast::Node::Break(_) => parts.push(AnswerPart::Hard),
+            other => {
+                let mut runs = Vec::new();
+                push_inline(other, &mut runs, Reading::Answer);
+                for run in runs {
+                    match run {
+                        // A line break tag of an HTML piece is a hard break.
+                        DocInline::Text(text) if text.contains('\n') => {
+                            for (at, line) in text.split('\n').enumerate() {
+                                if at > 0 {
+                                    parts.push(AnswerPart::Hard);
+                                }
+                                if !line.is_empty() {
+                                    parts.push(AnswerPart::Run(DocInline::Text(line.to_owned())));
+                                }
+                            }
+                        }
+                        run => parts.push(AnswerPart::Run(run)),
+                    }
+                }
+            }
+        }
     }
+    parts
+}
+
+/// The runs of a paragraph of an answer. A line end of the text is a space, as in CommonMark,
+/// except that a label keeps its line break, and so do the lines after the label: they are the
+/// entries under it.
+fn answer_inlines(nodes: &[mdast::Node]) -> Vec<DocInline> {
+    let parts = answer_parts(nodes);
+    // The text of each line, the lines being the parts between two breaks of any kind.
+    let mut lines = vec![String::new()];
+    for part in &parts {
+        match part {
+            AnswerPart::Run(run) => lines
+                .last_mut()
+                .expect("a line is open")
+                .push_str(&plain_inlines(std::slice::from_ref(run))),
+            AnswerPart::Soft | AnswerPart::Hard => lines.push(String::new()),
+        }
+    }
+    let mut out = Vec::new();
+    let mut breaks = 0;
+    let mut labelled = false;
+    for part in parts {
+        match part {
+            AnswerPart::Run(DocInline::Text(text)) => push_words(&mut out, &text),
+            AnswerPart::Run(run) => merge(&mut out, vec![run]),
+            AnswerPart::Hard => {
+                breaks += 1;
+                push_line_break(&mut out);
+            }
+            AnswerPart::Soft => {
+                labelled |= is_label(&lines[breaks]) || is_label(&lines[breaks + 1]);
+                breaks += 1;
+                if labelled {
+                    push_line_break(&mut out);
+                } else {
+                    push_space(&mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a line is a label, such as `Specified by:`: it ends with a colon.
+fn is_label(line: &str) -> bool {
+    line.trim_end().ends_with(':')
+}
+
+/// Whether a paragraph being built ends in a space or a line break, or has no text yet.
+fn ends_blank(out: &[DocInline]) -> bool {
+    match out.last() {
+        None => true,
+        Some(DocInline::Text(text)) => text.ends_with([' ', '\n']),
+        Some(_) => false,
+    }
+}
+
+/// Adds the words of a text to a paragraph of an answer: one space where the text has spaces,
+/// and none at the start of a line or after a space that is already there.
+fn push_words(out: &mut Vec<DocInline>, text: &str) {
+    let mut text = collapse_spaces(text);
+    if ends_blank(out) {
+        text = text.trim_start().to_owned();
+    }
+    if !text.is_empty() {
+        merge(out, vec![DocInline::Text(text)]);
+    }
+}
+
+/// Adds the space of a line end that reads as a space, unless the line before it has one.
+fn push_space(out: &mut Vec<DocInline>) {
+    if !ends_blank(out) {
+        merge(out, vec![DocInline::Text(" ".to_owned())]);
+    }
+}
+
+/// Adds a line break, without the spaces that end the line before it.
+fn push_line_break(out: &mut Vec<DocInline>) {
+    if let Some(DocInline::Text(text)) = out.last_mut() {
+        let end = text.trim_end_matches(' ').len();
+        text.truncate(end);
+    }
+    merge(out, vec![DocInline::Text("\n".to_owned())]);
+}
+
+/// The name of the section that a bold label opens, such as `Parameters` for `**Parameters:**`.
+fn section_of(node: Option<&mdast::Node>) -> Option<&'static str> {
+    let mdast::Node::Strong(strong) = node? else {
+        return None;
+    };
+    let label = plain_inlines(&inlines_of(&strong.children, Reading::Answer));
+    let name = label.trim().strip_suffix(':')?.trim();
+    SECTIONS
+        .into_iter()
+        .find(|section| section.eq_ignore_ascii_case(name))
+}
+
+/// The entries under the label of a section in the paragraph of the label: each line of the
+/// paragraph is one entry.
+fn section_entries(nodes: &[mdast::Node]) -> Vec<Vec<DocInline>> {
+    let mut entries = vec![Vec::new()];
+    for part in answer_parts(nodes) {
+        let entry = entries.last_mut().expect("an entry is open");
+        match part {
+            AnswerPart::Soft | AnswerPart::Hard => entries.push(Vec::new()),
+            AnswerPart::Run(DocInline::Text(text)) => {
+                merge(entry, vec![DocInline::Text(collapse_spaces(&text))]);
+            }
+            AnswerPart::Run(run) => merge(entry, vec![run]),
+        }
+    }
+    entries
+}
+
+/// The section that a list item opens: the label and the text after it are its first
+/// entries, and each nested item is an entry of its own. `None` when the item opens no section.
+fn section_item(item: &mdast::ListItem) -> Option<DocBlock> {
+    let mdast::Node::Paragraph(paragraph) = item.children.first()? else {
+        return None;
+    };
+    let name = section_of(paragraph.children.first())?;
+    let mut entries = section_entries(&paragraph.children[1..]);
+    for node in &item.children[1..] {
+        match node {
+            mdast::Node::List(list) => {
+                for child in &list.children {
+                    if let mdast::Node::ListItem(nested) = child {
+                        let mut runs = Vec::new();
+                        collect_item(nested, &mut runs);
+                        entries.push(runs);
+                    }
+                }
+            }
+            mdast::Node::Paragraph(paragraph) => {
+                entries.extend(section_entries(&paragraph.children));
+            }
+            other => {
+                let mut runs = Vec::new();
+                push_inline(other, &mut runs, Reading::Answer);
+                entries.push(runs);
+            }
+        }
+    }
+    Some(section_block(name, entries))
+}
+
+/// The block of a section: its label in bold, then each entry on a line of its own. The entries
+/// of a named section read as `name — description`.
+fn section_block(name: &'static str, entries: Vec<Vec<DocInline>>) -> DocBlock {
+    let named = NAMED_SECTIONS.contains(&name);
+    let mut inlines = vec![DocInline::Strong(vec![DocInline::Text(format!("{name}:"))])];
+    for entry in entries {
+        let entry = strip_marks(entry);
+        let entry = if named { name_entry(entry) } else { entry };
+        if entry.is_empty() {
+            continue;
+        }
+        push_line_break(&mut inlines);
+        merge(&mut inlines, entry);
+    }
+    DocBlock::Paragraph(inlines)
+}
+
+/// An entry without the stars and the spaces in front of it: a server may leave the stars of a
+/// mark that it did not close, as in `** <R>`.
+fn strip_marks(mut entry: Vec<DocInline>) -> Vec<DocInline> {
+    if let Some(DocInline::Text(first)) = entry.first_mut() {
+        *first = first
+            .trim_start_matches(|character: char| character == '*' || character.is_whitespace())
+            .to_owned();
+    }
+    trim_inlines(entry)
+}
+
+/// An entry of a named section as `name — description`. The name is the first run of the line
+/// when it is code or bold, else the first word of the line, and the separator after it, a
+/// dash or a colon, becomes the dash.
+fn name_entry(entry: Vec<DocInline>) -> Vec<DocInline> {
+    let mut runs = entry.into_iter();
+    let Some(first) = runs.next() else {
+        return Vec::new();
+    };
+    let (name, mut rest) = match first {
+        DocInline::Text(text) => {
+            let end = text.find(char::is_whitespace).unwrap_or(text.len());
+            let (word, tail) = text.split_at(end);
+            let mut rest = vec![DocInline::Text(tail.to_owned())];
+            rest.extend(runs);
+            (DocInline::Text(word.to_owned()), rest)
+        }
+        name => (name, runs.collect()),
+    };
+    if let Some(DocInline::Text(text)) = rest.first_mut() {
+        let trimmed = text.trim_start();
+        let trimmed = trimmed
+            .strip_prefix(['-', '\u{2013}', '\u{2014}', ':'])
+            .unwrap_or(trimmed);
+        *text = trimmed.trim_start().to_owned();
+    }
+    let rest = trim_inlines(rest);
+    let mut out = vec![name];
+    if !rest.is_empty() {
+        merge(&mut out, vec![DocInline::Text(" \u{2014} ".to_owned())]);
+        merge(&mut out, rest);
+    }
+    out
+}
+
+/// Adds the blocks of a list. The items that are not a section are one list; a section is a
+/// block of its own, so the items before it are added first.
+fn push_list(
+    blocks: &mut Vec<DocBlock>,
+    list: &mdast::List,
+    items: &mut Vec<Vec<DocInline>>,
+    nested: &mut Vec<Vec<DocBlock>>,
+) {
+    if !items.is_empty() {
+        blocks.push(DocBlock::List {
+            ordered: list.ordered,
+            start: list.start.unwrap_or(1),
+            items: std::mem::take(items),
+            nested: std::mem::take(nested),
+        });
+    }
+}
+
+/// The text of a run as the reading shows it. A line break that is not a hard one is a space,
+/// so a paragraph runs on to the width of its place, and a run of spaces is one space.
+fn text_run(value: &str, reading: Reading) -> String {
+    let spaced = value.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    match reading {
+        Reading::Answer => collapse_spaces(&spaced),
+        Reading::File => spaced,
+    }
+}
+
+/// The text with each run of spaces and line ends made of one space.
+fn collapse_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        if matches!(character, ' ' | '\t' | '\r' | '\n') {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(character);
+        }
+    }
+    out
 }
 
 fn push_inline(node: &mdast::Node, out: &mut Vec<DocInline>, reading: Reading) {
@@ -1147,7 +1466,7 @@ fn push_html_text(frames: &mut [HtmlFrame], text: &str, reading: Reading) {
 /// characters that HTML writes most, since the markdown parser leaves HTML as it is.
 fn html_text(text: &str, reading: Reading) -> String {
     match reading {
-        Reading::Answer => text.to_owned(),
+        Reading::Answer => text_run(text, reading),
         Reading::File => text_run(text, reading)
             .replace("&nbsp;", " ")
             .replace("&lt;", "<")
@@ -1299,6 +1618,16 @@ fn html_to_markdown(text: &str) -> String {
             at += character.len_utf8();
             continue;
         }
+        // A backslash keeps the character after it as text, so that `\<S\>` is not a tag.
+        if character == '\\'
+            && let Some(escaped) = rest[1..].chars().next()
+            && escaped != '\n'
+        {
+            out.push(character);
+            out.push(escaped);
+            at += 1 + escaped.len_utf8();
+            continue;
+        }
         if character == '`' {
             let run = rest.chars().take_while(|c| *c == '`').count();
             let fence = &rest[..run];
@@ -1315,6 +1644,12 @@ fn html_to_markdown(text: &str) -> String {
             && let Some(end) = rest.find('>')
         {
             let inner = &rest[1..end];
+            // The name of a type parameter, such as `<R>`, is text and not a tag.
+            if is_type_name(inner) {
+                out.push_str("\\<");
+                at += 1;
+                continue;
+            }
             if let Some(replacement) = html_tag(inner, &mut link) {
                 out.push_str(&replacement);
                 at += end + 1;
@@ -1346,7 +1681,8 @@ fn html_tag(inner: &str, link: &mut Option<String>) -> Option<String> {
     }
     let replacement = match name.as_str() {
         "p" | "div" | "ul" | "ol" | "dl" | "table" | "tbody" | "thead" | "tr" => "\n\n".to_owned(),
-        "br" => "\n".to_owned(),
+        // A hard break, so that the line of the tag stays a line of its own.
+        "br" => "  \n".to_owned(),
         "li" => {
             if closing {
                 "\n".to_owned()
@@ -1398,6 +1734,16 @@ fn html_tag(inner: &str, link: &mut Option<String>) -> Option<String> {
         _ => String::new(),
     };
     Some(replacement)
+}
+
+/// Whether the inside of a pair of angle brackets is the name of a type parameter, such as `R`
+/// or `ID`: an upper-case letter with at most two letters or digits after it.
+fn is_type_name(inside: &str) -> bool {
+    inside.len() <= 3
+        && inside.starts_with(|character: char| character.is_ascii_uppercase())
+        && inside
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric())
 }
 
 fn known_tag(name: &str) -> bool {
@@ -3387,6 +3733,68 @@ mod tests {
         assert!(
             text.contains("Author: Juergen Hoeller, Ken Krebs, Arjen Poutsma"),
             "{text:?}"
+        );
+    }
+
+    #[test]
+    fn a_paragraph_of_an_answer_reads_as_one_line_of_single_spaces() {
+        let blocks = parse("First  line\nsecond line\n   third\n");
+        let DocBlock::Paragraph(inlines) = &blocks[0] else {
+            panic!("a paragraph: {blocks:?}");
+        };
+        assert_eq!(plain_inlines(inlines), "First line second line third");
+    }
+
+    #[test]
+    fn a_hard_break_and_an_empty_line_still_divide_the_answer() {
+        let blocks = parse("one  \ntwo\n\nthree<br>four\n");
+        assert_eq!(blocks.len(), 2, "{blocks:?}");
+        assert_eq!(plain_inlines_of(&blocks[0]), "one\ntwo");
+        assert_eq!(plain_inlines_of(&blocks[1]), "three\nfour");
+    }
+
+    #[test]
+    fn a_code_block_of_an_answer_keeps_its_lines_and_spaces() {
+        let blocks = parse("```text\na  b\n  c\n```\n");
+        let DocBlock::Code { text, .. } = &blocks[0] else {
+            panic!("a code block: {blocks:?}");
+        };
+        assert_eq!(text, "a  b\n  c");
+    }
+
+    #[test]
+    fn a_label_keeps_its_line_and_the_lines_under_it() {
+        let blocks = parse("Returns a value.\nSpecified by:\ntoString\nin class Object\n");
+        let DocBlock::Paragraph(inlines) = &blocks[0] else {
+            panic!("a paragraph: {blocks:?}");
+        };
+        assert_eq!(
+            plain_inlines(inlines),
+            "Returns a value.\nSpecified by:\ntoString\nin class Object"
+        );
+    }
+
+    #[test]
+    fn the_sections_of_an_answer_read_as_lines_under_their_labels() {
+        // The answer as the server writes its list: a bold label, then the entries as a nested
+        // list. The name of a type parameter comes both plain and escaped.
+        let blocks = parse(
+            " *  **Type Parameters:**\n    \n     *  <R> - the result type\n     *  \\<S\\> - the stream type\n *  **Parameters:**\n    \n     *  `example` must not be null.\n     *  queryFunction - the query function\n         defining the projection\n *  **Returns:**\n    \n     *  the matches\n",
+        );
+        let text = display_text(&blocks, None);
+        assert_eq!(
+            text,
+            "Type Parameters:\n<R> \u{2014} the result type\n<S> \u{2014} the stream type\nParameters:\nexample \u{2014} must not be null.\nqueryFunction \u{2014} the query function defining the projection\nReturns:\nthe matches\n"
+        );
+        assert!(!text.contains('*'), "no stars are left: {text:?}");
+    }
+
+    #[test]
+    fn a_type_parameter_name_stays_text_plain_or_escaped() {
+        let blocks = parse("Maps a <T> and <S>, and \\<U\\> too.\n");
+        assert_eq!(
+            plain_inlines_of(&blocks[0]),
+            "Maps a <T> and <S>, and <U> too."
         );
     }
 

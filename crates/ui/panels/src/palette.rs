@@ -747,6 +747,24 @@ fn file_spot(query: &GotoQuery) -> Option<Spot> {
     })
 }
 
+/// The commands run from the popup, the latest first. They live in memory only, so Find Action
+/// lists them without a query until the application closes.
+#[derive(Default)]
+struct RecentActions(Vec<&'static str>);
+
+impl Global for RecentActions {}
+
+/// How many commands Find Action keeps for an empty query.
+const RECENT_ACTIONS: usize = 10;
+
+/// Remembers that a command was run from the popup, as the latest one.
+fn remember_action(cx: &mut App, id: &'static str) {
+    let recent = &mut cx.default_global::<RecentActions>().0;
+    recent.retain(|known| *known != id);
+    recent.insert(0, id);
+    recent.truncate(RECENT_ACTIONS);
+}
+
 pub struct Palette {
     project: ProjectIndex,
     files: Entity<Arc<Vec<PathBuf>>>,
@@ -818,7 +836,7 @@ impl Palette {
         // The icons come from the rows of the main menu, by command: the same rows the menus
         // show, so that a command has the icon of its menu row here as well. A command that
         // opens a tool window has the icon of that window instead.
-        let main_menu = workspace.main_menu(cx);
+        let main_menu = workspace.full_main_menu(cx);
         let menu_icons = menu_icons(&main_menu);
         let menu_tools = tool_window_menu(&main_menu);
         let mut actions: Vec<ActionEntry> = workspace
@@ -973,6 +991,22 @@ impl Palette {
             Mode::Recent | Mode::RecentChanged | Mode::Switcher => Tab::Files,
             Mode::Structure => Tab::Symbols,
             Mode::RunAnything | Mode::ChooseRun { .. } => Tab::Actions,
+        }
+    }
+
+    /// The hint that an empty list shows while nothing is typed, or `None` when the list has
+    /// rows, the query is not empty or the popup is not a search.
+    fn empty_hint(&self) -> Option<&'static str> {
+        if !self.rows.is_empty() || !self.query.text.is_empty() {
+            return None;
+        }
+        match self.mode {
+            Mode::Everywhere(Tab::All) => Some("Type to search everywhere"),
+            Mode::Everywhere(Tab::Classes) => Some("Type to search for classes"),
+            Mode::Everywhere(Tab::Files) => Some("Type to search for files"),
+            Mode::Everywhere(Tab::Symbols) => Some("Type to search for symbols"),
+            Mode::Everywhere(Tab::Actions) => Some("Type to search actions"),
+            _ => None,
         }
     }
 
@@ -1356,6 +1390,29 @@ impl Palette {
         found.into_iter().map(|ranked| ranked.row).collect()
     }
 
+    /// The commands run from the popup lately, the latest first: what Find Action lists for an
+    /// empty query.
+    fn recent_action_rows(&self, cx: &App) -> Vec<RowData> {
+        let Some(recent) = cx.try_global::<RecentActions>() else {
+            return Vec::new();
+        };
+        recent
+            .0
+            .iter()
+            .filter_map(|id| self.actions.iter().find(|action| action.id == *id))
+            .map(|action| RowData {
+                title: action.title.clone(),
+                detail: String::new(),
+                icon: action.icon,
+                shortcut: action.shortcut.clone(),
+                indent: 0,
+                toggle: None,
+                matched: Vec::new(),
+                item: Some(Item::Action(action.id)),
+            })
+            .collect()
+    }
+
     /// Find Action ranks the commands, the tool windows and the settings together: a
     /// name that matches better comes first, whatever the kind of the row, and an
     /// action comes before a setting with the same match.
@@ -1410,8 +1467,7 @@ impl Palette {
 
     fn matched_actions(&self, matcher: &mut NameMatcher) -> Vec<RankedRow> {
         let mut found = Vec::new();
-        // The windows lead the rows of their names while the user searches; without a
-        // query the list keeps the alphabetical order of every action.
+        // The windows lead the rows of their names while the user searches.
         let searching = !self.query.text.trim().is_empty();
         for action in &self.actions {
             push_ranked(
@@ -1672,8 +1728,14 @@ impl Palette {
                     rows = self.command_rows();
                 } else {
                     let all = tab == Tab::All;
-                    let limit = if all { GROUP_ROWS } else { MAX_ROWS };
                     let searching = !GotoQuery::parse(&self.query.text).pattern.is_empty();
+                    // All shows its groups for a query only. Without one it lists the recent
+                    // files as Files does, so it takes the same length.
+                    let limit = if all && searching {
+                        GROUP_ROWS
+                    } else {
+                        MAX_ROWS
+                    };
                     let group = |title: &str, found: Vec<RowData>, rows: &mut Vec<RowData>| {
                         if found.is_empty() {
                             return;
@@ -1700,7 +1762,7 @@ impl Palette {
                         }
                         HashSet::new()
                     };
-                    if matches!(tab, Tab::All | Tab::Files) && (searching || tab == Tab::Files) {
+                    if matches!(tab, Tab::All | Tab::Files) {
                         let mut files = self.file_rows(cx, limit);
                         if all {
                             files.retain(|row| {
@@ -1727,12 +1789,9 @@ impl Palette {
                         }
                     }
                     if tab == Tab::Actions && !searching {
-                        // Every command, so that the alphabetical end of the list is reachable
-                        // without a query; the settings follow them.
-                        rows = self.action_rows(
-                            self.actions.len() + self.new_actions.len() + self.tools.len(),
-                        );
-                        rows.extend(self.setting_rows(MAX_ROWS, cx));
+                        // Without a query Find Action lists only the commands run from it lately.
+                        // With none of them the popup shows its hint instead.
+                        rows = self.recent_action_rows(cx);
                     }
                 }
             }
@@ -1867,6 +1926,21 @@ impl Palette {
                 )),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The commands and the tool windows that Find Action lists, with the key and the icon of
+    /// each, whatever the query: for tests that check every command.
+    #[cfg(test)]
+    pub(crate) fn command_entries(&self) -> Vec<(String, Option<String>, &'static str)> {
+        self.actions
+            .iter()
+            .map(|action| (action.title.clone(), action.shortcut.clone(), action.icon))
+            .chain(
+                self.tools
+                    .iter()
+                    .map(|tool| (tool.title.to_owned(), tool.shortcut.clone(), tool.icon)),
+            )
             .collect()
     }
 
@@ -2296,6 +2370,9 @@ impl Palette {
         let Some(item) = self.rows.get(index).and_then(|row| row.item.clone()) else {
             return;
         };
+        if let Item::Action(id) = &item {
+            remember_action(cx, id);
+        }
         let structure_path = self.structure.as_ref().map(|(path, _)| path.clone());
         // Shift+Enter opens the file in a split. In the list of run configurations it
         // still starts the chosen one under the debugger.
@@ -2659,6 +2736,7 @@ impl Render for Palette {
         let collapsed =
             self.rows.is_empty() && query.text.is_empty() && self.mode != Mode::Structure;
         let empty = self.rows.is_empty();
+        let empty_hint = self.empty_hint();
         // The tool windows of the Switcher and of Recent Files stand in their own column; the
         // rest share one list.
         let mut tool_column = Vec::new();
@@ -3024,6 +3102,23 @@ impl Render for Palette {
                     } else {
                         this.child(list)
                     }
+                })
+                // Before anything is typed an empty list says how to start, centred in the room
+                // the popup keeps; the popup does not shrink to fit it.
+                .when_some(empty_hint, |this, text| {
+                    let hint = div()
+                        .debug_selector(|| "palette-empty".to_owned())
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text_muted)
+                        .child(text);
+                    #[cfg(test)]
+                    let hint = hint.child(bounds_probe("palette-empty-hint", Some(text.into())));
+                    this.child(hint)
                 });
 
         popup_window(

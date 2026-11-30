@@ -95,8 +95,8 @@ fn search(cx: &mut TestAppContext, window: WindowHandle<Workspace>, query: &str)
 #[ui_kit::gpui::test]
 fn find_action_lists_the_rows_of_the_new_menu(cx: &mut TestAppContext) {
     let (_root, window) = open_project(cx, "find-action-new-list");
-    open_palette(cx, window, keys::FIND_ACTION);
-    draw(cx, window);
+    // Every row of the New menu carries the group word in its search text, so the word lists them.
+    search(cx, window, "new");
     let rows = new_rows(cx, window);
     for (title, icon) in [
         ("Test Class", "nodes/class"),

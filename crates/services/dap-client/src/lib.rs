@@ -16,8 +16,8 @@ pub use model::{
     Breakpoint, BreakpointKind, BreakpointSpec, Capabilities, Command, ConsoleLine, DataAccessType,
     DataBreakpointSpec, DebugState, Debugger, Evaluation, ExceptionFilter, Frame,
     FunctionBreakpointSpec, IdentityAnswer, OutputLine, ReloadOutcome, Scope, Snapshot, StepTarget,
-    Thread, TypeRenderer, Variable, VariableError, VariableHint, WatchValue, children_expression,
-    line_of, object_expression, source_path, stack_trace_text,
+    Thread, TypeRenderer, ValueShape, Variable, VariableError, VariableHint, WatchValue,
+    boxed_shape, children_expression, line_of, object_expression, source_path, stack_trace_text,
 };
 pub use session::{Launch, normalise, output_sender, run, run_with_output};
 pub use threads::{ThreadList, VIRTUAL_PAGE, VirtualThreads, is_virtual_thread, thread_list};

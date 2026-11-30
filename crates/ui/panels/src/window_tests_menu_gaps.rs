@@ -128,7 +128,7 @@ fn convert_indents_and_indent_selection_work_from_the_edit_menu(cx: &mut TestApp
     assert_eq!(buffer_of(cx, &view), "one\ntwo\n");
 
     press(cx, window, "ctrl-a");
-    invoke(cx, window, &["Edit", "Unindent Selection"]);
+    invoke(cx, window, &["Edit", "Unindent Line or Selection"]);
     assert_eq!(buffer_of(cx, &view), "one\ntwo\n");
 }
 

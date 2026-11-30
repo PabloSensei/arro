@@ -260,7 +260,10 @@ fn the_rows_of_the_run_menu_have_icons_in_places_of_one_width(cx: &mut TestAppCo
     for label in ["Run", "Debug", "Stop", "Step Over", "Toggle Breakpoint"] {
         let entry = run
             .iter()
-            .find(|entry| entry.label.as_ref() == label)
+            .find(|entry| {
+                // Run and Debug name the selected configuration: `Run 'Main'`.
+                entry.label.as_ref() == label || entry.label.starts_with(&format!("{label} '"))
+            })
             .unwrap_or_else(|| panic!("the Run menu has {label}"));
         assert!(entry.icon.is_some(), "{label} has an icon");
     }

@@ -284,6 +284,12 @@ impl Repository {
         })
     }
 
+    /// `git init` in `directory`: the folder becomes a repository with no commit yet. Opening
+    /// it afterwards is [`Repository::open`]. Blocks, like every call of the runner.
+    pub fn init(git: GitRunner, directory: &Path) -> io::Result<()> {
+        git.run(directory, ["init"]).map(|_| ())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -2188,4 +2194,33 @@ fn stash_index(reference: &str) -> Option<usize> {
         .strip_suffix('}')?
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn init_makes_a_folder_a_repository_that_open_finds() {
+        let git = GitRunner::from_env().expect("git in PATH");
+        let folder = test_support::TempDir::new("repo-init");
+        let root = folder.path();
+        assert!(
+            Repository::open(git.clone(), root).is_err(),
+            "a plain folder is no repository"
+        );
+
+        Repository::init(git.clone(), root).unwrap();
+
+        assert!(
+            root.join(".git").is_dir(),
+            "init writes the metadata folder"
+        );
+        let repository = Repository::open(git, root).unwrap();
+        assert!(
+            repository.root().join(".git").is_dir(),
+            "open finds the repository init made: {:?}",
+            repository.root()
+        );
+    }
 }

@@ -19,8 +19,8 @@ use workspace::{
 };
 
 use crate::window_tests::{
-    bounds_of, click, click_header_button, draw, editor_of, hover_control, open_path,
-    open_sample_window, press, with_window,
+    bounds_of, click, click_header_button, draw, editor_of, git_repository, hover_control,
+    open_path, open_sample_window, open_window, press, with_window,
 };
 use crate::window_tests_database_sources::data_sources_of;
 use crate::window_tests_nested_splits::open_saved_window;
@@ -327,7 +327,11 @@ fn coverage_endpoints_and_local_history_share_the_header_row(cx: &mut TestAppCon
 #[ui_kit::gpui::test]
 fn the_tabs_of_commit_sit_in_the_header_row(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(SystemAppearance { dark: true }));
-    let (_, window) = open_sample_window(cx, "tool-headers-commit-tabs");
+    // A repository: the tabs of the window are there only when the project has one.
+    let root = git_repository("tool-headers-commit-tabs");
+    let window = open_window(cx, root);
+    cx.run_until_parked();
+    draw(cx, window);
     show_tool(cx, window, COMMIT_TOOL);
     let row = bounds_of(cx, window, "commit-header");
     for tab in ["commit-tab", "shelf-tab", "stash-tab"] {

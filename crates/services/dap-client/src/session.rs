@@ -16,9 +16,9 @@ use crate::client::{Client, Event};
 use crate::model::{
     Breakpoint, BreakpointKind, BreakpointSpec, Capabilities, Command, ConsoleLine,
     DataBreakpointSpec, DebugState, Evaluation, ExceptionFilter, Frame, FunctionBreakpointSpec,
-    IdentityAnswer, OutputLine, Scope, Snapshot, StepTarget, Thread, TypeRenderer, Variable,
-    VariableError, VariableHint, WatchValue, children_expression, line_of, object_expression,
-    source_path,
+    IdentityAnswer, OutputLine, Scope, Snapshot, StepTarget, Thread, TypeRenderer, ValueShape,
+    Variable, VariableError, VariableHint, WatchValue, boxed_shape, children_expression, line_of,
+    object_expression, source_path,
 };
 
 /// How many answers to identity questions a snapshot keeps. The window asks for the
@@ -52,6 +52,10 @@ pub struct Launch {
     /// Filters of the adapter the session starts with.
     pub exception_filters: Vec<String>,
     pub watch: Vec<String>,
+    /// The types the language keeps a value in an object, with the shape of that value:
+    /// the adapter details such a value in its children, and the row of the variable
+    /// shows the text of the value itself.
+    pub boxed_values: Vec<(String, ValueShape)>,
 }
 
 /// Reads and runs events until the session ends. The channel closes then.
@@ -119,6 +123,7 @@ pub async fn run_with_output(
         owns_process: launch.process_id.is_some(),
         name: launch.name.clone(),
         adapter_id: launch.adapter_id.clone(),
+        boxed_values: launch.boxed_values.clone(),
         output,
         publish: snapshots,
     };
@@ -198,6 +203,8 @@ struct Session {
     inline_watch: Vec<String>,
     /// How values of some types are shown.
     renderers: Vec<TypeRenderer>,
+    /// The types the language boxes a value in, with the shape of the value in the box.
+    boxed_values: Vec<(String, ValueShape)>,
     /// The expression that gives the children of a value whose children the renderer
     /// replaces, by the handle of the value.
     rendered_children: HashMap<i64, String>,
@@ -489,10 +496,7 @@ impl Session {
                     }
                     let line = line_of(item);
                     let line = if line == 0 { requested_line } else { line };
-                    let message = item
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
+                    let message = breakpoint_message(item);
                     if let Some(message) = &message {
                         self.console(format!("{}:{line}: {message}", file.display()), true);
                     }
@@ -827,10 +831,7 @@ impl Session {
         let Some(item) = body.get("breakpoint") else {
             return;
         };
-        let message = item
-            .get("message")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
+        let message = breakpoint_message(item);
         let verified = item
             .get("verified")
             .and_then(Value::as_bool)
@@ -1366,13 +1367,59 @@ impl Session {
     }
 
     async fn variables(&mut self, reference: i64) -> Vec<Variable> {
+        let mut variables = self.plain_variables(reference).await;
+        // A scope holds few variables, so the boxes of a frame are asked for their values
+        // straight away. The boxes inside an object wait until the user opens them.
+        if self
+            .state
+            .scopes
+            .iter()
+            .any(|scope| scope.reference == reference)
+        {
+            self.fill_boxed_values(&mut variables).await;
+        }
+        variables
+    }
+
+    /// The variables of a group as the adapter gives them, with the shape of the language
+    /// and the value of a renderer.
+    async fn plain_variables(&mut self, reference: i64) -> Vec<Variable> {
         let arguments = json!({"variablesReference": reference, "start": 0, "count": 0});
         let Ok(body) = self.client.request("variables", arguments).await else {
             return Vec::new();
         };
         let mut variables = variables_of(&body);
+        for variable in &mut variables {
+            variable.shape = boxed_shape(&self.boxed_values, &variable.type_name);
+        }
         self.render_variables(&mut variables).await;
         variables
+    }
+
+    /// Puts the value of a box in the row of the variable. The adapter details a boxed
+    /// value in its only child, which has no name of its own: the text of that child is
+    /// the value of the box, and the box has no children then. A child with a name, such
+    /// as the field of a box, gives the text of the row and stays a child.
+    async fn fill_boxed_values(&mut self, variables: &mut [Variable]) {
+        for variable in variables.iter_mut() {
+            if variable.shape == ValueShape::Plain || variable.reference == 0 {
+                continue;
+            }
+            let children = self.plain_variables(variable.reference).await;
+            let [child] = children.as_slice() else {
+                continue;
+            };
+            if child.name.trim().is_empty() {
+                // The text of the details repeats the identity of the box.
+                variable.value = child.value.clone();
+                variable.reference = 0;
+            } else {
+                let mut value = variable.value.trim_end().to_owned();
+                value.push(' ');
+                value.push_str(child.value.trim());
+                variable.value = value;
+            }
+        }
     }
 
     /// Replaces the value of each variable a renderer is for with the value its display
@@ -1661,6 +1708,17 @@ fn scopes_of(body: &Value) -> Vec<Scope> {
         .unwrap_or_default()
 }
 
+/// The message an adapter gives about a breakpoint, when it says something: an empty
+/// message is what the debug plugin sends for a breakpoint it accepted, and it prints
+/// nothing.
+fn breakpoint_message(item: &Value) -> Option<String> {
+    item.get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|message| !message.is_empty())
+        .map(str::to_owned)
+}
+
 /// The `presentationHint` of a variable: its kind and its attributes.
 fn presentation_hint_of(item: &Value) -> VariableHint {
     let Some(hint) = item.get("presentationHint") else {
@@ -1716,6 +1774,7 @@ fn variables_of(body: &Value) -> Vec<Variable> {
                         .filter(|name| !name.trim().is_empty())
                         .map(str::to_owned),
                     hint: presentation_hint_of(item),
+                    shape: ValueShape::Plain,
                 })
                 .collect()
         })
@@ -1836,6 +1895,17 @@ mod tests {
         assert_eq!(filters[0].filter, "caught");
         assert!(filters[1].default);
         assert!(!filters[0].default);
+    }
+
+    #[test]
+    fn an_empty_breakpoint_message_says_nothing() {
+        assert_eq!(breakpoint_message(&json!({"message": ""})), None);
+        assert_eq!(breakpoint_message(&json!({"message": "  "})), None);
+        assert_eq!(breakpoint_message(&json!({})), None);
+        assert_eq!(
+            breakpoint_message(&json!({"message": "Cannot compile condition"})).as_deref(),
+            Some("Cannot compile condition")
+        );
     }
 
     #[test]

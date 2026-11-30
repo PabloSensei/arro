@@ -518,6 +518,7 @@ impl Provider<DocumentSpot, CompletionList> for SqlLanguage {
                 CompletionList {
                     entries: Vec::new(),
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 AnswerSource::new(NAME),
@@ -554,6 +555,7 @@ impl Provider<DocumentSpot, CompletionList> for SqlLanguage {
                     CompletionList {
                         entries,
                         complete: true,
+                        expression_type: None,
                     },
                     Confidence::Certain,
                     AnswerSource::new(NAME),

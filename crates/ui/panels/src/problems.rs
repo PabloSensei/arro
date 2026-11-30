@@ -77,10 +77,10 @@ impl ProblemCounts {
     }
 
     /// The title of the window, such as "Problems (2 errors, 3 typos)". A list with
-    /// nothing in it says so, rather than counting the kinds that are all zero.
+    /// nothing in it is plain "Problems": the body of the window says that it is empty.
     pub fn title(&self) -> String {
         if self.total() == 0 {
-            return "No problems".to_owned();
+            return "Problems".to_owned();
         }
         let mut parts = Vec::new();
         let mut add = |count: usize, one: &str, many: &str| {

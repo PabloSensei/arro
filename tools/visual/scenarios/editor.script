@@ -1,0 +1,14 @@
+# The editor with a Java file, then the project tree beside it.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+caret:10:9
+wait:800
+shot:java-file
+show:project
+reveal:src/main/java/demo
+wait:500
+shot:project-tree
+quit

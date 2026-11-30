@@ -32,6 +32,13 @@ pub struct PendingSafeDelete(pub Option<(PathBuf, usize)>);
 
 impl Global for PendingSafeDelete {}
 
+/// Find Usages or Move on the first type of a file of the project tree, once the editor of
+/// the file is loaded: the caret goes to the type and the action runs there.
+#[derive(Default)]
+pub(crate) struct PendingFirstType(pub Option<(PathBuf, usize, &'static str)>);
+
+impl Global for PendingFirstType {}
+
 /// The theme's colours with the font size of Settings; the line follows the size. In
 /// Presentation Mode the editor font grows without a change of the settings.
 pub(crate) fn style_of(cx: &App) -> EditorStyle {
@@ -343,6 +350,18 @@ fn open(
                             let view = view.clone();
                             cx.defer(move |cx| {
                                 view.update(cx, |view, cx| view.safe_delete_at_offset(offset, cx));
+                            });
+                        }
+                        let first = cx.default_global::<PendingFirstType>().0.take();
+                        if let Some((wanted, offset, action)) = first
+                            && wanted == path
+                        {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                view.update(cx, |view, cx| {
+                                    view.go_to(Spot::Offset(offset), cx);
+                                    view.run(action, cx);
+                                });
                             });
                         }
                         crate::http::file_opened(&view, cx);

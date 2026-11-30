@@ -151,10 +151,8 @@ fn the_rows_of_the_tree_menu_carry_the_icons_of_idea(cx: &mut TestAppContext) {
         ("Cut", "general/cut"),
         ("Copy", "general/copy"),
         ("Paste", "general/paste"),
-        ("Local History...", "general/history"),
+        ("Local History", "general/history"),
         ("Copy Path", "general/link"),
-        ("Reveal in Explorer", "general/locate"),
-        ("Git", "toolwindows/vcs"),
     ] {
         assert_eq!(
             icon_of(&entries, label),
@@ -162,6 +160,18 @@ fn the_rows_of_the_tree_menu_carry_the_icons_of_idea(cx: &mut TestAppContext) {
             "the row {label} shows the icon {icon}"
         );
     }
+
+    // Reveal in Explorer sits under Open In. The Git submenu shows only in a repository, so
+    // window_tests_tree_menu_idea checks its icon there.
+    let open_in = entries
+        .iter()
+        .find(|entry| entry.label.as_ref() == "Open In")
+        .expect("the tree menu has the Open In submenu");
+    assert_eq!(
+        icon_of(&open_in.submenu, "Reveal in Explorer"),
+        Some("general/locate"),
+        "the row Reveal in Explorer shows its icon inside Open In"
+    );
     press(cx, window, "escape");
 }
 

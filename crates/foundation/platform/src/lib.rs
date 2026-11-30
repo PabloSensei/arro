@@ -1,5 +1,6 @@
 //! Everything that talks to the operating system, behind safe types.
 
+mod capture;
 mod clipboard;
 mod containment;
 #[cfg(windows)]
@@ -82,6 +83,7 @@ mod waiter;
 mod waiter;
 mod zone;
 
+pub use capture::{WindowPicture, capture_own_window, resize_own_window};
 pub use clipboard::copy_secret;
 pub use containment::inside_root;
 pub use crash::{install as install_crash_handler, module_of};

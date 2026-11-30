@@ -8,7 +8,9 @@ use ui_kit::gpui::{
 use ui_kit::{MenuEntry, px, size};
 use workspace::Workspace;
 
-use crate::window_tests::{bounds_of, click, draw, open_sample_window, press};
+use crate::window_tests::{
+    bounds_of, click, draw, git_repository, open_sample_window, open_window, press,
+};
 
 /// The debug selector of a section of the menu bar.
 fn bar_selector(index: usize) -> &'static str {
@@ -84,7 +86,11 @@ fn open_labels(cx: &mut TestAppContext, window: WindowHandle<Workspace>) -> Opti
 
 #[ui_kit::gpui::test]
 fn the_menu_bar_lists_the_sections_in_order(cx: &mut TestAppContext) {
-    let (_, window) = open_sample_window(cx, "menu-bar-order");
+    // A repository: a project outside one has the VCS section in place of Git.
+    let root = git_repository("menu-bar-order");
+    let window = open_window(cx, root);
+    cx.run_until_parked();
+    draw(cx, window);
     let entries = sections(cx, window);
     let labels: Vec<String> = entries
         .iter()

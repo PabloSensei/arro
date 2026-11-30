@@ -1,0 +1,22 @@
+# Tool windows of the sides: Commit, Structure, Bookmarks, Notifications and AI.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+show:commit
+wait:400
+shot:commit
+hide-tools
+show:structure
+wait:400
+shot:structure
+hide-tools
+show:bookmarks
+wait:400
+shot:bookmarks
+hide-tools
+show:ai
+wait:600
+shot:ai
+quit

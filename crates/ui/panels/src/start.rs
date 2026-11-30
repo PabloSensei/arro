@@ -1328,6 +1328,20 @@ pub fn open_window(state_dir: PathBuf, near: Option<(f32, f32)>, cx: &mut App) {
     let _ = open_dialog_window(setup, near, cx);
 }
 
+/// Opens Get from VCS in a window of its own, as VCS > Get from Version Control... does in a
+/// project. The window opens on the display of the window that asked for it.
+pub fn open_clone_window(state_dir: PathBuf, near: Option<(f32, f32)>, cx: &mut App) {
+    let setup = DialogSetup {
+        mode: Mode::Clone,
+        state_dir,
+        settings_dir: None,
+        templates: Vec::new(),
+        generators: registered_generators(),
+        parent: None,
+    };
+    let _ = open_dialog_window(setup, near, cx);
+}
+
 /// The button of a dialog or of the welcome window, by its selector: the primary one is
 /// filled with the accent.
 fn dialog_action(

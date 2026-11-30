@@ -798,6 +798,29 @@ fn line_number(text: &str, offset: usize) -> u32 {
     text[..offset].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1
 }
 
+/// The types that keep a value in an object, with the shape of the value: the debug plugin
+/// gives the text of such a value in the children of the object, and IDEA shows it in the
+/// row of the variable itself, `{Integer@12} 1`.
+///
+/// The plugin names a type without its package unless the user asked for the full name;
+/// `boxed_shape` accepts either spelling.
+fn boxed_values() -> Vec<(String, dap_client::ValueShape)> {
+    use dap_client::ValueShape;
+    [
+        ("java.lang.Integer", ValueShape::Number),
+        ("java.lang.Long", ValueShape::Number),
+        ("java.lang.Short", ValueShape::Number),
+        ("java.lang.Byte", ValueShape::Number),
+        ("java.lang.Double", ValueShape::Number),
+        ("java.lang.Float", ValueShape::Number),
+        ("java.lang.Boolean", ValueShape::Boolean),
+        ("java.lang.Character", ValueShape::Character),
+    ]
+    .into_iter()
+    .map(|(name, shape)| (name.to_owned(), shape))
+    .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn start_session(
     extension: DebugExtension,
@@ -862,6 +885,7 @@ async fn start_session(
         data_breakpoints,
         exception_filters,
         watch,
+        boxed_values: boxed_values(),
         process_id: Some(process_id),
     })
 }
@@ -902,6 +926,7 @@ async fn attach_session(
         data_breakpoints,
         exception_filters,
         watch,
+        boxed_values: boxed_values(),
         process_id: None,
     })
 }
@@ -989,6 +1014,34 @@ mod tests {
             Some(58828)
         );
         assert_eq!(listening_port("started"), None);
+    }
+
+    #[test]
+    fn the_value_of_a_boxed_type_has_the_shape_of_what_it_holds() {
+        use dap_client::ValueShape;
+        let types = boxed_values();
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Integer"),
+            ValueShape::Number
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "java.lang.Long"),
+            ValueShape::Number
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Boolean"),
+            ValueShape::Boolean
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Character"),
+            ValueShape::Character
+        );
+        // A string comes as its text already; the other types have no shape of their own.
+        assert_eq!(dap_client::boxed_shape(&types, "String"), ValueShape::Plain);
+        assert_eq!(
+            dap_client::boxed_shape(&types, "OwnerController"),
+            ValueShape::Plain
+        );
     }
 
     #[test]

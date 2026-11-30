@@ -1091,6 +1091,7 @@ impl Provider<DocumentSpot, CompletionList> for ConsoleLanguage {
                 CompletionList {
                     entries: Vec::new(),
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SourceId::new("console"),
@@ -1131,6 +1132,7 @@ impl Provider<DocumentSpot, CompletionList> for ConsoleLanguage {
                 CompletionList {
                     entries,
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SourceId::new("console"),

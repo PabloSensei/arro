@@ -2713,3 +2713,21 @@ mod window_tests_database_action_bar;
 
 #[cfg(test)]
 mod window_tests_t0522;
+
+#[cfg(test)]
+mod window_tests_t0525;
+
+#[cfg(test)]
+mod window_tests_tree_menu_idea;
+
+#[cfg(test)]
+mod window_tests_completion_expression;
+
+#[cfg(test)]
+mod window_tests_debug_values_boxed;
+
+#[cfg(test)]
+mod window_tests_search_empty;
+
+#[cfg(test)]
+mod window_tests_t0528;

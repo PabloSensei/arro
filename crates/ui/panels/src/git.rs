@@ -176,6 +176,11 @@ pub struct GitState {
     /// The commit the parent records for a submodule and the one its working tree has.
     pointers: HashMap<String, (Option<String>, Option<String>)>,
     workspace: WeakEntity<Workspace>,
+    /// The folder of the project: the repository is looked for here, and `git init` runs here.
+    project: PathBuf,
+    /// Whether the look for the repository of the project has finished, so that no
+    /// repository means a project outside any and not one still being looked for.
+    looked: bool,
     refreshing: bool,
     /// What is going on that the user waits for, shown by the commit window.
     busy: Option<&'static str>,
@@ -270,6 +275,8 @@ impl GitState {
             ignored: HashSet::new(),
             pointers: HashMap::new(),
             workspace,
+            project: root,
+            looked: false,
             refreshing: false,
             busy: None,
             last_error: None,
@@ -295,32 +302,99 @@ impl GitState {
             pending_marks: HashMap::new(),
             marks_task: None,
         });
+        git.update(cx, |this, cx| this.look_for_repository(cx));
+        git
+    }
+
+    /// Looks for the repository that holds the project, off the UI thread. The state takes
+    /// the repository it finds, or none.
+    fn look_for_repository(&mut self, cx: &mut Context<Self>) {
+        let root = self.project.clone();
         let configured = cx.try_global::<Settings>().cloned().unwrap_or_default();
         let found = cx.background_executor().spawn(async move {
             let git = configured_git(&configured)?;
             Repository::open(git, &root).ok().map(Arc::new)
         });
-        let weak = git.downgrade();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |this, cx| {
             let repo = found.await;
-            weak.update(cx, |this, cx| {
-                this.roots = repo
-                    .as_ref()
-                    .map(|repo| {
-                        vec![GitRoot {
-                            prefix: String::new(),
-                            repo: repo.clone(),
-                            status: Status::default(),
-                        }]
-                    })
-                    .unwrap_or_default();
-                this.repo = repo;
-                this.refresh(cx);
+            this.update(cx, |this, cx| this.adopt_repository(repo, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Takes the repository that a look or an `init` found, or none, and reads its status.
+    fn adopt_repository(&mut self, repo: Option<Arc<Repository>>, cx: &mut Context<Self>) {
+        self.looked = true;
+        self.roots = repo
+            .as_ref()
+            .map(|repo| {
+                vec![GitRoot {
+                    prefix: String::new(),
+                    repo: repo.clone(),
+                    status: Status::default(),
+                }]
+            })
+            .unwrap_or_default();
+        self.repo = repo;
+        let missing = self.repository_missing();
+        self.workspace
+            .update(cx, |workspace, cx| workspace.set_no_repository(missing, cx))
+            .ok();
+        cx.notify();
+        self.refresh(cx);
+    }
+
+    /// Whether the project is known to be outside any repository: the look for one has
+    /// finished and found none. Until it has, the project is taken for one with a repository.
+    pub fn repository_missing(&self) -> bool {
+        self.looked && self.repo.is_none()
+    }
+
+    /// VCS > Create Git Repository...: `git init` in the root of the project, off the UI
+    /// thread, then the repository is looked for as the window does when it opens.
+    pub fn create_repository(&mut self, cx: &mut Context<Self>) {
+        if self.repo.is_some() {
+            return;
+        }
+        if self.busy.is_some() {
+            self.report(
+                "Git",
+                format!("Still busy: {}", self.busy.unwrap_or("")),
+                cx,
+            );
+            return;
+        }
+        let root = self.project.clone();
+        let configured = cx.try_global::<Settings>().cloned().unwrap_or_default();
+        self.busy = Some("Create Git Repository");
+        self.last_error = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let git = configured_git(&configured)
+                .ok_or_else(|| std::io::Error::other("git is not found"))?;
+            Repository::init(git.clone(), &root)?;
+            Repository::open(git, &root).map(Arc::new)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(repo) => this.adopt_repository(Some(repo), cx),
+                    Err(error) => this.report_command(
+                        "Create Git Repository",
+                        error.to_string(),
+                        command_id(&error),
+                        cx,
+                    ),
+                }
+                this.revision = this.revision.wrapping_add(1);
+                cx.notify();
             })
             .ok();
         })
         .detach();
-        git
     }
 
     pub fn repo(&self) -> Option<Arc<Repository>> {

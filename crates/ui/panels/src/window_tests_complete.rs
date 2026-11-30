@@ -133,6 +133,7 @@ impl Provider<DocumentSpot, CompletionList> for CompleteLanguage {
             CompletionList {
                 entries,
                 complete: true,
+                expression_type: None,
             },
             Confidence::Certain,
             SOURCE,

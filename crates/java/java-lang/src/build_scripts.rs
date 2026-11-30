@@ -579,6 +579,7 @@ impl Provider<DocumentSpot, CompletionList> for BuildScriptSupport {
                 CompletionList {
                     entries,
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SOURCE,

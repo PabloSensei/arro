@@ -367,6 +367,9 @@ pub(crate) struct Completion {
     /// the members of its supertypes, the members of the root type of the language, or
     /// an entry the details do not place.
     groups: Vec<u8>,
+    /// The type of the expression came from the language rather than from the members of
+    /// the list: only then are the members of that type marked bold.
+    expression_known: bool,
     /// The typed prefix the list filters by, kept for the highlight of the rows.
     prefix: String,
     /// What the user chose before, by prefix: an entry of the same class that was taken
@@ -394,6 +397,8 @@ pub(crate) struct Completion {
 pub(crate) struct CompletionRow {
     pub left: String,
     pub right: Option<String>,
+    /// A member of the type of the expression: the list draws its name bold.
+    pub bold: bool,
     /// The entry is out of use: the row strikes its name through.
     pub deprecated: bool,
 }
@@ -416,6 +421,7 @@ impl Completion {
             case,
             preferred,
             None,
+            None,
             Vec::new(),
             false,
         )
@@ -430,6 +436,7 @@ impl Completion {
         case: CompletionCase,
         preferred: &'static [&'static str],
         root: Option<&str>,
+        expression: Option<&str>,
         usage: Vec<UsageEntry>,
         explicit: bool,
     ) -> Self {
@@ -439,7 +446,8 @@ impl Completion {
             .iter()
             .map(|entry| entry_class(entry, preferred))
             .collect();
-        let groups = completion_groups(&entries, &ranks, root);
+        let groups = completion_groups(&entries, &ranks, root, expression);
+        let expression_known = expression.is_some();
         let mut completion = Self {
             start,
             entries,
@@ -447,6 +455,7 @@ impl Completion {
             folded,
             ranks,
             groups,
+            expression_known,
             prefix: String::new(),
             usage,
             shown: Vec::new(),
@@ -530,6 +539,7 @@ impl Completion {
         CompletionRow {
             left,
             right,
+            bold: self.expression_known && self.groups.get(index) == Some(&MEMBER_OF_EXPRESSION),
             deprecated: entry.deprecated,
         }
     }
@@ -1102,13 +1112,15 @@ fn entry_class(entry: &CompletionEntry, preferred: &[&str]) -> u8 {
 /// The class of an entry that names a member of a type, rather than a type of its own.
 const MEMBER_RANK: u8 = 1;
 
-/// Where a member stands relative to the type of the expression. An entry that is not a
-/// member, or whose detail names no class, has no place: it keeps the order of its own
-/// class and is not one of the bold rows.
+/// Where a member stands relative to the type of the expression. A member whose detail
+/// names no class has no place: it keeps the order of its own class and is not one of the
+/// bold rows.
 const MEMBER_OF_EXPRESSION: u8 = 0;
 const MEMBER_OF_SUPERTYPE: u8 = 1;
 const MEMBER_OF_ROOT: u8 = 2;
 const MEMBER_UNPLACED: u8 = 3;
+/// An entry that is no member at all, such as a template: it follows every member.
+const NOT_A_MEMBER: u8 = 4;
 
 /// Whether an entry names a member of a type, a method or a field, rather than a type,
 /// a local or a template of its own.
@@ -1140,9 +1152,10 @@ fn owner_name(owner: &str) -> &str {
     owner.rsplit('.').next().unwrap_or(owner)
 }
 
-/// The type of the expression before the caret: the class that declares the most members
-/// of the list, unless the list has only the members of the root type. An answer that
-/// names the type itself does not reach the editor today, so the members tell it.
+/// The type of the expression before the caret, when the language did not name it: the
+/// class that declares the most members of the list, unless the list has only the members
+/// of the root type. The answer of an editor without the type from the language keeps an
+/// order of members, but no row is marked bold.
 fn expression_type(
     entries: &[CompletionEntry],
     ranks: &[u8],
@@ -1180,15 +1193,25 @@ fn expression_type(
 
 /// The place of every entry relative to the type of the expression. The list shows the
 /// members of that type first, then the members of its supertypes and interfaces, then
-/// the members of the root type of the language: the ones every value has.
-fn completion_groups(entries: &[CompletionEntry], ranks: &[u8], root: Option<&str>) -> Vec<u8> {
-    let expression = expression_type(entries, ranks, root);
+/// the members of the root type of the language: the ones every value has. An entry that
+/// is no member, such as a template, follows them all. The type of the expression comes
+/// from the provider when it read it from the text; otherwise the members of the list tell
+/// it.
+fn completion_groups(
+    entries: &[CompletionEntry],
+    ranks: &[u8],
+    root: Option<&str>,
+    expression: Option<&str>,
+) -> Vec<u8> {
+    let expression = expression
+        .map(simple_type)
+        .or_else(|| expression_type(entries, ranks, root));
     entries
         .iter()
         .enumerate()
         .map(|(index, entry)| {
             if ranks[index] != MEMBER_RANK || !is_member_entry(entry) {
-                return MEMBER_UNPLACED;
+                return NOT_A_MEMBER;
             }
             let Some(owner) = completion_owner(entry) else {
                 return MEMBER_UNPLACED;
@@ -1208,8 +1231,9 @@ fn completion_groups(entries: &[CompletionEntry], ranks: &[u8], root: Option<&st
         .collect()
 }
 
-/// The group an entry sorts by. An entry without a place keeps the order of its class, so
-/// it stays among the members of the expression rather than after the root type.
+/// The group an entry sorts by. A member whose details do not name its class keeps the
+/// order of its class, so it stays among the members of the expression rather than after
+/// the root type, while an entry that is no member follows every member.
 fn sort_group(group: u8) -> u8 {
     if group == MEMBER_UNPLACED {
         MEMBER_OF_EXPRESSION
@@ -1758,7 +1782,63 @@ fn completion_doc_rows_of(text: &str) -> Vec<CompletionDocRow> {
             });
         }
     }
+    for row in rows.iter_mut().filter(|row| !row.code) {
+        row.runs = word_runs(std::mem::take(&mut row.runs));
+    }
     rows
+}
+
+/// The runs of a row split into words, so that a row wraps between its words and not between
+/// its runs. A space stays at the end of the word before it, and a row never starts with one.
+fn word_runs(runs: Vec<DocRun>) -> Vec<DocRun> {
+    let mut out: Vec<DocRun> = Vec::new();
+    for run in runs {
+        let mut token = String::new();
+        let mut spaces = false;
+        for character in run.text.chars() {
+            let space = character.is_whitespace();
+            if space != spaces && !token.is_empty() {
+                push_word(&mut out, &run, std::mem::take(&mut token), spaces);
+            }
+            spaces = space;
+            token.push(character);
+        }
+        if !token.is_empty() {
+            push_word(&mut out, &run, token, spaces);
+        }
+    }
+    if let Some(last) = out.last_mut() {
+        let end = last.text.trim_end().len();
+        last.text.truncate(end);
+    }
+    out.retain(|run| !run.text.is_empty());
+    out
+}
+
+/// Adds a word, or the spaces after one, to the runs of a row. Spaces go to the run before them,
+/// and a word joins the run before it when that run has the same look and no space between.
+fn push_word(out: &mut Vec<DocRun>, run: &DocRun, token: String, spaces: bool) {
+    if spaces {
+        if let Some(last) = out.last_mut()
+            && !last.text.ends_with(' ')
+        {
+            last.text.push(' ');
+        }
+        return;
+    }
+    if let Some(last) = out.last_mut()
+        && !last.text.ends_with(' ')
+        && (last.code, last.strong, last.emphasis) == (run.code, run.strong, run.emphasis)
+    {
+        last.text.push_str(&token);
+        return;
+    }
+    out.push(DocRun {
+        text: token,
+        code: run.code,
+        strong: run.strong,
+        emphasis: run.emphasis,
+    });
 }
 
 impl DocRun {
@@ -3285,6 +3365,7 @@ impl EditorView {
                 case,
                 support.preferred_completion_names(),
                 support.root_completion_type(),
+                None,
                 usage.clone(),
                 explicit,
             );
@@ -3366,6 +3447,7 @@ impl EditorView {
                     case,
                     support.preferred_completion_names(),
                     support.root_completion_type(),
+                    list.expression_type.as_deref(),
                     usage,
                     explicit,
                 );
@@ -5070,6 +5152,7 @@ mod tests {
             CompletionCase::None,
             &[],
             Some("Object"),
+            None,
             Vec::new(),
             false,
         )
@@ -5099,6 +5182,102 @@ mod tests {
         );
     }
 
+    /// What the server answers for `owners.` where `owners` is a repository interface and
+    /// every member has the same `sortText`, the shape the real server sends: the method
+    /// the interface declares, the methods of its supertypes and the members of the root
+    /// type.
+    fn members_of_an_interface(expression: Option<&str>) -> Completion {
+        let entries = vec![
+            member_entry(
+                "findAll(Pageable pageable) : Page<Owner>",
+                "PagingAndSortingRepository.findAll(Pageable pageable) : Page<Owner>",
+                "999999035",
+            ),
+            member_entry(
+                "findByLastNameStartingWith(String lastName, Pageable pageable) : Page<Owner>",
+                "OwnerRepository.findByLastNameStartingWith(String lastName, Pageable pageable) : Page<Owner>",
+                "999999035",
+            ),
+            member_entry(
+                "findAll() : List<Owner>",
+                "ListCrudRepository.findAll() : List<Owner>",
+                "999999035",
+            ),
+            member_entry(
+                "findById(Integer id) : Optional<Owner>",
+                "CrudRepository.findById(Integer id) : Optional<Owner>",
+                "999999035",
+            ),
+            member_entry("wait() : void", "Object.wait() : void", "999999035"),
+            CompletionEntry {
+                label: "opt".to_owned(),
+                sort_text: Some("999999999".to_owned()),
+                kind: lang_api::CompletionKind::Snippet,
+                ..CompletionEntry::default()
+            },
+        ];
+        Completion::with_usage(
+            0,
+            entries,
+            true,
+            "",
+            CompletionCase::None,
+            &[],
+            Some("Object"),
+            expression,
+            Vec::new(),
+            false,
+        )
+    }
+
+    #[test]
+    fn a_member_declared_in_the_interface_comes_first_and_bold() {
+        let completion = members_of_an_interface(Some("OwnerRepository"));
+        let labels = completion.labels();
+        assert_eq!(
+            labels.first().map(String::as_str),
+            Some("findByLastNameStartingWith(String lastName, Pageable pageable) : Page<Owner>"),
+            "the method of the interface comes before the methods of its supertypes: {labels:?}"
+        );
+        assert!(
+            completion.label(0).bold,
+            "a member of the type of the expression is bold"
+        );
+        assert!(
+            !completion.label(1).bold,
+            "a member of a supertype is not bold: {:?}",
+            labels.get(1)
+        );
+        assert_eq!(
+            labels.get(labels.len() - 2).map(String::as_str),
+            Some("wait() : void"),
+            "the members of the root type follow the members of the supertypes: {labels:?}"
+        );
+        assert_eq!(
+            labels.last().map(String::as_str),
+            Some("opt"),
+            "a template follows every member: {labels:?}"
+        );
+    }
+
+    #[test]
+    fn without_the_type_from_the_text_the_members_still_keep_their_groups() {
+        // The list alone names the declaring types and not the type of the expression, so
+        // the most frequent owner stands for it. The order stays a member order; only the
+        // bold rows need the type of the expression.
+        let completion = members_of_an_interface(None);
+        let labels = completion.labels();
+        assert_eq!(
+            labels.get(labels.len() - 2).map(String::as_str),
+            Some("wait() : void"),
+            "the root type is still last among the members: {labels:?}"
+        );
+        assert!(
+            (0..labels.len()).all(|row| !completion.label(row).bold),
+            "no row is bold when the type of the expression is not known"
+        );
+    }
+
     #[test]
     fn a_frequent_choice_does_not_pass_the_group_of_its_member() {
         use crate::completion_usage::UsageEntry;
@@ -5122,6 +5301,7 @@ mod tests {
             CompletionCase::None,
             &[],
             Some("Object"),
+            None,
             usage.to_vec(),
             false,
         );

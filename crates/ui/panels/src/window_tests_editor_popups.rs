@@ -133,6 +133,7 @@ impl Provider<DocumentSpot, CompletionList> for PopupLanguage {
         let _ = reply.send(self.answer(CompletionList {
             entries: vec![entry("greet"), entry("greeting")],
             complete: true,
+            expression_type: None,
         }));
     }
 }

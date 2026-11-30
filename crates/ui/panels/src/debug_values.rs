@@ -6,7 +6,7 @@
 //! presentation hint of the variable and the hint of its scope. They need no window, so their
 //! tests run on every platform.
 
-use dap_client::{Scope, VariableHint};
+use dap_client::{Scope, ValueShape, VariableHint};
 
 /// The colour role of a piece of a value. The window maps each role to a theme colour.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -46,8 +46,15 @@ impl Piece {
 /// gives it, in braces, `{Type@id}`, and the text the adapter gives after the identity follows
 /// in quotes. An array whose identity comes as `(id=N)` is shown as `{Type[n]@N}`. A value
 /// without an identity is shown as it is.
-pub fn value_pieces(value: &str, type_name: &str, reference: i64) -> Vec<Piece> {
+///
+/// The text after the identity takes the shape of the value the language gave: a number has
+/// no quotes and the colour of a number, `{Box@12} 1`; a truth value is a keyword; a
+/// character keeps single quotes. A shape of `Plain` keeps the quotes of the adapter.
+pub fn value_pieces(value: &str, type_name: &str, reference: i64, shape: ValueShape) -> Vec<Piece> {
     let text = value.trim();
+    if let Some(piece) = boxed_piece(text, shape) {
+        return vec![piece];
+    }
     if is_quoted(text) {
         return vec![Piece::new(text, Tone::Text)];
     }
@@ -57,15 +64,37 @@ pub fn value_pieces(value: &str, type_name: &str, reference: i64) -> Vec<Piece> 
     if reference == 0 && is_number(text) {
         return vec![Piece::new(text, Tone::Number)];
     }
-    if let Some(pieces) = identity_pieces(text, type_name) {
+    if let Some(pieces) = identity_pieces(text, type_name, shape) {
         return pieces;
     }
     vec![Piece::new(value, Tone::Plain)]
 }
 
+/// The piece of a boxed value that comes without the identity of its box, as the text of a
+/// number, a truth value or a character. `None` when the value is not a boxed scalar.
+fn boxed_piece(text: &str, shape: ValueShape) -> Option<Piece> {
+    if shape == ValueShape::Plain
+        || text.is_empty()
+        || text.contains('@')
+        || matches!(text, "true" | "false" | "null")
+    {
+        return None;
+    }
+    let text = unquoted(text);
+    let piece = match shape {
+        ValueShape::Number if !text.chars().any(char::is_whitespace) => {
+            Piece::new(text, Tone::Number)
+        }
+        ValueShape::Boolean if matches!(text, "true" | "false") => Piece::new(text, Tone::Keyword),
+        ValueShape::Character => Piece::new(format!("'{text}'"), Tone::Text),
+        _ => return None,
+    };
+    Some(piece)
+}
+
 /// The identity of an object, `Type@id`, or of an array, `Type[n]` with its `(id=N)`, and the
 /// text after it. `None` when the value names neither.
-fn identity_pieces(text: &str, type_name: &str) -> Option<Vec<Piece>> {
+fn identity_pieces(text: &str, type_name: &str, shape: ValueShape) -> Option<Vec<Piece>> {
     let (head, rest) = split_head(text);
     if let Some((_, id)) = head.rsplit_once('@')
         && !id.is_empty()
@@ -73,7 +102,7 @@ fn identity_pieces(text: &str, type_name: &str) -> Option<Vec<Piece>> {
         let mut pieces = vec![Piece::new(format!("{{{head}}}"), Tone::Muted)];
         if !rest.is_empty() {
             pieces.push(Piece::new(" ", Tone::Plain));
-            pieces.push(Piece::new(quoted(rest), Tone::Text));
+            pieces.push(detail_piece(rest, shape));
         }
         return Some(pieces);
     }
@@ -85,6 +114,25 @@ fn identity_pieces(text: &str, type_name: &str) -> Option<Vec<Piece>> {
         return Some(vec![Piece::new(shown, Tone::Muted)]);
     }
     None
+}
+
+/// The text after the identity of an object, in the colour of the value the language shows
+/// there: a number, a truth value or a character without the quotes of the adapter's text,
+/// and the text of any other value in quotes, as the adapter gave it.
+fn detail_piece(rest: &str, shape: ValueShape) -> Piece {
+    if let Some(piece) = boxed_piece(rest, shape) {
+        return piece;
+    }
+    Piece::new(quoted(rest), Tone::Text)
+}
+
+/// The text without the quotes of a string or a character, as the adapter writes one.
+fn unquoted(text: &str) -> &str {
+    if is_quoted(text) {
+        &text[1..text.len() - 1]
+    } else {
+        text
+    }
 }
 
 /// The first word of a value and the text after it, trimmed.
@@ -223,12 +271,12 @@ mod tests {
     #[test]
     fn an_object_shows_its_identity_in_braces_and_no_type() {
         assert_eq!(
-            value_pieces("Thing@1", "Thing", 101),
+            value_pieces("Thing@1", "Thing", 101, ValueShape::Plain),
             vec![Piece::new("{Thing@1}", Tone::Muted)]
         );
         // An object without children has no handle of its own, but the same identity.
         assert_eq!(
-            value_pieces("Thing@1", "Thing", 0),
+            value_pieces("Thing@1", "Thing", 0, ValueShape::Plain),
             vec![Piece::new("{Thing@1}", Tone::Muted)]
         );
     }
@@ -236,7 +284,12 @@ mod tests {
     #[test]
     fn the_text_after_the_identity_of_an_object_follows_in_quotes() {
         assert_eq!(
-            value_pieces("Thing@1 Mock for Owner, hashCode: 1234", "Thing", 101),
+            value_pieces(
+                "Thing@1 Mock for Owner, hashCode: 1234",
+                "Thing",
+                101,
+                ValueShape::Plain
+            ),
             vec![
                 Piece::new("{Thing@1}", Tone::Muted),
                 Piece::new(" ", Tone::Plain),
@@ -246,13 +299,64 @@ mod tests {
     }
 
     #[test]
+    fn a_boxed_number_shows_its_value_after_the_identity_without_quotes() {
+        assert_eq!(
+            value_pieces("Integer@56 \"1\"", "Integer", 56, ValueShape::Number),
+            vec![
+                Piece::new("{Integer@56}", Tone::Muted),
+                Piece::new(" ", Tone::Plain),
+                Piece::new("1", Tone::Number),
+            ]
+        );
+        // The child the adapter names for the field of the box gives the same text.
+        assert_eq!(
+            value_pieces("Integer@56 1", "Integer", 56, ValueShape::Number),
+            vec![
+                Piece::new("{Integer@56}", Tone::Muted),
+                Piece::new(" ", Tone::Plain),
+                Piece::new("1", Tone::Number),
+            ]
+        );
+        // A number that comes without the identity of a box keeps the colour of a number.
+        assert_eq!(
+            value_pieces("\"2.5\"", "Double", 0, ValueShape::Number),
+            vec![Piece::new("2.5", Tone::Number)]
+        );
+    }
+
+    #[test]
+    fn a_boxed_truth_value_and_character_take_their_own_colours() {
+        assert_eq!(
+            value_pieces("Boolean@12 \"true\"", "Boolean", 12, ValueShape::Boolean),
+            vec![
+                Piece::new("{Boolean@12}", Tone::Muted),
+                Piece::new(" ", Tone::Plain),
+                Piece::new("true", Tone::Keyword),
+            ]
+        );
+        assert_eq!(
+            value_pieces("Character@12 \"a\"", "Character", 12, ValueShape::Character),
+            vec![
+                Piece::new("{Character@12}", Tone::Muted),
+                Piece::new(" ", Tone::Plain),
+                Piece::new("'a'", Tone::Text),
+            ]
+        );
+        // The box of a null holds nothing: null stays the keyword.
+        assert_eq!(
+            value_pieces("null", "Integer", 0, ValueShape::Number),
+            vec![Piece::new("null", Tone::Keyword)]
+        );
+    }
+
+    #[test]
     fn a_quoted_value_is_a_string_even_when_it_has_children() {
         assert_eq!(
-            value_pieces("\"abc\"", "String", 7),
+            value_pieces("\"abc\"", "String", 7, ValueShape::Plain),
             vec![Piece::new("\"abc\"", Tone::Text)]
         );
         assert_eq!(
-            value_pieces("\"abc\"", "String", 0),
+            value_pieces("\"abc\"", "String", 0, ValueShape::Plain),
             vec![Piece::new("\"abc\"", Tone::Text)]
         );
     }
@@ -260,19 +364,19 @@ mod tests {
     #[test]
     fn numbers_keywords_and_null_have_their_own_tones() {
         assert_eq!(
-            value_pieces("42", "int", 0),
+            value_pieces("42", "int", 0, ValueShape::Plain),
             vec![Piece::new("42", Tone::Number)]
         );
         assert_eq!(
-            value_pieces("-1.5E3", "double", 0),
+            value_pieces("-1.5E3", "double", 0, ValueShape::Plain),
             vec![Piece::new("-1.5E3", Tone::Number)]
         );
         assert_eq!(
-            value_pieces("true", "boolean", 0),
+            value_pieces("true", "boolean", 0, ValueShape::Plain),
             vec![Piece::new("true", Tone::Keyword)]
         );
         assert_eq!(
-            value_pieces("null", "Thing", 0),
+            value_pieces("null", "Thing", 0, ValueShape::Plain),
             vec![Piece::new("null", Tone::Keyword)]
         );
     }
@@ -280,11 +384,11 @@ mod tests {
     #[test]
     fn an_array_shows_its_type_and_its_identity() {
         assert_eq!(
-            value_pieces("int[3]  (id=45)", "int[]", 46),
+            value_pieces("int[3]  (id=45)", "int[]", 46, ValueShape::Plain),
             vec![Piece::new("{int[3]@45}", Tone::Muted)]
         );
         assert_eq!(
-            value_pieces("int[3]", "int[]", 46),
+            value_pieces("int[3]", "int[]", 46, ValueShape::Plain),
             vec![Piece::new("{int[3]}", Tone::Muted)]
         );
     }
@@ -292,7 +396,7 @@ mod tests {
     #[test]
     fn a_value_without_an_identity_is_shown_as_it_is() {
         assert_eq!(
-            value_pieces("ArrayList (2)", "ArrayList", 101),
+            value_pieces("ArrayList (2)", "ArrayList", 101, ValueShape::Plain),
             vec![Piece::new("ArrayList (2)", Tone::Plain)]
         );
     }

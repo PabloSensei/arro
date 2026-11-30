@@ -12,6 +12,8 @@ use serde_json::Value;
 use crate::{Result, cargo, conpty, helpers, notice};
 
 const EXE: &str = "arro.exe";
+/// The helper that sends Ctrl+C to a program Arro runs, see `proc_sup::Process::interrupt`.
+const CTRL_HELPER: &str = "ide-ctrl.exe";
 const PDB: &str = "arro.pdb";
 const PLATFORM: &str = "x86_64-pc-windows-msvc";
 const README_TEMPLATE: &str = include_str!("../../../dist/README.txt");
@@ -131,6 +133,15 @@ pub fn run(
     let copied = out.join(mcp_file_name());
     fs::copy(&shim, &copied)?;
     println!("{}", copied.display());
+    // Stop asks a program to end through this helper first, so the shutdown hooks of a
+    // server run; without it next to arro.exe every Stop kills the process.
+    let ctrl = target.join("release").join(CTRL_HELPER);
+    if !ctrl.is_file() {
+        return Err(format!("{} was not built", ctrl.display()).into());
+    }
+    let copied = out.join(CTRL_HELPER);
+    fs::copy(&ctrl, &copied)?;
+    println!("{}", copied.display());
 
     let conpty = conpty::install(&root, &out)?;
 
@@ -212,6 +223,7 @@ fn remove_old(out: &Path) -> Result {
     for name in [
         EXE,
         "arro-mcp.exe",
+        CTRL_HELPER,
         "README.txt",
         "run-arro.cmd",
         "THIRD-PARTY.txt",
@@ -525,6 +537,8 @@ pub(crate) fn build_release(root: &Path) -> Result {
             "ide",
             "--package",
             "ide-mcp",
+            "--package",
+            "ide-ctrl",
         ])
         .current_dir(root);
     check(&mut command)

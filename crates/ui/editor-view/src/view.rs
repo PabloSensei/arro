@@ -2490,6 +2490,19 @@ impl EditorView {
         )
     }
 
+    /// Whether each row of an open completion list is a member of the type of the
+    /// expression, which the list draws bold. A test reads it; the paint uses the same
+    /// flag.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn completion_bold(&self) -> Option<Vec<bool>> {
+        let completion = self.lsp.as_ref()?.completion.as_ref()?;
+        Some(
+            (0..completion.shown.len())
+                .map(|row| completion.label(row).bold)
+                .collect(),
+        )
+    }
+
     /// The sections and the labels of an open Alt+Enter list, in the order it shows
     /// them, and the preview lines of the selected row. A test reads them; nothing else
     /// does.
@@ -6710,6 +6723,7 @@ impl EditorView {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(theme.text)
+                                .when(parts.bold, |line| line.font_weight(FontWeight::BOLD))
                                 .child(left),
                         )
                         .children(parts.right.map(|right| {
@@ -6772,7 +6786,6 @@ impl EditorView {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(2.))
                                     .overflow_hidden()
                                     .when(code, |this| this.text_color(theme.text))
                                     .pl(px(row.indent as f32 * SPACE_S))

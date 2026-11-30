@@ -24,6 +24,7 @@ mod symbolize;
 #[cfg(test)]
 mod third_party_tests;
 mod tooltips;
+mod visual;
 
 use std::env;
 use std::error::Error;
@@ -74,7 +75,12 @@ commands:
   fetch-conpty               download the pinned ConPTY package into crates/services/terminal/vendor
   idea-keymap XML JSON       IntelliJ IDEA $default.xml to the keymap crate's JSON
   macos-keymap IN OUT        the Windows keymap of the keymap crate to its macOS one
-  icons --lucide DIR         generate assets/icons from the Lucide sources in DIR";
+  icons --lucide DIR         generate assets/icons from the Lucide sources in DIR
+  visual [--accept] [--only A,B] [--near X,Y] [--dir DIR] [--arro EXE] [--max-pixels N] [--jobs N]
+                             run the scenarios of tools/visual in real windows, compare their
+                             pictures with the accepted ones under DIR/baseline (DIR is
+                             target/visual by default) and write DIR/report.html; --accept
+                             takes the new pictures as the accepted ones";
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -131,6 +137,7 @@ fn main() -> ExitCode {
         ["symbolize", args @ ..] => symbolize_command(&root, args),
         ["release-assets", "--out", out] => release::run(Path::new(out)),
         ["icons", "--lucide", dir] => icons::run(&root, Path::new(dir)),
+        ["visual", args @ ..] => visual::run(&root, args),
         _ => Err(USAGE.into()),
     };
     match result {

@@ -56,6 +56,18 @@ fn the_appearance_page_lists_every_built_in_theme(cx: &mut TestAppContext) {
     ] {
         assert!(has(cx, window, selector), "{selector} is on the page");
     }
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let import = visual
+        .debug_bounds("settings-theme-import")
+        .expect("the import button is drawn");
+    let card = visual
+        .debug_bounds("theme-card-dark")
+        .expect("the dark card is drawn");
+    assert!(
+        import.size.width < card.size.width,
+        "Import keeps the width of its label, not the width of the page: {:?}",
+        import.size.width
+    );
 }
 
 #[ui_kit::gpui::test]

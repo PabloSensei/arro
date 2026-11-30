@@ -805,6 +805,14 @@ fn menu_level(
                     })
                 };
             }
+            // A scenario clicks a row by its path, `click:menu-2` or `click:menu-1-0`.
+            if cx.has_global::<crate::ScriptSpots>() {
+                let parts: Vec<String> = path.iter().map(|index| index.to_string()).collect();
+                row = row.child(crate::script_spot(
+                    true,
+                    format!("menu-{}", parts.join("-")),
+                ));
+            }
             #[cfg(any(test, feature = "test-support"))]
             {
                 let parts: Vec<String> = path.iter().map(|index| index.to_string()).collect();

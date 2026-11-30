@@ -634,7 +634,7 @@ fn the_project_tree_menu_creates_renames_deletes_and_copies(cx: &mut TestAppCont
         "the new file is in the tree"
     );
     right_click(cx, window, "tree-row-menu-made.txt");
-    crate::window_tests_menus::click_menu_row(cx, window, "Rename...");
+    crate::window_tests_menus::click_menu_path(cx, window, &["Refactor", "Rename..."]);
     draw(cx, window);
     press(
         cx,
@@ -666,7 +666,7 @@ fn the_project_tree_menu_creates_renames_deletes_and_copies(cx: &mut TestAppCont
     // Reveal in Explorer goes through the platform of the toolkit; the test platform
     // records the call and starts nothing.
     ui_kit::clear_revealed_paths();
-    crate::window_tests_menus::click_menu_row(cx, window, "Reveal in Explorer");
+    crate::window_tests_menus::click_menu_path(cx, window, &["Open In", "Reveal in Explorer"]);
     draw(cx, window);
     assert_eq!(ui_kit::revealed_paths(), vec![renamed.clone()]);
 
@@ -919,7 +919,7 @@ fn the_tree_menu_opens_the_local_history_of_a_file(cx: &mut TestAppContext) {
     show_project(cx, window);
 
     right_click(cx, window, "tree-row-README.txt");
-    crate::window_tests_menus::click_menu_row(cx, window, "Local History...");
+    crate::window_tests_menus::click_menu_path(cx, window, &["Local History", "Show History"]);
     cx.run_until_parked();
     draw(cx, window);
     let report = cx.update(|cx| crate::history_view::report(cx));

@@ -348,6 +348,7 @@ impl Provider<DocumentSpot, CompletionList> for StubLanguage {
             CompletionList {
                 entries,
                 complete: true,
+                expression_type: None,
             },
             Confidence::Certain,
             SOURCE,

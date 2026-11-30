@@ -371,7 +371,7 @@ impl SettingsView {
         let environment = cx
             .try_global::<ProjectEnvironmentGlobal>()
             .and_then(|global| global.0.clone());
-        let keymap_page = KeymapPage::new(weak.clone(), &workspace.main_menu(cx));
+        let keymap_page = KeymapPage::new(weak.clone(), &workspace.full_main_menu(cx));
         let repository = settings
             .build_tools
             .first
@@ -2457,7 +2457,8 @@ impl SettingsView {
             }));
         // The import sits under the note of the theme files. At the end of the list, under the
         // cards, it lay below the visible part of the page, across the edge of the dialog.
-        rows.insert(2, div().pt(px(SPACE_S)).child(import));
+        // A row of its own, so the button keeps the width of its label, as a button does.
+        rows.insert(2, div().pt(px(SPACE_S)).flex().child(import.flex_none()));
         rows
     }
 
