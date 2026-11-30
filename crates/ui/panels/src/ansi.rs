@@ -231,14 +231,24 @@ pub fn plain(text: &str) -> String {
 }
 
 /// The text of a line in the colours of the console, with no layout of its own. The
-/// places a search found are painted over those colours.
-pub fn highlighted(line: &Line, theme: &Theme, matches: &[Range<usize>]) -> StyledText {
+/// places a search found are painted over those colours, and the selection paints its
+/// background under them both.
+pub fn highlighted(
+    line: &Line,
+    theme: &Theme,
+    matches: &[Range<usize>],
+    selection: Option<Range<usize>>,
+) -> StyledText {
     let mut edges = vec![0, line.text.len()];
     for (range, _) in &line.spans {
         edges.push(range.start);
         edges.push(range.end);
     }
     for range in matches {
+        edges.push(range.start.min(line.text.len()));
+        edges.push(range.end.min(line.text.len()));
+    }
+    if let Some(range) = &selection {
         edges.push(range.start.min(line.text.len()));
         edges.push(range.end.min(line.text.len()));
     }
@@ -253,6 +263,9 @@ pub fn highlighted(line: &Line, theme: &Theme, matches: &[Range<usize>]) -> Styl
         let found = matches
             .iter()
             .any(|range| range.start <= start && range.end >= end);
+        let selected = selection
+            .as_ref()
+            .is_some_and(|range| range.start <= start && range.end >= end);
         let highlight = if found {
             HighlightStyle {
                 color: Some(theme.match_text),
@@ -266,6 +279,14 @@ pub fn highlighted(line: &Line, theme: &Theme, matches: &[Range<usize>]) -> Styl
                 .map_or_else(HighlightStyle::default, |(_, style)| {
                     console_highlight(style, theme)
                 })
+        };
+        let highlight = if selected {
+            HighlightStyle {
+                background_color: Some(theme.selection),
+                ..highlight
+            }
+        } else {
+            highlight
         };
         highlights.push((start..end, highlight));
     }

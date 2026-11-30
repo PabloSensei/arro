@@ -7,7 +7,7 @@ use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
 use editor_view::{Semantic, Spot};
-use runner::{TestEvent, TestRequest, TestRun, TestState, TestTree, TreeNode};
+use runner::{TestEvent, TestProvider, TestRequest, TestRun, TestState, TestTree, TreeNode};
 
 use super::*;
 use crate::console_links;
@@ -322,15 +322,24 @@ impl TestView {
             0 => String::new(),
             _ => format!(" – {}", summary_duration(duration)),
         };
-        let failed = counts.failed + counts.aborted;
-        match failed {
+        // A test that a failed assumption aborted did not fail: IDEA counts it with the
+        // skipped ones as ignored.
+        let ignored = counts.aborted + counts.skipped;
+        let ignored = match ignored {
+            0 => String::new(),
+            _ => format!(", ignored: {ignored}"),
+        };
+        match counts.failed {
             0 => (
-                format!("Tests passed: {} of {total} tests{took}", counts.passed),
+                format!(
+                    "Tests passed: {}{ignored} of {total} tests{took}",
+                    counts.passed
+                ),
                 "status/success",
             ),
-            _ => (
+            failed => (
                 format!(
-                    "Tests failed: {failed}, passed: {} of {total} tests{took}",
+                    "Tests failed: {failed}, passed: {}{ignored} of {total} tests{took}",
                     counts.passed
                 ),
                 "status/error",
@@ -802,6 +811,7 @@ impl RunPanel {
         self.tests.begin(request.clone());
         self.starting = true;
         let plan = cx.background_executor().spawn(async move {
+            let request = request_in_module(&*provider, &model, request);
             TestRun::start(&*provider, &model, &request).map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -1884,6 +1894,20 @@ pub(super) fn title_of(request: &TestRequest) -> String {
     }
 }
 
+/// The request with the module of its tests, when it names none, so that the build tool runs
+/// that module alone. The lookup reads the folders of the project, so the worker that plans
+/// the run calls it; the request the window keeps stays as the window started it.
+pub(super) fn request_in_module(
+    provider: &dyn TestProvider,
+    model: &ProjectModel,
+    mut request: TestRequest,
+) -> TestRequest {
+    if request.module.is_none() {
+        request.module = provider.request_module(model, &request);
+    }
+    request
+}
+
 /// A button of the bar of the test window: its icon, and its name for the tooltip. A toggle
 /// that is on keeps the selection colour.
 fn bar_button(
@@ -2173,6 +2197,28 @@ mod checks {
 
         assert_eq!(text, "Tests failed: 1, passed: 1 of 2 tests");
         assert_eq!(icon, "status/error");
+    }
+
+    #[test]
+    fn a_test_a_failed_assumption_aborted_is_ignored_not_failed() {
+        let mut view = TestView::new();
+        let events = [
+            TestEvent::Started(node("e", None, "Engine", None)),
+            TestEvent::Started(node("e/c", Some("e"), "UtilTest", None)),
+            TestEvent::Started(node("e/c/a", Some("e/c"), "a()", Some("a"))),
+            finished("e/c/a", TestOutcome::Passed),
+            TestEvent::Started(node("e/c/b", Some("e/c"), "b()", Some("b"))),
+            finished("e/c/b", TestOutcome::Aborted),
+        ];
+        for event in &events {
+            view.tree.apply(event);
+        }
+        view.finished = true;
+
+        let (text, icon) = view.summary();
+
+        assert_eq!(text, "Tests passed: 1, ignored: 1 of 2 tests");
+        assert_eq!(icon, "status/success");
     }
 
     #[test]

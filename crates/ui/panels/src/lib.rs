@@ -29,6 +29,7 @@ mod console_follow;
 mod console_input;
 mod console_links;
 mod console_search;
+mod console_selection;
 mod copy_class;
 mod coverage;
 mod create_test;
@@ -2766,3 +2767,15 @@ mod window_tests_t0534;
 
 #[cfg(test)]
 mod window_tests_t0535;
+
+#[cfg(test)]
+mod window_tests_compare_code_vision;
+
+#[cfg(test)]
+mod window_tests_t0541;
+
+#[cfg(test)]
+mod window_tests_console_selection;
+
+#[cfg(test)]
+mod window_tests_field_text;

@@ -64,6 +64,7 @@ impl JUnitTarget {
         let package = (suite.is_none() && !package.is_empty()).then(|| package.to_owned());
         TestRequest {
             module,
+            path: None,
             package,
             suite,
             case,

@@ -178,7 +178,10 @@ pub(crate) fn show_endpoint_menu(
 
 /// The test or class whose mark is on this line, from zero.
 pub(crate) fn request_at_line(view: &EditorView, line: usize, cx: &App) -> Option<TestRequest> {
-    site_at_line(view, line, cx).map(|site| request_of(&site))
+    site_at_line(view, line, cx).map(|site| TestRequest {
+        path: Some(view.path().to_path_buf()),
+        ..request_of(&site)
+    })
 }
 
 /// The test or class whose mark is on this line, from zero.

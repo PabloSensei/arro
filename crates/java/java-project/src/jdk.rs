@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use base::Result;
 use base::program::{executable, home_dir};
 
-use crate::pom::read_pom;
+use crate::pom::{effective_release, effective_release_with};
 
 /// Vendors install into these directories, each holds one JDK per subdirectory.
 const WINDOWS_VENDORS: &[&str] = &[
@@ -271,8 +271,14 @@ pub enum Requested {
 
 /// Looks through the places in the order from the architecture document. Reads files only.
 pub fn requested_jdk(root: &Path) -> Requested {
+    requested_with(root, None)
+}
+
+/// The same, with the local Maven repositories a caller names instead of the ones of the
+/// machine: a parent POM is looked up there, so a test reads only its own folders.
+fn requested_with(root: &Path, repositories: Option<&[PathBuf]>) -> Requested {
     let feature = version_file(root)
-        .or_else(|| pom_release(root))
+        .or_else(|| pom_release(root, repositories))
         .or_else(|| toolchain(root));
     if let Some(feature) = feature {
         return Requested::Feature(feature);
@@ -290,8 +296,15 @@ fn version_file(root: &Path) -> Option<u32> {
     feature_of(text.lines().next()?.trim())
 }
 
-fn pom_release(root: &Path) -> Option<u32> {
-    feature_of(&read_pom(&root.join("pom.xml")).ok()?.java_release?)
+/// The release of the POM, with the ones of its parents: a Maven project usually names
+/// its Java version in a parent that comes from the local repository.
+fn pom_release(root: &Path, repositories: Option<&[PathBuf]>) -> Option<u32> {
+    let file = root.join("pom.xml");
+    let release = match repositories {
+        Some(repositories) => effective_release_with(&file, repositories),
+        None => effective_release(&file),
+    };
+    feature_of(&release?)
 }
 
 /// A build script is a program, so this finds only the usual spellings.
@@ -567,5 +580,44 @@ mod tests {
         std::fs::create_dir_all(&nested).unwrap();
 
         assert_eq!(home_in(Family::MacOs, brew), nested);
+    }
+
+    fn write(file: &Path, text: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    #[test]
+    fn a_release_of_a_parent_in_the_local_repository_is_asked_for() {
+        let root = temp_dir("parent-repo");
+        let repository = temp_dir("parent-repo-repository");
+        write(
+            &root.join("pom.xml"),
+            "<project><parent><groupId>org.demo</groupId><artifactId>parent</artifactId>\
+             <version>2.0</version><relativePath/></parent><artifactId>app</artifactId></project>",
+        );
+        write(
+            &repository.join("org/demo/parent/2.0/parent-2.0.pom"),
+            "<project><groupId>org.demo</groupId><artifactId>parent</artifactId>\
+             <version>2.0</version><properties>\
+             <maven.compiler.release>21</maven.compiler.release></properties></project>",
+        );
+
+        assert_eq!(
+            requested_with(&root, Some(&[repository])),
+            Requested::Feature(21)
+        );
+    }
+
+    #[test]
+    fn a_parent_that_is_neither_on_disk_nor_in_a_repository_says_nothing() {
+        let root = temp_dir("parent-missing");
+        write(
+            &root.join("pom.xml"),
+            "<project><parent><groupId>org.demo</groupId><artifactId>parent</artifactId>\
+             <version>2.0</version><relativePath/></parent><artifactId>app</artifactId></project>",
+        );
+
+        assert_eq!(requested_with(&root, Some(&[])), Requested::Nothing);
     }
 }

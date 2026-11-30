@@ -398,6 +398,7 @@ impl HistoryView {
             let options = options.clone();
             cx.new(move |cx| {
                 let mut view = EditorView::open_text(path, old, true, style, cx);
+                view.mark_comparison_pane(cx);
                 view.set_options(options, cx);
                 view.lock_soft_wrap();
                 view
@@ -412,6 +413,7 @@ impl HistoryView {
                 let path = path.clone();
                 cx.new(move |cx| {
                     let mut view = EditorView::open_text(path, current, false, style, cx);
+                    view.mark_comparison_pane(cx);
                     view.set_options(options, cx);
                     view.lock_soft_wrap();
                     view
@@ -423,6 +425,7 @@ impl HistoryView {
                 let path = path.clone();
                 cx.new(move |cx| {
                     let mut view = EditorView::open_text(path, current, false, style, cx);
+                    view.mark_comparison_pane(cx);
                     view.set_options(options, cx);
                     view.lock_soft_wrap();
                     view

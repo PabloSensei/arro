@@ -545,10 +545,10 @@ pub struct FieldHint {
     pub color: Hsla,
 }
 
-/// The parts of a field for drawing: its text split at the selection, with the caret bar
-/// between them. `text_color` is the colour of the unselected text. `mouse` connects the
-/// field to the pointer and to its menu; a field whose owner is not connected passes
-/// [`FieldMouse::off`].
+/// The rows of a field for drawing: each line is one text, with its selection highlighted in
+/// it and its caret drawn over it. `text_color` is the colour of the unselected text. `mouse`
+/// connects the field to the pointer and to its menu; a field whose owner is not connected
+/// passes [`FieldMouse::off`].
 #[allow(clippy::too_many_arguments)]
 pub fn text_field_children(
     mouse: FieldMouse,
@@ -795,11 +795,16 @@ fn field_children_hinted(
     let lines = mouse.is_on().then(|| text_field_mouse::lines(ranges.len()));
     let mut children = Vec::new();
     for (index, range) in ranges.iter().enumerate() {
-        let mut row = div().flex().items_center().flex_none().whitespace_nowrap();
+        let mut row = div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .whitespace_nowrap()
+            .text_color(look.text);
         if multiline {
             row = row.h(px(look.caret_height));
         }
-        row = row.children(range_children(name, field, range.clone(), look));
+        row = row.children(line_children(name, field, range.clone(), look));
         if let Some(hint) = hint.filter(|_| index == 0 && field.text.is_empty()) {
             row = row.child(hint_text(name, hint));
         }
@@ -841,67 +846,139 @@ fn line_ranges(field: &TextField, multiline: bool) -> Vec<Range<usize>> {
     }
 }
 
-/// The parts of the field that lie on one line. The caret is placed only when it belongs
-/// to this line, and the fallback at the end keeps it on an empty line.
-fn range_children(
+/// The parts of one line of a field. The text of the line is one element, its selection is
+/// highlighted in it, and the caret and the selection are drawn over it by [`marks`], so that
+/// neither moves a glyph. An empty line has no text to move, so its caret stays in the flow,
+/// before the hint of the field.
+fn line_children(
     name: Option<&'static str>,
     field: &TextField,
     line: Range<usize>,
     look: Look,
 ) -> Vec<AnyElement> {
+    let caret = (look.show_caret && field.caret >= line.start && field.caret <= line.end)
+        .then(|| field.caret - line.start);
+    if line.is_empty() {
+        return caret
+            .map(|_| caret_bar(look.caret, look.caret_height, name))
+            .into_iter()
+            .collect();
+    }
     let selection = field.selection();
-    let selected_start = selection.start.clamp(line.start, line.end);
-    let selected_end = selection.end.clamp(line.start, line.end);
-    let mut parts: Vec<(Range<usize>, bool)> = Vec::new();
-    if selected_start > line.start {
-        parts.push((line.start..selected_start, false));
-    }
-    if selected_start < selected_end {
-        parts.push((selected_start..selected_end, true));
-    }
-    if selected_end < line.end {
-        parts.push((selected_end..line.end, false));
-    }
-    let caret_in_line = look.show_caret && field.caret >= line.start && field.caret <= line.end;
-    let mut children = Vec::new();
-    let mut caret_placed = false;
-    for (range, selected) in parts {
-        let caret_here = caret_in_line
-            && !caret_placed
-            && field.caret >= range.start
-            && field.caret <= range.end;
-        let split = if caret_here { field.caret } else { range.end };
-        if split > range.start {
-            children.push(segment(
-                name,
-                &field.text[range.start..split],
-                selected,
-                look,
-            ));
-        }
-        if caret_here {
-            children.push(caret(look.caret, look.caret_height, name));
-            caret_placed = true;
-            if range.end > split {
-                children.push(segment(name, &field.text[split..range.end], selected, look));
-            }
-        }
-    }
-    if caret_in_line && !caret_placed {
-        children.push(caret(look.caret, look.caret_height, name));
+    let start = selection.start.clamp(line.start, line.end);
+    let end = selection.end.clamp(line.start, line.end);
+    let selected = (start < end).then(|| start - line.start..end - line.start);
+
+    // A line holds no line break: a break in a single-line field is shown as a space, as the
+    // mouse measures it. The byte offsets stay the same.
+    let text = field.text[line].replace('\n', " ");
+    let highlight = HighlightStyle {
+        color: Some(look.selected),
+        background_color: Some(look.selection),
+        ..Default::default()
+    };
+    let styled = crate::highlighted_text(text.clone(), selected.clone(), highlight);
+    let layout = styled.layout().clone();
+    let element = div()
+        .flex_none()
+        .when_some(name, |this, name| {
+            this.debug_selector(move || format!("{name}-text"))
+        })
+        .child(styled);
+    #[cfg(any(test, feature = "test-support"))]
+    let element = match name {
+        Some(name) => element.child(crate::bounds_probe(
+            format!("{name}-text"),
+            Some(text.into()),
+        )),
+        None => element,
+    };
+    let mut children = vec![element.into_any_element()];
+    if caret.is_some() || selected.is_some() {
+        children.push(marks(name, layout, caret, selected, look));
     }
     children
 }
 
-fn segment(name: Option<&'static str>, text: &str, selected: bool, look: Look) -> AnyElement {
+/// The caret and the selection of a line, drawn over its text. Each one is laid out and painted
+/// on its own, at the x that the layout of the text gives its index, so it takes no room in the
+/// row. Both are centred on the row, as the text is.
+fn marks(
+    name: Option<&'static str>,
+    layout: TextLayout,
+    caret: Option<usize>,
+    selected: Option<Range<usize>>,
+    look: Look,
+) -> AnyElement {
+    let (color, height) = (look.caret, look.caret_height);
+    canvas(
+        move |bounds, window, cx| {
+            let mut parts = Vec::new();
+            if let Some(index) = caret {
+                let origin = point(
+                    bounds.left() + x_at(&layout, index),
+                    bounds.top() + offset_in(bounds.size.height, px(height)),
+                );
+                let mut bar = caret_bar(color, height, name);
+                bar.prepaint_as_root(
+                    origin,
+                    size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+                parts.push(bar);
+            }
+            if let Some(range) = selected {
+                let line_height = layout.line_height();
+                let start = x_at(&layout, range.start);
+                let origin = point(
+                    bounds.left() + start,
+                    bounds.top() + offset_in(bounds.size.height, line_height),
+                );
+                let mut mark = selection_mark(name, x_at(&layout, range.end) - start, line_height);
+                mark.prepaint_as_root(
+                    origin,
+                    size(AvailableSpace::MinContent, AvailableSpace::MinContent),
+                    window,
+                    cx,
+                );
+                parts.push(mark);
+            }
+            parts
+        },
+        |_, mut parts, window, cx| {
+            for part in &mut parts {
+                part.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
+/// The x of the byte `index` of a line, from the left of its text. It comes from the layout that
+/// paints the text, so the caret stands where the glyphs are drawn.
+fn x_at(layout: &TextLayout, index: usize) -> Pixels {
+    layout
+        .line_layout_for_index(index)
+        .map_or(px(0.), |line| line.unwrapped_layout.x_for_index(index))
+}
+
+/// Where a box of `inner` height starts when it is centred in a box of `outer` height.
+fn offset_in(outer: Pixels, inner: Pixels) -> Pixels {
+    (outer - inner) / 2.
+}
+
+/// The box of a selection. It paints nothing, since the highlight is in the text; a named field
+/// marks it with `{name}-selection`, and the tests of the window read its bounds.
+fn selection_mark(name: Option<&'static str>, width: Pixels, height: Pixels) -> AnyElement {
     div()
-        .whitespace_nowrap()
-        .text_color(if selected { look.selected } else { look.text })
-        .when(selected, |this| this.bg(look.selection))
-        .when_some(name.filter(|_| selected), |this, name| {
+        .w(width)
+        .h(height)
+        .when_some(name, |this, name| {
             this.debug_selector(move || format!("{name}-selection"))
         })
-        .child(text.to_owned())
         .into_any_element()
 }
 
@@ -927,7 +1004,8 @@ fn hint_text(name: Option<&'static str>, hint: FieldHint) -> AnyElement {
     text.into_any_element()
 }
 
-fn caret(color: Hsla, height: f32, name: Option<&'static str>) -> AnyElement {
+/// The caret bar: 1.5 pixels wide, and `height` tall. A named field marks it with `{name}-caret`.
+fn caret_bar(color: Hsla, height: f32, name: Option<&'static str>) -> AnyElement {
     div()
         .flex_none()
         .w(px(1.5))

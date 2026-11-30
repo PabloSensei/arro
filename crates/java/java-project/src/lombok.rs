@@ -38,29 +38,9 @@ impl LocalRepositories {
     /// `settings.xml` a build passed explicitly; `gradle_home` is the Gradle user home
     /// when the project names one.
     pub fn detect(settings: Option<&Path>, gradle_home: Option<&Path>) -> Self {
-        let mut maven = Vec::new();
-        if let Some(home) = env::var_os("MAVEN_USER_HOME").map(PathBuf::from) {
-            // The variable names the user home, whose repository is `repository`. A
-            // caller may also point it straight at a repository.
-            maven.push(home.clone());
-            maven.push(home.join("repository"));
-            if let Some(declared) = local_repository(&home.join("settings.xml")) {
-                maven.push(declared);
-            }
-        }
-        if let Some(home) = user_home() {
-            let dot_m2 = home.join(".m2");
-            if let Some(declared) = local_repository(&dot_m2.join("settings.xml")) {
-                maven.push(declared);
-            }
-            maven.push(dot_m2.join("repository"));
-        }
-        if let Some(settings) = settings
-            && let Some(declared) = local_repository(settings)
-        {
-            maven.push(declared);
-        }
-        dedup(&mut maven);
+        let maven_user_home = env::var_os("MAVEN_USER_HOME").map(PathBuf::from);
+        let home = user_home();
+        let maven = maven_repositories(maven_user_home.as_deref(), home.as_deref(), settings);
 
         let gradle_home = gradle_home
             .map(Path::to_path_buf)
@@ -72,6 +52,42 @@ impl LocalRepositories {
             .collect();
         Self { maven, gradle }
     }
+}
+
+/// The local Maven repositories of a machine, in the order to search: `MAVEN_USER_HOME`,
+/// which names the user home or the repository itself, the `localRepository` of its
+/// settings, the one of the settings of the user, then `~/.m2/repository`. `settings` is a
+/// file a build passed explicitly. The environment is a parameter, so a test names its own
+/// folders and never reads the ones of the machine.
+pub fn maven_repositories(
+    maven_user_home: Option<&Path>,
+    home: Option<&Path>,
+    settings: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut maven = Vec::new();
+    if let Some(home) = maven_user_home {
+        // The variable names the user home, whose repository is `repository`. A caller
+        // may also point it straight at a repository.
+        maven.push(home.to_path_buf());
+        maven.push(home.join("repository"));
+        if let Some(declared) = local_repository(&home.join("settings.xml")) {
+            maven.push(declared);
+        }
+    }
+    if let Some(home) = home {
+        let dot_m2 = home.join(".m2");
+        if let Some(declared) = local_repository(&dot_m2.join("settings.xml")) {
+            maven.push(declared);
+        }
+        maven.push(dot_m2.join("repository"));
+    }
+    if let Some(settings) = settings
+        && let Some(declared) = local_repository(settings)
+    {
+        maven.push(declared);
+    }
+    dedup(&mut maven);
+    maven
 }
 
 fn user_home() -> Option<PathBuf> {

@@ -182,12 +182,23 @@ fn send_eof_in_the_console_menu_ends_the_input_of_the_program(cx: &mut TestAppCo
 
     let line = bounds_of(cx, window, "run-console-input");
     right_click_at(cx, window, line.center());
-    let entry = bounds_of(cx, window, "menu-0");
+    let index = window
+        .read_with(cx, |workspace, _| {
+            workspace.menu_entries().and_then(|entries| {
+                entries
+                    .iter()
+                    .position(|entry| entry.label.as_ref() == "Send EOF")
+            })
+        })
+        .unwrap()
+        .expect("the console menu has a row: Send EOF");
+    let selector: &'static str = Box::leak(format!("menu-{index}").into_boxed_str());
+    let entry = bounds_of(cx, window, selector);
     assert!(
         entry.size.height > px(0.),
         "the console menu has a row: Send EOF"
     );
-    click(cx, window, "menu-0");
+    click(cx, window, selector);
 
     wait_for(cx, "the program to see the end of its input", |cx| {
         text(cx, &panel).iter().any(|line| line.contains("ended"))

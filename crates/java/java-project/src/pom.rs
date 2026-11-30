@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use base::Result;
 use project_model::{BuildProfile, MAIN_UNIT, Module, ProjectModel, TEST_UNIT, Unit};
@@ -13,6 +14,11 @@ const RELEASE_PROPERTIES: &[&str] = &[
     "java.version",
 ];
 
+/// How many POMs a chain of parents holds before it is taken as broken.
+const MAX_PARENTS: usize = 10;
+/// How deep a `${name}` that names another `${name}` is followed before the text stays.
+const MAX_EXPANSION: usize = 10;
+
 /// What one POM says by itself, with no parent POM read and no dependency resolved.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Pom {
@@ -23,7 +29,22 @@ pub struct Pom {
     pub source_dir: Option<String>,
     pub test_source_dir: Option<String>,
     pub java_release: Option<String>,
+    /// The properties of the POM as written, without the ones of the parents.
+    pub properties: HashMap<String, String>,
+    pub parent: Option<PomParent>,
     pub profiles: Vec<PomProfile>,
+}
+
+/// The `<parent>` section of a POM as written.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PomParent {
+    pub group: Option<String>,
+    pub artifact: Option<String>,
+    pub version: Option<String>,
+    /// `<relativePath>` as written: an empty value tells Maven not to look on disk, so
+    /// it is `Some("")`; an absent element keeps `None` and means the default
+    /// `../pom.xml`.
+    pub relative_path: Option<String>,
 }
 
 /// One profile a POM declares. The window shows it; nothing here decides whether it is
@@ -43,11 +64,18 @@ pub fn read_pom(file: &Path) -> Result<Pom> {
     let document =
         Document::parse(&text).map_err(|error| format!("{}: {error}", file.display()))?;
     let project = document.root_element();
-    let parent = child(project, "parent");
-    let inherited = |name| parent.and_then(|parent| text_of(parent, name));
+    let parent_node = child(project, "parent");
+    let inherited = |name| parent_node.and_then(|parent| text_of(parent, name));
     let build = child(project, "build");
     let properties = properties_of(project);
     let expand = |value: String| expand(&value, &properties);
+    let parent = parent_node.map(|node| PomParent {
+        group: text_of(node, "groupId").map(expand),
+        artifact: text_of(node, "artifactId").map(expand),
+        version: text_of(node, "version").map(expand),
+        relative_path: child(node, "relativePath")
+            .map(|node| node.text().unwrap_or_default().trim().to_owned()),
+    });
     Ok(Pom {
         group: text_of(project, "groupId")
             .or_else(|| inherited("groupId"))
@@ -75,6 +103,8 @@ pub fn read_pom(file: &Path) -> Result<Pom> {
             .iter()
             .find_map(|name| properties.get(*name))
             .map(|value| expand(value.clone())),
+        properties: properties.clone(),
+        parent,
         profiles: profiles_of(project),
     })
 }
@@ -117,6 +147,154 @@ fn expand(value: &str, properties: &HashMap<String, String>) -> String {
         .and_then(|rest| rest.strip_suffix('}'));
     let found = inner.and_then(|name| properties.get(name));
     found.map_or_else(|| value.to_owned(), Clone::clone)
+}
+
+/// The release the POM at `file` asks for: the first of `RELEASE_PROPERTIES` that the POM
+/// or one of its parents declares, with `${name}` expanded by the properties of the whole
+/// chain, the nearest POM winning. Parents are found by `relativePath` first, then in the
+/// local Maven repositories of the machine. Reads files only and downloads nothing; a
+/// parent that is not there ends the chain.
+pub fn effective_release(file: &Path) -> Option<String> {
+    effective_release_in(file, Repositories::Machine(None))
+}
+
+/// The same, with the local repositories a caller names instead of the ones of the
+/// machine, so a test reads only its own folders.
+pub fn effective_release_with(file: &Path, repositories: &[PathBuf]) -> Option<String> {
+    effective_release_in(file, Repositories::Given(repositories))
+}
+
+fn effective_release_in(file: &Path, mut repositories: Repositories<'_>) -> Option<String> {
+    let properties = chain_properties(file, &mut repositories);
+    let value = RELEASE_PROPERTIES
+        .iter()
+        .find_map(|name| properties.get(*name))?;
+    Some(expand_chain(value, &properties, MAX_EXPANSION))
+}
+
+/// Where the parents of a POM are looked up: the folders a caller names, or the local
+/// repositories of the machine, which are read only when a parent is first needed.
+enum Repositories<'a> {
+    Given(&'a [PathBuf]),
+    Machine(Option<Vec<PathBuf>>),
+}
+
+impl Repositories<'_> {
+    fn get(&mut self) -> &[PathBuf] {
+        match self {
+            Self::Given(paths) => paths,
+            Self::Machine(cache) => cache.get_or_insert_with(machine_repositories).as_slice(),
+        }
+    }
+}
+
+/// `MAVEN_USER_HOME` and the settings of the user, read on the first parent that is not
+/// on disk, so a test that names its own repositories never touches them.
+fn machine_repositories() -> Vec<PathBuf> {
+    let maven_user_home = env::var_os("MAVEN_USER_HOME").map(PathBuf::from);
+    let home = base::program::home_dir();
+    crate::lombok::maven_repositories(maven_user_home.as_deref(), home.as_deref(), None)
+}
+
+/// The properties of a POM and its parents, nearest first: a name that two POMs declare
+/// keeps the value of the nearer one.
+fn chain_properties(file: &Path, repositories: &mut Repositories<'_>) -> HashMap<String, String> {
+    let mut properties = HashMap::new();
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut current = Some(file.to_owned());
+    for _ in 0..MAX_PARENTS {
+        let Some(pom_file) = current else {
+            break;
+        };
+        // A chain that comes back to a file it has read is broken, and stops there.
+        let real = fs::canonicalize(&pom_file).unwrap_or_else(|_| pom_file.clone());
+        if seen.contains(&real) {
+            break;
+        }
+        seen.push(real);
+        let Ok(pom) = read_pom(&pom_file) else {
+            break;
+        };
+        for (name, value) in &pom.properties {
+            properties
+                .entry(name.clone())
+                .or_insert_with(|| value.clone());
+        }
+        current = pom
+            .parent
+            .as_ref()
+            .and_then(|parent| parent_file(&pom_file, parent, repositories));
+    }
+    properties
+}
+
+/// The POM a `<parent>` section names: the file its `relativePath` points at when it
+/// carries the same group and artifact, then the same place in a local repository. The
+/// version of the file on disk is not compared, as the section may name a newer one.
+/// `None` when neither has it.
+fn parent_file(
+    file: &Path,
+    parent: &PomParent,
+    repositories: &mut Repositories<'_>,
+) -> Option<PathBuf> {
+    let base = file.parent()?;
+    let relative = match &parent.relative_path {
+        Some(relative) if relative.is_empty() => None,
+        Some(relative) => Some(base.join(relative)),
+        None => Some(base.join("../pom.xml")),
+    };
+    if let Some(candidate) = relative {
+        let candidate = if candidate.is_dir() {
+            candidate.join("pom.xml")
+        } else {
+            candidate
+        };
+        if carries(&candidate, parent) {
+            return Some(candidate);
+        }
+    }
+    let group = parent.group.as_deref()?;
+    let artifact = parent.artifact.as_deref()?;
+    let version = parent.version.as_deref()?;
+    let folder = Path::new(&group.replace('.', "/"))
+        .join(artifact)
+        .join(version);
+    let name = format!("{artifact}-{version}.pom");
+    repositories
+        .get()
+        .iter()
+        .map(|repository| repository.join(&folder).join(&name))
+        .find(|path| path.is_file())
+}
+
+/// Whether the file is a POM of the group and artifact the parent section names.
+fn carries(file: &Path, parent: &PomParent) -> bool {
+    if parent.artifact.is_none() {
+        return false;
+    }
+    let Ok(pom) = read_pom(file) else {
+        return false;
+    };
+    pom.group == parent.group && pom.artifact == parent.artifact
+}
+
+/// `${name}` through the properties of a chain: a name that leads back to itself keeps
+/// the text it had.
+fn expand_chain(value: &str, properties: &HashMap<String, String>, depth: usize) -> String {
+    let text = value.trim();
+    let Some(name) = text
+        .strip_prefix("${")
+        .and_then(|rest| rest.strip_suffix('}'))
+    else {
+        return text.to_owned();
+    };
+    let Some(found) = properties.get(name) else {
+        return text.to_owned();
+    };
+    if depth == 0 {
+        return found.trim().to_owned();
+    }
+    expand_chain(found, properties, depth - 1)
 }
 
 /// The profiles a POM declares, in the order of the file.
@@ -284,6 +462,27 @@ mod tests {
     fn write_pom(directory: &Path, text: &str) {
         fs::create_dir_all(directory).unwrap();
         fs::write(directory.join("pom.xml"), text).unwrap();
+    }
+
+    fn write_file(file: &Path, text: &str) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, text).unwrap();
+    }
+
+    /// A POM of a parent with the properties given.
+    fn parent_pom(artifact: &str, version: &str, properties: &str) -> String {
+        format!(
+            "<project><groupId>demo</groupId><artifactId>{artifact}</artifactId>\
+             <version>{version}</version><properties>{properties}</properties></project>"
+        )
+    }
+
+    /// A POM of a project with the artifact and the parent section given.
+    fn project_pom(artifact: &str, parent: &str, properties: &str) -> String {
+        format!(
+            "<project><parent>{parent}</parent><artifactId>{artifact}</artifactId>\
+             <properties>{properties}</properties></project>"
+        )
     }
 
     const PARENT: &str = r#"<?xml version="1.0"?>
@@ -490,5 +689,154 @@ mod tests {
             model.profiles[1].source.as_deref(),
             Some(root.join("core").join("pom.xml").as_path())
         );
+    }
+
+    #[test]
+    fn a_release_of_a_parent_in_the_local_repository_is_used() {
+        let root = temp_dir("parent-repo");
+        let repository = temp_dir("parent-repo-repository");
+        write_pom(
+            &root,
+            &project_pom(
+                "app",
+                "<groupId>demo</groupId><artifactId>parent</artifactId>\
+                 <version>2.0</version><relativePath/>",
+                "",
+            ),
+        );
+        write_file(
+            &repository.join("demo/parent/2.0/parent-2.0.pom"),
+            &parent_pom(
+                "parent",
+                "2.0",
+                "<maven.compiler.release>21</maven.compiler.release>",
+            ),
+        );
+
+        assert_eq!(
+            effective_release_with(&root.join("pom.xml"), &[repository]).as_deref(),
+            Some("21")
+        );
+    }
+
+    #[test]
+    fn a_parent_on_disk_is_found_by_the_default_relative_path() {
+        let holder = temp_dir("parent-relative");
+        let root = holder.join("project");
+        write_pom(
+            &holder,
+            &parent_pom("parent", "2.0", "<java.version>17</java.version>"),
+        );
+        write_pom(
+            &root,
+            &project_pom(
+                "app",
+                "<groupId>demo</groupId><artifactId>parent</artifactId><version>2.0</version>",
+                "",
+            ),
+        );
+
+        assert_eq!(
+            effective_release_with(&root.join("pom.xml"), &[]).as_deref(),
+            Some("17")
+        );
+    }
+
+    #[test]
+    fn a_property_of_a_parent_names_the_release_and_the_nearest_one_wins() {
+        let above = temp_dir("parent-property");
+        let child = above.join("child");
+        let root = child.join("app");
+        write_pom(
+            &above,
+            &parent_pom("above", "3.0", "<java.level>8</java.level>"),
+        );
+        write_pom(
+            &child,
+            &project_pom(
+                "child",
+                "<groupId>demo</groupId><artifactId>above</artifactId><version>3.0</version>",
+                "<java.level>17</java.level>",
+            ),
+        );
+        write_pom(
+            &root,
+            &project_pom(
+                "app",
+                "<groupId>demo</groupId><artifactId>child</artifactId><version>3.0</version>",
+                "<maven.compiler.release>${java.level}</maven.compiler.release>",
+            ),
+        );
+
+        assert_eq!(
+            effective_release_with(&root.join("pom.xml"), &[]).as_deref(),
+            Some("17")
+        );
+    }
+
+    #[test]
+    fn a_chain_of_parents_that_points_in_a_circle_ends() {
+        let root = temp_dir("parent-circle");
+        write_pom(
+            &root,
+            &project_pom(
+                "a",
+                "<groupId>demo</groupId><artifactId>b</artifactId><version>1.0</version>\
+                 <relativePath>b</relativePath>",
+                "<maven.compiler.release>21</maven.compiler.release>",
+            ),
+        );
+        write_pom(
+            &root.join("b"),
+            &project_pom(
+                "b",
+                "<groupId>demo</groupId><artifactId>a</artifactId><version>1.0</version>\
+                 <relativePath>..</relativePath>",
+                "",
+            ),
+        );
+
+        assert_eq!(
+            effective_release_with(&root.join("pom.xml"), &[]).as_deref(),
+            Some("21")
+        );
+    }
+
+    #[test]
+    fn a_parent_that_is_not_there_leaves_no_release() {
+        let root = temp_dir("parent-missing");
+        write_pom(
+            &root,
+            &project_pom(
+                "app",
+                "<groupId>demo</groupId><artifactId>parent</artifactId>\
+                 <version>2.0</version><relativePath/>",
+                "",
+            ),
+        );
+
+        assert_eq!(effective_release_with(&root.join("pom.xml"), &[]), None);
+    }
+
+    #[test]
+    fn an_empty_relative_path_looks_only_in_the_repository() {
+        let holder = temp_dir("parent-empty-relative");
+        let root = holder.join("project");
+        // The file the default path would find, which an empty element ignores.
+        write_pom(
+            &holder,
+            &parent_pom("parent", "2.0", "<java.version>9</java.version>"),
+        );
+        write_pom(
+            &root,
+            &project_pom(
+                "app",
+                "<groupId>demo</groupId><artifactId>parent</artifactId>\
+                 <version>2.0</version><relativePath/>",
+                "",
+            ),
+        );
+
+        assert_eq!(effective_release_with(&root.join("pom.xml"), &[]), None);
     }
 }

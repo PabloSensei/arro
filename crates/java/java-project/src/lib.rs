@@ -53,7 +53,7 @@ pub use jdk::{
 pub use level::set_language_level;
 pub use lombok::{
     LOMBOK_ARTIFACT, LOMBOK_GROUP, LocalRepositories, Lombok, LombokDependency, find_lombok,
-    find_lombok_in_build_files, resolve_lombok,
+    find_lombok_in_build_files, maven_repositories, resolve_lombok,
 };
 pub use maven::{
     Maven, MavenHome, MavenOrigin, MissingMaven, bundled_home, find_maven, find_maven_home,
@@ -67,12 +67,14 @@ pub use migrations::{
     MISSING_INCLUDE, MigrationVersion, Model, Name, NameError, Next, State, Tool, checksum,
     new_file_name, parse_changelog, parse_name, scan, snake_case, states,
 };
-pub use pom::{Pom, PomProfile, read_pom, scan_poms};
+pub use pom::{
+    Pom, PomParent, PomProfile, effective_release, effective_release_with, read_pom, scan_poms,
+};
 pub use sources::{
     FetchError, Fetched, MAVEN_CENTRAL, SourceLocation, SourceStore, fetch, repositories_of,
     source_location,
 };
-pub use test_runs::{TEST_LISTENER, TestHook, TestSelection};
+pub use test_runs::{TEST_LISTENER, TestHook, TestSelection, module_of_tests};
 pub use tool_download::download_agent;
 pub use updates::{BuildFile, Metadata, Slot, Updates, Version, VersionSource, kind_of, slot_at};
 pub use wrapper::{

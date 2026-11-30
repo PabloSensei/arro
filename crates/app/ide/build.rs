@@ -81,6 +81,23 @@ fn main() {
     println!("cargo:rustc-env=IDE_BUILD_DATE={}", today());
     println!("cargo:rustc-env=IDE_CHANNEL={channel}");
     embed_resources();
+    stack_size();
+}
+
+/// Gives the main thread room for the nested elements of a window. GPUI lays out and
+/// paints the element tree recursively, and a debug build has frames several times larger
+/// than a release one: the editor window with its panels and a popup already take almost
+/// the whole default megabyte, and a rich documentation answer is enough to finish it. The
+/// platform creates the main thread with the reserve written in the executable, so the
+/// reserve is an argument of the linker rather than a thread the program starts.
+fn stack_size() {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let environment = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    match (os.as_str(), environment.as_str()) {
+        ("windows", "msvc") => println!("cargo:rustc-link-arg-bins=/STACK:8388608"),
+        ("windows", _) => println!("cargo:rustc-link-arg-bins=-Wl,--stack,8388608"),
+        _ => {}
+    }
 }
 
 /// The icon GPUI loads for the window and the taskbar, and the strings that make the

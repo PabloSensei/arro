@@ -2993,6 +2993,7 @@ impl ProjectPanel {
             return Some((
                 TestRequest {
                     package: (!package.is_empty()).then_some(package),
+                    path: Some(path.to_path_buf()),
                     ..TestRequest::default()
                 },
                 name,
@@ -3011,6 +3012,7 @@ impl ProjectPanel {
         Some((
             TestRequest {
                 suite: Some(suite),
+                path: Some(path.to_path_buf()),
                 ..TestRequest::default()
             },
             name,

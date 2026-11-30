@@ -33,6 +33,7 @@ const LOG_GRACE: Duration = Duration::from_secs(1);
 const MAX_LINES: usize = 20_000;
 const EVENTS_PER_POLL: usize = 2_000;
 const GROUP: &str = "bottom-panel";
+const CONTEXT: &str = "ServicesPanel";
 /// The width of the tree when the panel opens, the narrowest it can become and the least
 /// room the log keeps beside it.
 const TREE_WIDTH: f32 = 420.;
@@ -271,6 +272,7 @@ impl DockerPanel {
             .and_then(Selected::from_key);
         let show_all_runs = layout.services_show_all;
         cx.new(|cx| {
+            crate::console_selection::bind_keys(cx, keymap::platform(), CONTEXT);
             let cli = find_cli();
             let observer = weak.clone();
             let compose = COMPOSE_FILES
@@ -2035,35 +2037,142 @@ impl DockerPanel {
             (runs.console_rows(), runs.console_scroll())
         };
         let theme = *theme;
-        div().flex().flex_1().min_h_0().child(
-            scrollable(
-                "services-run-console",
-                &scroll,
-                div().size_full().child(
-                    uniform_list(
-                        "services-run-console",
-                        count,
-                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
-                            let Some(runs) = this.runs.clone() else {
-                                return Vec::new();
-                            };
-                            let runs = runs.read(cx);
-                            range
-                                .map(|index| runs.console_row(index, &theme))
-                                .collect::<Vec<_>>()
-                        }),
-                    )
-                    .track_scroll(&scroll)
-                    .size_full(),
-                ),
-                &theme,
-                window,
-                cx,
-            )
-            .debug_selector(|| "services-run-console".to_owned())
+        div()
+            .flex()
             .flex_1()
-            .min_h_0(),
-        )
+            .min_h_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    window.focus(&this.focus, cx);
+                    this.console_pressed(
+                        event.position,
+                        event.modifiers.shift,
+                        event.click_count,
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                if event.pressed_button == Some(MouseButton::Left) {
+                    this.console_dragged(event.position, window, cx);
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.console_released(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.console_released(cx)),
+            )
+            .child(
+                scrollable(
+                    "services-run-console",
+                    &scroll,
+                    div().size_full().child(
+                        uniform_list(
+                            "services-run-console",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                                let Some(runs) = this.runs.clone() else {
+                                    return Vec::new();
+                                };
+                                let runs = runs.read(cx);
+                                range
+                                    .map(|index| runs.console_row(index, &theme))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&scroll)
+                        .size_full(),
+                    ),
+                    &theme,
+                    window,
+                    cx,
+                )
+                .debug_selector(|| "services-run-console".to_owned())
+                .flex_1()
+                .min_h_0(),
+            )
+    }
+
+    /// Ctrl+C on the console of the run: the selection of the Run window goes to the
+    /// clipboard. Without one the key reaches the line the user types.
+    fn copy_console(&mut self, cx: &mut Context<Self>) {
+        if !self.run_console_in_front(cx) {
+            return;
+        }
+        let Some(runs) = self.runs.clone() else {
+            return;
+        };
+        let copied = runs.update(cx, |runs, cx| runs.copy_console_selection(cx));
+        if copied {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Ctrl+A on the console of the run: the whole output of the Run window is selected.
+    fn select_all_console(&mut self, cx: &mut Context<Self>) {
+        if !self.run_console_in_front(cx) {
+            return;
+        }
+        let Some(runs) = self.runs.clone() else {
+            return;
+        };
+        let selected = runs.update(cx, |runs, _| runs.select_all_console());
+        if selected {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Whether the console in the right side is the one of the run, which the selection
+    /// and Copy belong to. A log of Docker or the live tab of the run takes its place.
+    fn run_console_in_front(&self, cx: &App) -> bool {
+        self.selected_run().is_some()
+            && !(self.tab == RightTab::Actuator && self.selected_live(cx).is_some())
+    }
+
+    fn console_pressed(
+        &mut self,
+        position: Point<Pixels>,
+        shift: bool,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runs) = self.runs.clone() else {
+            return;
+        };
+        runs.update(cx, |runs, cx| {
+            runs.console_pressed(position, shift, clicks, false, window, cx)
+        });
+        cx.notify();
+    }
+
+    fn console_dragged(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(runs) = self.runs.clone() else {
+            return;
+        };
+        runs.update(cx, |runs, cx| {
+            runs.console_dragged(position, false, window, cx)
+        });
+        cx.notify();
+    }
+
+    fn console_released(&mut self, cx: &mut Context<Self>) {
+        let Some(runs) = self.runs.clone() else {
+            return;
+        };
+        runs.update(cx, |runs, cx| runs.console_released(cx));
+        cx.notify();
     }
 
     fn dashboard(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -2630,6 +2739,14 @@ impl Render for DockerPanel {
             .track_focus(&self.focus)
             .group(GROUP)
             .h_full()
+            .on_action(
+                cx.listener(|this, _: &crate::run::CopyConsole, _, cx| this.copy_console(cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::run::SelectAllConsole, _, cx| {
+                    this.select_all_console(cx)
+                }),
+            )
             .child(
                 panel_header("Services", GROUP, "services", options, hide, &theme)
                     .debug_selector(|| "services-header".to_owned()),

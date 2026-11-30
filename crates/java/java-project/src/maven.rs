@@ -108,6 +108,23 @@ pub fn bundled_home(data_dir: &Path) -> Option<PathBuf> {
     tool_download::newest_home(data_dir, MAVEN, PROGRAMS)
 }
 
+/// What Maven itself prints, the plugins that echo a child process included, reaches the
+/// console as UTF-8: without these a JVM whose output is a pipe writes in the code page of
+/// Windows, and Cyrillic and symbols turn into `?`. The `sun.*` pair is what JDK 8 and 17
+/// read, the other pair later versions.
+const OUTPUT_ENCODING: &str = "-Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8                                -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8";
+
+/// `MAVEN_OPTS` for a command: the options of the user, then the output encoding unless
+/// the user chose one.
+fn maven_opts(user: Option<&str>) -> String {
+    let encoding = OUTPUT_ENCODING.split_whitespace().collect::<Vec<_>>().join(" ");
+    match user.map(str::trim).filter(|user| !user.is_empty()) {
+        Some(user) if user.contains("stdout.encoding") => user.to_owned(),
+        Some(user) => format!("{user} {encoding}"),
+        None => encoding,
+    }
+}
+
 pub struct Maven {
     pub(crate) env: BuildEnv,
     /// The inputs of a build that started and has not reported success yet.
@@ -173,9 +190,10 @@ impl Maven {
         if let Some(file) = settings.settings_path() {
             spec = spec.arg("-s").arg(file);
         }
-        if let Some(options) = project_model::BuildToolSettings::path(&settings.vm_options) {
-            spec = spec.env("MAVEN_OPTS", options);
-        }
+        let options = project_model::BuildToolSettings::path(&settings.vm_options)
+            .map(str::to_owned)
+            .or_else(|| std::env::var("MAVEN_OPTS").ok());
+        spec = spec.env("MAVEN_OPTS", maven_opts(options.as_deref()));
         // Every command of every window and provider goes through here, so the chosen
         // profiles reach a build, a task, the tests and the import alike.
         Ok(self
@@ -1399,5 +1417,17 @@ mod tests {
             missing.to_string().contains(&cmd_script("mvn")),
             "{missing}"
         );
+    }
+
+    #[test]
+    fn maven_prints_its_output_as_utf8_after_the_options_of_the_user() {
+        let plain = super::maven_opts(None);
+        assert!(plain.contains("-Dstdout.encoding=UTF-8"));
+        assert!(plain.contains("-Dsun.stdout.encoding=UTF-8"));
+        assert!(!plain.contains("  "));
+        let with_user = super::maven_opts(Some("-Xmx2g"));
+        assert!(with_user.starts_with("-Xmx2g -Dsun.stdout.encoding=UTF-8"));
+        let chosen = super::maven_opts(Some("-Dstdout.encoding=Cp1251"));
+        assert_eq!(chosen, "-Dstdout.encoding=Cp1251");
     }
 }

@@ -1270,6 +1270,8 @@ pub struct EditorView {
     /// The labels of the visible rows waiting for their counts; a new question or a
     /// keystroke stops it.
     pub(crate) code_lens_resolve_task: Option<Task<()>>,
+    /// A pane of a comparison shows no code vision, see [`EditorView::mark_comparison_pane`].
+    pub(crate) comparison_pane: bool,
     /// The documentation comments of the language and the choices made for each.
     pub(crate) docs: crate::rendered_doc::RenderedDocs,
     /// The preview of a markdown file beside its text, `None` for other files.
@@ -1598,11 +1600,13 @@ impl EditorView {
 
     /// Opens another view of the document `source` shows. The text and the undo history
     /// are shared with `source`; the carets, selections, folds and scroll are this view's
-    /// own, so one view moving never moves the other.
+    /// own, so one view moving never moves the other. The view is a pane of a comparison:
+    /// it shows no code vision, see [`Self::mark_comparison_pane`].
     pub fn open_shared(source: &Entity<EditorView>, cx: &mut App) -> Option<Entity<EditorView>> {
         let (state, path, style, options, zoom) = {
             let source = source.read(cx);
-            let state = source.state.as_ref()?.fork();
+            let mut state = source.state.as_ref()?.fork();
+            state.keep_folds_open();
             (
                 state,
                 source.path.clone(),
@@ -1616,6 +1620,7 @@ impl EditorView {
             view.options = options;
             view.zoom = zoom;
             view.lock_soft_wrap();
+            view.mark_comparison_pane(cx);
             if let Some(language) = state.language() {
                 view.start_syntax(language.clone(), &state, cx);
             }
@@ -1852,6 +1857,7 @@ impl EditorView {
             code_lens_resolved: Vec::new(),
             code_lens_task: None,
             code_lens_resolve_task: None,
+            comparison_pane: false,
             docs: crate::rendered_doc::RenderedDocs::default(),
             preview: None,
             picture_cache: None,

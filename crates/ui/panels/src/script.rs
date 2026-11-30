@@ -48,7 +48,8 @@
 //! `click:SELECTOR` presses the left button in the middle of the element a spot names,
 //! as the mouse does and without the real cursor. The stripe buttons (`stripe-s-project`,
 //! `stripe-s-bookmarks`, ...), the places popup (`places-popup`, `places-empty`), the
-//! notification balloon (`notification`) and the tab of a markdown file (`markdown-mode-*`
+//! notification balloon (`notification`, its buttons `notification-action` for the first and
+//! `notification-action-<id>` for the others) and the tab of a markdown file (`markdown-mode-*`
 //! for the buttons of the modes, `markdown-editor-text` and `markdown-preview-text` for
 //! its two panels) have spots, which a release build records as
 //! well as a debug one. `expect:SELECTOR` and `expect-not:SELECTOR` check that the spot

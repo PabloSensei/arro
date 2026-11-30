@@ -234,6 +234,7 @@ impl MergeView {
                     style,
                     cx,
                 );
+                view.mark_comparison_pane(cx);
                 view.set_options(options, cx);
                 view.lock_soft_wrap();
                 view

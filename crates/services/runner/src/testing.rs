@@ -67,6 +67,11 @@ impl std::error::Error for DebugStartError {}
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TestRequest {
     pub module: Option<String>,
+    /// The file or folder of tests the request came from, when the editor or the project
+    /// tree started it. A provider looks the module up from it when `module` is not named.
+    /// Not kept in the history of runs, which store the names of the tests only.
+    #[serde(skip)]
+    pub path: Option<std::path::PathBuf>,
     /// A package of tests: every suite in it, when no suite is named.
     #[serde(default)]
     pub package: Option<String>,
@@ -115,6 +120,13 @@ pub trait TestProvider: Send + Sync {
         request: &TestRequest,
         listen: &TestListen,
     ) -> Result<RunPlan>;
+
+    /// The module of the model that runs the tests of a request which names none, so the
+    /// build tool runs that module alone and the others are not built. A provider whose
+    /// project has no modules keeps the default: the request runs as it is named.
+    fn request_module(&self, _model: &ProjectModel, _request: &TestRequest) -> Option<String> {
+        None
+    }
 
     /// The same tests with a debug agent in their JVM. A provider that cannot do that
     /// keeps the plain plan.

@@ -78,11 +78,13 @@ impl CodeLensItem {
 
 impl EditorView {
     /// Asks the server for the labels of the document after `delay`. A newer question
-    /// replaces the older one, and its answer is dropped.
+    /// replaces the older one, and its answer is dropped. A comparison pane asks for none.
     pub(crate) fn request_code_lens(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.code_lens_task = None;
         self.code_lens_resolve_task = None;
-        if !self.options.code_vision_usages && !self.options.code_vision_implementations {
+        if self.comparison_pane
+            || (!self.options.code_vision_usages && !self.options.code_vision_implementations)
+        {
             if let Some(state) = &mut self.state {
                 state.set_labels(Vec::new());
             }
@@ -138,6 +140,20 @@ impl EditorView {
                 }
             }
         }));
+    }
+
+    /// Makes this view a pane of a comparison. Its rows must stay on the lines of the other
+    /// pane, and a count above a declaration would add a row that the other pane does not
+    /// have, so the pane asks for no labels and shows none. Settings stay as they are: the
+    /// language takes them for the whole project, so a pane must not change them.
+    /// The folds a language collapses on open stay open too, so a change is never hidden in
+    /// one and both panes keep the same rows.
+    pub fn mark_comparison_pane(&mut self, cx: &mut Context<Self>) {
+        self.comparison_pane = true;
+        if let Some(state) = self.state.as_mut() {
+            state.keep_folds_open();
+        }
+        self.request_code_lens(Duration::ZERO, cx);
     }
 
     fn apply_code_lens(

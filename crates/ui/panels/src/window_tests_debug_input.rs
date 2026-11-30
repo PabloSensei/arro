@@ -307,12 +307,24 @@ fn send_eof_in_the_console_menu_ends_the_input_of_the_program(cx: &mut TestAppCo
     let console = bounds_of(cx, fixture.window, "debug-console");
     let position = console.origin + ui_kit::point(px(20.), px(10.));
     right_click_at(cx, fixture.window, position);
-    let entry = bounds_of(cx, fixture.window, "menu-0");
+    let index = fixture
+        .window
+        .read_with(cx, |workspace, _| {
+            workspace.menu_entries().and_then(|entries| {
+                entries
+                    .iter()
+                    .position(|entry| entry.label.as_ref() == "Send EOF")
+            })
+        })
+        .unwrap()
+        .expect("the console menu has a row: Send EOF");
+    let selector: &'static str = Box::leak(format!("menu-{index}").into_boxed_str());
+    let entry = bounds_of(cx, fixture.window, selector);
     assert!(
         entry.size.height > px(0.),
         "the console menu has a row: Send EOF"
     );
-    click(cx, fixture.window, "menu-0");
+    click(cx, fixture.window, selector);
 
     wait_for_line(cx, &fixture.log, "eof");
     assert!(

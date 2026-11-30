@@ -376,6 +376,7 @@ pub(crate) fn text_view(
     cx.new(move |cx| {
         let mut view =
             EditorView::open_text_document(path, text, format, read_only, false, style, cx);
+        view.mark_comparison_pane(cx);
         view.set_options(options, cx);
         view.lock_soft_wrap();
         view
@@ -1324,6 +1325,7 @@ impl DiffView {
                     style,
                     cx,
                 );
+                view.mark_comparison_pane(cx);
                 view.set_options(options, cx);
                 if !soft_wrap {
                     view.lock_soft_wrap();
