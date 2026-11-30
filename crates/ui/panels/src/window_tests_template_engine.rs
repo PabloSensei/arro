@@ -138,6 +138,11 @@ fn open_templates_window(
 fn open_page(cx: &mut TestAppContext, window: ui_kit::gpui::WindowHandle<Workspace>) {
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(
+        cx,
+        window,
+        "settings-page-live-templates",
+    );
     click(cx, window, "settings-page-live-templates");
     draw(cx, window);
 }

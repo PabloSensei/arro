@@ -5,6 +5,7 @@
 //! takes steps, then continues and ends. The first frame deliberately has no source
 //! and line zero, which a client must tolerate.
 
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,36 @@ impl MockDap {
         Self::start_with_threads(0, Some(source.into()), false, false, false, false, true)
     }
 
+    /// The scenario whose step answer comes only with the next `continue`: the adapter
+    /// keeps a step on its way after the program resumes, as an adapter that does not
+    /// cancel a step does. A `pause` stops the program meanwhile.
+    pub fn start_with_pending_step() -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let scenario = Scenario {
+            source: None,
+            breakpoint_kinds: false,
+            log_points: false,
+            library_frames: false,
+            identity_objects: false,
+            moving_line: false,
+            fresh_scopes: false,
+            pending_step: true,
+        };
+        let thread = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = serve(stream, &recorded, 0, &scenario);
+            }
+        });
+        Ok(Self {
+            address,
+            thread: Some(thread),
+            seen,
+        })
+    }
+
     /// The scenario of an adapter that gives every `scopes` request new references: the
     /// stop names its source as `source` gives it, the locals sit in a scope called `Local`,
     /// and the variables come by their own request, after the frames. The stack moves one
@@ -89,10 +120,41 @@ impl MockDap {
             identity_objects: false,
             moving_line: true,
             fresh_scopes: true,
+            pending_step: false,
         };
         let thread = thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
                 let _ = serve(stream, &recorded, 0, &scenario);
+            }
+        });
+        Ok(Self {
+            address,
+            thread: Some(thread),
+            seen,
+        })
+    }
+
+    /// The scenario of a scripted program: the stops of `stops` come in order. The first
+    /// stop comes with the end of the configuration, and every request that resumes the
+    /// program makes the next one. The frames lie in `source`; `total_frames` says whether
+    /// the adapter gives the total number of frames of a stack.
+    pub fn start_with_script(
+        source: impl Into<String>,
+        total_frames: bool,
+        stops: Vec<ScriptedStop>,
+    ) -> std::io::Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let script = Script {
+            source: source.into(),
+            total_frames,
+            stops,
+        };
+        let thread = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                let _ = serve_script(stream, &recorded, &script);
             }
         });
         Ok(Self {
@@ -123,6 +185,7 @@ impl MockDap {
             identity_objects,
             moving_line,
             fresh_scopes: false,
+            pending_step: false,
         };
         let thread = thread::spawn(move || {
             if let Ok((stream, _)) = listener.accept() {
@@ -170,6 +233,9 @@ struct Scenario {
     /// The answers of the scenario of fresh scopes: every `scopes` request gets references
     /// of its own, and the locals of the top frame are in a scope called `Local`.
     fresh_scopes: bool,
+    /// The step stop comes only with the next `continue`, as an adapter that does not
+    /// cancel a step answers.
+    pending_step: bool,
 }
 
 impl Drop for MockDap {
@@ -194,6 +260,7 @@ fn serve(
     let mut reader = BufReader::new(stream);
     let mut seq = 0;
     let mut stopped = false;
+    let mut step_on_its_way = false;
     let mut exception_filters: Vec<String> = Vec::new();
     let mut exception_stopped = false;
     let mut has_log_points = false;
@@ -630,7 +697,48 @@ fn serve(
                 command,
                 json!({"changedClasses": ["demo.Probe", "demo.Probe$1"]}),
             )?,
+            "pause" => {
+                respond(&mut writer, seq, request_seq, command, json!({}))?;
+                if scenario.pending_step {
+                    seq += 1;
+                    event(
+                        &mut writer,
+                        seq,
+                        "stopped",
+                        json!({
+                            "reason": "pause",
+                            "threadId": 1,
+                            "allThreadsStopped": true,
+                        }),
+                    )?;
+                }
+            }
             "continue" | "next" | "stepIn" | "stepOut" => {
+                if scenario.pending_step && command != "continue" {
+                    step_on_its_way = true;
+                    respond(&mut writer, seq, request_seq, command, json!({}))?;
+                    continue;
+                }
+                if scenario.pending_step && command == "continue" && step_on_its_way {
+                    step_on_its_way = false;
+                    // The step the adapter did not cancel stops here, before the answer
+                    // to the continue, the way a slow adapter reports it.
+                    seq += 1;
+                    event(
+                        &mut writer,
+                        seq,
+                        "stopped",
+                        json!({
+                            "reason": "step",
+                            "threadId": 1,
+                            "allThreadsStopped": true,
+                        }),
+                    )?;
+                    seq += 1;
+                    respond(&mut writer, seq, request_seq, command, json!({}))?;
+                    seq += 1;
+                    continue;
+                }
                 respond(&mut writer, seq, request_seq, command, json!({}))?;
                 seq += 1;
                 if scenario.identity_objects && command == "next" {
@@ -661,6 +769,192 @@ fn serve(
                         "allThreadsStopped": true,
                     }),
                 )?;
+            }
+            "disconnect" => {
+                respond(&mut writer, seq, request_seq, command, json!({}))?;
+                seq += 1;
+                event(&mut writer, seq, "terminated", json!({}))?;
+                return Ok(());
+            }
+            _ => respond(&mut writer, seq, request_seq, command, json!({}))?,
+        }
+    }
+    Ok(())
+}
+
+/// One stop of a scripted program: the thread that stops, the reason the adapter gives, whether
+/// the adapter stopped every thread, and the lines of the frames of the stop from the top. The
+/// frames lie in the source of the scenario.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptedStop {
+    pub thread: i64,
+    pub reason: String,
+    pub all_threads: bool,
+    pub lines: Vec<i64>,
+}
+
+impl ScriptedStop {
+    /// A stop on a breakpoint of `thread`, with its frames on `lines` from the top.
+    pub fn breakpoint(thread: i64, all_threads: bool, lines: &[i64]) -> Self {
+        Self {
+            thread,
+            reason: "breakpoint".to_owned(),
+            all_threads,
+            lines: lines.to_vec(),
+        }
+    }
+}
+
+/// The stops of a scripted scenario, and where the frames of its stops lie.
+struct Script {
+    source: String,
+    total_frames: bool,
+    stops: Vec<ScriptedStop>,
+}
+
+/// How far a scripted program has got: the stops made so far, the latest stop of each
+/// thread by its index in the script, and the index of the latest stop of all.
+#[derive(Default)]
+struct Made {
+    count: usize,
+    latest: HashMap<i64, usize>,
+    last: usize,
+}
+
+impl Made {
+    /// Sends the next stop of the script, when one is left.
+    fn stop(
+        &mut self,
+        writer: &mut TcpStream,
+        seq: &mut i64,
+        script: &Script,
+    ) -> std::io::Result<()> {
+        let Some(stop) = script.stops.get(self.count) else {
+            return Ok(());
+        };
+        self.latest.insert(stop.thread, self.count);
+        self.last = self.count;
+        self.count += 1;
+        *seq += 1;
+        event(
+            writer,
+            *seq,
+            "stopped",
+            json!({
+                "reason": stop.reason,
+                "threadId": stop.thread,
+                "allThreadsStopped": stop.all_threads,
+            }),
+        )
+    }
+}
+
+/// Serves a scripted program. A stack answers with the frames of the latest stop of its
+/// thread, and the stops come as the script has them.
+fn serve_script(
+    stream: TcpStream,
+    seen: &Mutex<Vec<Value>>,
+    script: &Script,
+) -> std::io::Result<()> {
+    let mut writer = stream.try_clone()?;
+    let mut reader = BufReader::new(stream);
+    let mut seq: i64 = 0;
+    let mut made = Made::default();
+    while let Some(message) = read_message(&mut reader)? {
+        if message.get("type").and_then(Value::as_str) != Some("request") {
+            continue;
+        }
+        seen.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(message.clone());
+        let command = message
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let arguments = message.get("arguments").cloned().unwrap_or(Value::Null);
+        let request_seq = message.get("seq").and_then(Value::as_i64).unwrap_or(0);
+        seq += 1;
+        match command {
+            "initialize" => {
+                let body = json!({"supportsConfigurationDoneRequest": true});
+                respond(&mut writer, seq, request_seq, command, body)?;
+                seq += 1;
+                event(&mut writer, seq, "initialized", json!({}))?;
+            }
+            "configurationDone" => {
+                respond(&mut writer, seq, request_seq, command, json!({}))?;
+                made.stop(&mut writer, &mut seq, script)?;
+            }
+            "setBreakpoints" => {
+                let entries: Vec<Value> = arguments
+                    .get("breakpoints")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .map(|item| {
+                                let line = item.get("line").cloned().unwrap_or(json!(0));
+                                json!({"verified": true, "line": line})
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let body = json!({"breakpoints": entries});
+                respond(&mut writer, seq, request_seq, command, body)?;
+            }
+            "threads" => {
+                let body = json!({"threads": [
+                    {"id": 1, "name": "main"},
+                    {"id": 2, "name": "worker"},
+                ]});
+                respond(&mut writer, seq, request_seq, command, body)?;
+            }
+            "stackTrace" => {
+                let thread = arguments
+                    .get("threadId")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let index = made.latest.get(&thread).copied().unwrap_or(made.last);
+                let lines: &[i64] = script
+                    .stops
+                    .get(index)
+                    .map_or(&[][..], |stop| stop.lines.as_slice());
+                let argument = |name: &str| {
+                    arguments
+                        .get(name)
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                };
+                let start = argument("startFrame").unwrap_or(0);
+                let levels = argument("levels").unwrap_or(usize::MAX);
+                let frames: Vec<Value> = lines
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(levels)
+                    .map(|(depth, line)| {
+                        json!({
+                            "id": thread * 100 + depth as i64,
+                            "name": format!("frame{depth}"),
+                            "source": {"path": script.source},
+                            "line": line,
+                            "column": 1,
+                        })
+                    })
+                    .collect();
+                let mut body = json!({"stackFrames": frames});
+                if script.total_frames {
+                    body["totalFrames"] = json!(lines.len());
+                }
+                respond(&mut writer, seq, request_seq, command, body)?;
+            }
+            "scopes" => {
+                let body = json!({"scopes": []});
+                respond(&mut writer, seq, request_seq, command, body)?;
+            }
+            "continue" | "next" | "stepIn" | "stepOut" => {
+                let body = json!({"allThreadsContinued": true});
+                respond(&mut writer, seq, request_seq, command, body)?;
+                made.stop(&mut writer, &mut seq, script)?;
             }
             "disconnect" => {
                 respond(&mut writer, seq, request_seq, command, json!({}))?;

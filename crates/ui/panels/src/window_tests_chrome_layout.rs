@@ -199,12 +199,12 @@ fn the_tool_stripes_share_one_size_and_axis(cx: &mut TestAppContext) {
     for stripe in [&left[..], &right[..]] {
         let first = bounds_of(cx, window, stripe[0]);
         let axis = first.center().x;
-        close_to(f32::from(first.size.width), ICON_BUTTON, "stripe width");
-        close_to(f32::from(first.size.height), ICON_BUTTON, "stripe height");
+        close_to(f32::from(first.size.width), STRIPE_BUTTON, "stripe width");
+        close_to(f32::from(first.size.height), STRIPE_BUTTON, "stripe height");
         for selector in &stripe[1..] {
             let bounds = bounds_of(cx, window, selector);
-            close_to(f32::from(bounds.size.width), ICON_BUTTON, selector);
-            close_to(f32::from(bounds.size.height), ICON_BUTTON, selector);
+            close_to(f32::from(bounds.size.width), STRIPE_BUTTON, selector);
+            close_to(f32::from(bounds.size.height), STRIPE_BUTTON, selector);
             close_to(f32::from(bounds.center().x - axis), 0., selector);
         }
     }

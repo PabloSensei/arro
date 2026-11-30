@@ -326,6 +326,18 @@ pub fn method_at(text: &str, offset: usize) -> Option<(String, Range<usize>)> {
     Some((text_of(text, name).to_owned(), name.byte_range()))
 }
 
+/// The body of the method declaration around `offset`. A debugger steps over the lines
+/// of the body, and a field initializer has none.
+pub fn method_body_at(text: &str, offset: usize) -> Option<Range<usize>> {
+    let tree = parse(text)?;
+    let mut node = node_at(&tree, offset);
+    while !is_method(node) {
+        node = node.parent()?;
+    }
+    let body = node.child_by_field_name("body")?;
+    Some(body.byte_range())
+}
+
 /// The type declaration around `offset`, with its name and the range of that name.
 pub fn enclosing_type_at(text: &str, offset: usize) -> Option<(String, Range<usize>)> {
     let tree = parse(text)?;
@@ -911,6 +923,17 @@ mod tests {
         assert_eq!(&text[name], "f");
         let (found, _) = super::enclosing_type_at(text, text.find("return").unwrap()).unwrap();
         assert_eq!(found, "A");
+    }
+
+    #[test]
+    fn the_body_of_the_method_around_a_place_is_found() {
+        let text =
+            "class A {\n    int f(int a) {\n        int b = a;\n        return b;\n    }\n}\n";
+        let body = super::method_body_at(text, text.find("return").unwrap()).unwrap();
+        assert_eq!(
+            &text[body.clone()],
+            "{\n        int b = a;\n        return b;\n    }"
+        );
     }
 
     #[test]

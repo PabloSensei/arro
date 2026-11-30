@@ -326,6 +326,15 @@ fn installed_driver(data_dir: &Path, package: &Package) -> Option<PathBuf> {
     })
 }
 
+/// The jar of each product that an earlier download left in the data folder, the newest
+/// version of each. Reads the folder only: no request is made.
+pub(crate) fn installed(data_dir: &Path) -> Vec<(DriverKind, PathBuf)> {
+    PACKAGES
+        .iter()
+        .filter_map(|package| installed_driver(data_dir, package).map(|jar| (package.kind, jar)))
+        .collect()
+}
+
 /// A name that stays one folder and cannot leave the data folder.
 fn safe_name(name: &str) -> String {
     let name: String = name

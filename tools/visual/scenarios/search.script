@@ -1,0 +1,27 @@
+# The search popups: Find in Files, Go to File, Search Everywhere and Find in the editor.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+wait:500
+key:ctrl-shift-f
+wait:600
+shot:find-in-files
+key:escape
+key:ctrl-shift-n
+wait:300
+shot:go-to-file
+key:escape
+modifiers:shift
+modifiers:
+modifiers:shift
+modifiers:
+wait:300
+shot:search-everywhere
+key:escape
+key:ctrl-f
+wait:300
+shot:find-in-editor
+key:escape
+quit

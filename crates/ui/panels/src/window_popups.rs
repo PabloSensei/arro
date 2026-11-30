@@ -665,6 +665,14 @@ pub struct ScratchFileTypes(pub Vec<ScratchFileType>);
 
 impl Global for ScratchFileTypes {}
 
+/// The text a new scratch file of a format starts with, from the language the application
+/// knows: the language of the application opens with the class of IDEA, other formats stay
+/// empty.
+#[derive(Clone, Copy)]
+pub struct ScratchText(pub fn(&Path) -> Option<String>);
+
+impl Global for ScratchText {}
+
 /// The formats of the editor with the extension of a new file and the name a type shows
 /// when no language resolves it. The application adds the types it knows itself.
 const SCRATCH_TYPES: &[ScratchFileType] = &[
@@ -860,13 +868,20 @@ impl ScratchLanguagePopup {
                 workspace.dismiss(window, cx);
                 let dir = workspace.state_dir().join("scratches");
                 let path = dir.join(format!("scratch_{serial}.{extension}"));
+                // The language of the file gives the opening text of ITS IDEA template;
+                // a format without one starts empty.
+                let text = cx
+                    .try_global::<ScratchText>()
+                    .and_then(|hook| (hook.0)(&path))
+                    .unwrap_or_default();
+                let caret = crate::tree_ops::body_caret(&text);
                 let store = workspace.store();
                 let write = cx.background_executor().spawn(async move {
                     if let Some(store) = store {
                         let _ = store.put(SCRATCH_LAST, extension);
                     }
                     std::fs::create_dir_all(&dir)?;
-                    std::fs::write(&path, "")?;
+                    std::fs::write(&path, &text)?;
                     Ok::<PathBuf, std::io::Error>(path)
                 });
                 cx.spawn_in(window, async move |workspace, cx| {
@@ -875,7 +890,19 @@ impl ScratchLanguagePopup {
                     };
                     workspace
                         .update_in(cx, |workspace, window, cx| {
-                            workspace.open_file(path, window, cx)
+                            workspace.open_file(path, window, cx);
+                            let Some((line, column)) = caret else {
+                                return;
+                            };
+                            let view = workspace
+                                .active_editor()
+                                .and_then(|(_, view)| view.downcast::<EditorView>().ok());
+                            if let Some(view) = view {
+                                view.update(cx, |view, cx| {
+                                    view.restore_caret(line, column, cx);
+                                    view.trim_blank_lines_on_save();
+                                });
+                            }
                         })
                         .ok();
                 })

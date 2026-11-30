@@ -965,7 +965,7 @@ pub(crate) fn apply(
 }
 
 /// The theme of the window that stands for the name of the other IDE.
-fn theme_id(cx: &App, name: &str) -> Option<String> {
+pub(crate) fn theme_id(cx: &App, name: &str) -> Option<String> {
     let library = ThemeCatalog::library_of(cx);
     if let Some(found) = library.themes().iter().find(|theme| {
         theme.id.eq_ignore_ascii_case(name.trim()) || theme.name.eq_ignore_ascii_case(name.trim())

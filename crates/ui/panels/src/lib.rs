@@ -36,6 +36,7 @@ mod database_console;
 pub mod database_data;
 pub mod database_panel;
 mod debug;
+mod debug_values;
 mod diagram;
 mod diagram_canvas;
 mod diagram_layout;
@@ -120,6 +121,7 @@ mod spring_data;
 mod stack_trace_dialog;
 mod stack_traces;
 mod start;
+mod stash;
 mod structural;
 mod structure;
 mod term_grid;
@@ -745,6 +747,8 @@ mod bookmarks;
 mod window_tests_build_profiles;
 #[cfg(test)]
 mod window_tests_gradle_wrapper;
+#[cfg(test)]
+mod window_tests_idea_polish;
 #[cfg(all(test, windows))]
 mod window_tests_run_build_reason;
 #[cfg(test)]
@@ -799,7 +803,7 @@ pub use start::{
 pub use tree_ops::{Creates, FileTemplate};
 pub use trust::{LanguageStart, ProjectTrust, ServerTrust};
 pub use usages::{ActiveUsages, UsagesHub};
-pub use window_popups::{ScratchFileType, ScratchFileTypes};
+pub use window_popups::{ScratchFileType, ScratchFileTypes, ScratchText};
 
 /// Names the build tools of the language for the pages and the search of Settings.
 pub fn set_build_tool_names(first: impl Into<String>, second: impl Into<String>) {
@@ -858,6 +862,7 @@ pub fn run(
         OpenRequests::default(),
         languages,
         scratch,
+        |_| None,
         search,
         project,
         server,
@@ -881,6 +886,7 @@ pub fn run_with_setup(
     requests: OpenRequests,
     languages: Languages,
     scratch: ScratchFileTypes,
+    scratch_text: fn(&std::path::Path) -> Option<String>,
     search: SearchSetup,
     project: ProjectSetup,
     server: Option<LanguageServer>,
@@ -909,6 +915,7 @@ pub fn run_with_setup(
         cx.set_global(claude);
         cx.set_global(languages);
         cx.set_global(scratch);
+        cx.set_global(ScratchText(scratch_text));
         cx.set_global(editor_view::CodeStyleLanguages(code_style_language));
         cx.set_global(cache);
         cx.set_global(templates.initial());
@@ -929,7 +936,7 @@ pub fn run_with_setup(
 }
 
 /// The command that reads the project again, see [`register_reload`].
-pub(crate) const RELOAD_PROJECT: &str = "language.reimport_project";
+pub(crate) const RELOAD_PROJECT: &str = keymap::workspace::RELOAD_PROJECT;
 
 fn connect(workspace: &mut Workspace, server: LanguageServer, cx: &mut Context<Workspace>) {
     // Reading the project again needs no language: the Build menu and the notification of a
@@ -2189,6 +2196,12 @@ fn disk_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context<Wo
                 }
             }
             FsChange::Created(path) | FsChange::Removed(path) => {
+                // A view of the file reads it again: a file gone from disk closes its tab, and a
+                // file that came back leaves the deleted state.
+                let view = workspace.view_of(path);
+                if let Some(view) = view.and_then(|view| view.downcast::<EditorView>().ok()) {
+                    view.update(cx, |view, cx| view.reload(cx));
+                }
                 if let Some(parent) = path.parent() {
                     folders.push(parent.to_path_buf());
                 }
@@ -2284,7 +2297,9 @@ mod window_tests_icons;
 #[cfg(test)]
 mod window_tests_settings_polish;
 
+mod database_password;
 mod database_sources;
+mod database_tree;
 
 #[cfg(test)]
 mod window_tests_database_sources;
@@ -2592,9 +2607,15 @@ mod window_tests_git_safety;
 mod window_tests_cut_paste;
 
 #[cfg(test)]
+mod window_tests_database_console_sync;
+#[cfg(test)]
 mod window_tests_evaluate_prefill;
 #[cfg(test)]
 mod window_tests_file_new_menu;
+#[cfg(test)]
+mod window_tests_idea_pairs;
+#[cfg(test)]
+mod window_tests_keys_focus;
 #[cfg(test)]
 mod window_tests_optimize_imports;
 #[cfg(test)]
@@ -2604,8 +2625,109 @@ mod window_tests_real_extract_method;
 #[cfg(test)]
 mod window_tests_run_config_look;
 #[cfg(test)]
+mod window_tests_run_idea_window;
+#[cfg(test)]
 mod window_tests_run_list;
+#[cfg(test)]
+mod window_tests_start_fields;
+#[cfg(test)]
+mod window_tests_start_welcome;
 #[cfg(test)]
 mod window_tests_test_tree_status;
 #[cfg(test)]
 mod window_tests_tree_run_tests;
+
+#[cfg(test)]
+mod window_tests_manual_run;
+
+#[cfg(test)]
+mod window_tests_database_submit;
+
+#[cfg(test)]
+mod window_tests_database_tree;
+
+#[cfg(test)]
+mod window_tests_test_bar;
+
+#[cfg(test)]
+mod window_tests_start_dialogs;
+
+#[cfg(test)]
+mod window_tests_editor_metrics;
+
+#[cfg(test)]
+mod window_tests_database_connect;
+#[cfg(test)]
+mod window_tests_database_tree_polish;
+
+#[cfg(test)]
+mod window_tests_test_window_idea;
+
+#[cfg(test)]
+mod window_tests_t0508_polish;
+
+#[cfg(test)]
+mod window_tests_unsaved_changes;
+
+#[cfg(test)]
+mod window_tests_status_line;
+
+#[cfg(test)]
+mod window_tests_t0515_polish;
+
+#[cfg(test)]
+mod window_tests_tree_code_menu;
+
+#[cfg(test)]
+mod window_tests_gutter_run_column;
+
+#[cfg(test)]
+mod window_tests_row_height;
+
+#[cfg(test)]
+mod window_tests_deleted_file;
+
+#[cfg(test)]
+mod window_tests_debug_start_failure;
+
+#[cfg(test)]
+mod window_tests_shelf_idea;
+
+#[cfg(test)]
+mod window_tests_debug_values;
+
+#[cfg(test)]
+mod window_tests_t0517_popups;
+
+#[cfg(test)]
+mod window_tests_shelf_code_font;
+
+#[cfg(test)]
+mod window_tests_editor_menu_idea;
+
+#[cfg(test)]
+mod window_tests_t0520;
+
+#[cfg(test)]
+mod window_tests_database_action_bar;
+
+#[cfg(test)]
+mod window_tests_t0522;
+
+#[cfg(test)]
+mod window_tests_t0525;
+
+#[cfg(test)]
+mod window_tests_tree_menu_idea;
+
+#[cfg(test)]
+mod window_tests_completion_expression;
+
+#[cfg(test)]
+mod window_tests_debug_values_boxed;
+
+#[cfg(test)]
+mod window_tests_search_empty;
+
+#[cfg(test)]
+mod window_tests_t0528;

@@ -130,6 +130,10 @@ pub struct CompletionList {
     pub entries: Vec<CompletionEntry>,
     /// False when typing more can bring entries that are not in this list.
     pub complete: bool,
+    /// The simple name of the type of the expression the list names the members of, when
+    /// the provider can tell it: for `owners.` the type of the field or of the call. The
+    /// editor puts the members of that type before the members of its supertypes.
+    pub expression_type: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]

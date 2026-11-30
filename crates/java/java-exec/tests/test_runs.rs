@@ -294,3 +294,65 @@ fn petclinic_tests_run_on_gradle() {
 
     check_tool(&JavaTestProvider::new(env), &model, ":");
 }
+
+/// The classes of one package run as one request, and the subpackages with their package.
+fn check_package(provider: &JavaTestProvider, model: &ProjectModel) {
+    let owner = run(
+        provider,
+        model,
+        TestRequest {
+            package: Some(format!("{PACKAGE}.owner")),
+            ..TestRequest::default()
+        },
+        false,
+    );
+    assert_eq!(owner.exit, Some(0), "{}", tail(&owner.log));
+    let counts = owner.tree.counts();
+    assert!(counts.passed > 0, "no test of the package ran: {counts:?}");
+    assert_eq!(counts.failed, 0, "{counts:?}");
+    assert_no_test_jvms();
+
+    // The root package reaches the classes of the subpackages, the failing class too.
+    let root = run(
+        provider,
+        model,
+        TestRequest {
+            package: Some(PACKAGE.to_owned()),
+            ..TestRequest::default()
+        },
+        false,
+    );
+    let vets = format!("{PACKAGE}.vet.VetControllerTests");
+    assert!(
+        root.tree
+            .cases()
+            .any(|node| node.node.suite.as_deref() == Some(vets.as_str())),
+        "the subpackage of the vets is not in the run:\n{}",
+        tail(&root.log)
+    );
+    assert!(root.tree.counts().passed > counts.passed);
+    assert_no_test_jvms();
+}
+
+#[test]
+#[ignore = "needs JDKs, the corpus, the helpers and a Maven cache"]
+fn petclinic_package_runs_on_maven() {
+    let mut env = build_env("maven-package");
+    env.build_tools.first.offline = true;
+    let root = petclinic_copy("maven-package");
+    let model = Maven::new(env.clone()).scan(&root).unwrap();
+
+    check_package(&JavaTestProvider::new(env), &model);
+}
+
+#[test]
+#[ignore = "needs JDKs, the corpus, the helpers and a Gradle cache"]
+fn petclinic_package_runs_on_gradle() {
+    let mut env = build_env("gradle-package");
+    env.build_tools.first.offline = true;
+    let root = petclinic_copy("gradle-package");
+    fs::remove_file(root.join("pom.xml")).unwrap();
+    let model = Gradle::new(env.clone()).scan(&root).unwrap();
+
+    check_package(&JavaTestProvider::new(env), &model);
+}

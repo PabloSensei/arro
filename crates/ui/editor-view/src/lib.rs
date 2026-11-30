@@ -38,6 +38,10 @@ mod semantic;
 mod spelling;
 mod state;
 mod style;
+#[cfg(test)]
+mod style_tests;
+#[cfg(test)]
+mod t0515_tests;
 mod view;
 
 pub use annotate::BlameNote;
@@ -72,7 +76,10 @@ pub use spelling::SpellingMark;
 pub use state::{
     ActionsOnSave, Conflict, EditorState, LoadError, SaveOptions, SaveResult, Saved, TrimTrailing,
 };
-pub use style::{EditorStyle, SemanticLook};
+pub use style::{
+    EditorStyle, LINE_HEIGHT_RATIO, SemanticLook, line_height_at, line_height_for,
+    snapped_font_size,
+};
 // The language data a caller needs to describe its files to the editor, and to build
 // one in a test.
 #[cfg(any(test, feature = "test-support"))]

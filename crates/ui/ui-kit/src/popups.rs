@@ -61,6 +61,13 @@ pub struct MenuEntry {
     /// and not only the label of `shortcut`.
     pub keys: Option<SharedString>,
     pub icon: Option<&'static str>,
+    /// The icon keeps the colours of its file: the green triangle of Run, the green bug of
+    /// Debug and the coloured Coverage icon of IDEA. An icon of a monochrome set looks the
+    /// same either way.
+    pub colored_icon: bool,
+    /// The icon is drawn see-through, as IDEA draws the one of a temporary run
+    /// configuration: the row itself reads as a stored one.
+    pub faded_icon: bool,
     pub on_click: Option<MenuAction>,
     pub submenu: Vec<MenuEntry>,
     /// The command or action this row runs, for checks. It is not shown.
@@ -84,6 +91,8 @@ impl MenuEntry {
             shortcut: None,
             keys: None,
             icon: None,
+            colored_icon: false,
+            faded_icon: false,
             on_click: Some(Rc::new(on_click)),
             submenu: Vec::new(),
             id: None,
@@ -125,6 +134,20 @@ impl MenuEntry {
         self
     }
 
+    /// Draws the icon with its own colours instead of the grey of a row, as the green
+    /// triangle of Run and the green bug of Debug are drawn in IDEA.
+    pub fn colored_icon(mut self) -> Self {
+        self.colored_icon = true;
+        self
+    }
+
+    /// Draws the icon see-through, as the one of a temporary run configuration: IDEA keeps
+    /// the text of the row and fades the icon alone.
+    pub fn faded_icon(mut self) -> Self {
+        self.faded_icon = true;
+        self
+    }
+
     pub fn id(mut self, id: impl Into<SharedString>) -> Self {
         self.id = Some(id.into());
         self
@@ -160,6 +183,8 @@ impl MenuEntry {
             shortcut: None,
             keys: None,
             icon: None,
+            colored_icon: false,
+            faded_icon: false,
             on_click: None,
             submenu: Vec::new(),
             id: None,
@@ -584,6 +609,10 @@ impl MenuGeometry {
 /// Space a submenu keeps between itself and the window edge.
 const SUBMENU_MARGIN: Pixels = px(SPACE_M);
 
+/// The opacity of an icon of a temporary run configuration, as IDEA fades it beside the
+/// text of the row.
+const FADED_ICON: f32 = 0.55;
+
 /// Where a submenu opens from its row: to the right while it fits, otherwise to the
 /// left of the row, and shifted up when it would leave the window.
 pub fn submenu_position(
@@ -591,9 +620,22 @@ pub fn submenu_position(
     size: Size<Pixels>,
     viewport: Size<Pixels>,
 ) -> Point<Pixels> {
+    submenu_position_toward(row, size, viewport, false)
+}
+
+/// Like [`submenu_position`], for a submenu of a menu that itself opened to the left of
+/// its row: it goes on to the left while it fits there, so that it never lies over the
+/// menus it came from.
+pub fn submenu_position_toward(
+    row: Bounds<Pixels>,
+    size: Size<Pixels>,
+    viewport: Size<Pixels>,
+    leftward: bool,
+) -> Point<Pixels> {
+    let left = row.left() - size.width;
     let mut x = row.right();
-    if x + size.width + SUBMENU_MARGIN > viewport.width {
-        x = row.left() - size.width;
+    if (leftward && left >= SUBMENU_MARGIN) || x + size.width + SUBMENU_MARGIN > viewport.width {
+        x = left;
     }
     let max_x = (viewport.width - size.width - SUBMENU_MARGIN).max(SUBMENU_MARGIN);
     let x = x.clamp(SUBMENU_MARGIN, max_x);
@@ -763,6 +805,14 @@ fn menu_level(
                     })
                 };
             }
+            // A scenario clicks a row by its path, `click:menu-2` or `click:menu-1-0`.
+            if cx.has_global::<crate::ScriptSpots>() {
+                let parts: Vec<String> = path.iter().map(|index| index.to_string()).collect();
+                row = row.child(crate::script_spot(
+                    true,
+                    format!("menu-{}", parts.join("-")),
+                ));
+            }
             #[cfg(any(test, feature = "test-support"))]
             {
                 let parts: Vec<String> = path.iter().map(|index| index.to_string()).collect();
@@ -790,7 +840,17 @@ fn menu_level(
                                 format!("menu-icon-{}", parts.join("-"))
                             }
                         })
-                        .children(entry.icon.map(|name| icon(name, theme).grayscale(true))),
+                        .children(entry.icon.map(|name| {
+                            let image = icon(name, theme);
+                            let image = match entry.colored_icon {
+                                true => image,
+                                false => image.grayscale(true),
+                            };
+                            match entry.faded_icon {
+                                true => image.opacity(FADED_ICON),
+                                false => image,
+                            }
+                        })),
                 )
                 .child(entry.label.clone())
                 .children(entry.detail.clone().map(|detail| {
@@ -835,8 +895,14 @@ fn menu_level(
                 cx,
             );
             let row_bounds = geometry.row(&path);
+            // This level opened to the left of the row of its parent: its own submenus
+            // go on to the left.
+            let leftward = match (row_bounds, geometry.row(parent_path)) {
+                (Some(row), Some(parent)) if !parent_path.is_empty() => row.left() < parent.left(),
+                _ => false,
+            };
             let position = match (row_bounds, size) {
-                (Some(row), Some(size)) => submenu_position(row, size, *viewport),
+                (Some(row), Some(size)) => submenu_position_toward(row, size, *viewport, leftward),
                 (Some(row), None) => point(row.right(), row.top()),
                 _ => point(px(0.), px(0.)),
             };
@@ -1066,7 +1132,7 @@ pub fn notification(
 mod menu_tests {
     use super::{
         MenuEntry, MenuGeometry, MenuState, SUBMENU_MARGIN, menu_max_height, menu_position,
-        submenu_position,
+        submenu_position, submenu_position_toward,
     };
     use crate::gpui::{Bounds, point, px, size};
 
@@ -1177,6 +1243,25 @@ mod menu_tests {
     }
 
     #[test]
+    fn a_submenu_of_a_menu_that_opened_to_the_left_goes_on_to_the_left() {
+        let row = Bounds::new(point(px(300.), px(100.)), size(px(160.), px(24.)));
+        let at = submenu_position_toward(
+            row,
+            size(px(180.), px(200.)),
+            size(px(800.), px(600.)),
+            true,
+        );
+        assert_eq!(at.x, px(120.));
+        let at = submenu_position_toward(
+            row,
+            size(px(180.), px(200.)),
+            size(px(800.), px(600.)),
+            false,
+        );
+        assert_eq!(at.x, px(460.));
+    }
+
+    #[test]
     fn a_button_menu_stands_under_the_button() {
         let button = Bounds::new(point(px(100.), px(40.)), size(px(120.), px(26.)));
         let at = menu_position(button, size(px(336.), px(200.)), size(px(800.), px(700.)));
@@ -1254,6 +1339,31 @@ mod menu_tests {
         assert_eq!(
             at.y, SUBMENU_MARGIN,
             "it is no taller than the window and scrolls"
+        );
+    }
+
+    #[test]
+    fn a_colored_icon_keeps_the_colours_of_its_file() {
+        let plain = action("Run").icon("run/run");
+        assert!(!plain.colored_icon, "a row draws its icon grey by default");
+        let colored = action("Run").icon("run/run").colored_icon();
+        assert!(
+            colored.colored_icon,
+            "the green triangle of Run is drawn as the file paints it"
+        );
+    }
+
+    #[test]
+    fn a_faded_icon_is_drawn_see_through() {
+        let plain = action("PetClinic").icon("run/run");
+        assert!(
+            !plain.faded_icon && !plain.muted,
+            "a stored configuration keeps a solid icon and its own text"
+        );
+        let temporary = action("PetClinic").icon("run/run").faded_icon();
+        assert!(
+            temporary.faded_icon && !temporary.muted,
+            "a temporary configuration fades its icon alone, the text stays as it is"
         );
     }
 

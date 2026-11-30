@@ -17,9 +17,7 @@ use workspace::Workspace;
 
 use crate::compare::CompareView;
 use crate::git_log::ActiveGitLog;
-use crate::window_tests::{
-    bounds_of, click, draw, open_path, open_window, press, scratch, type_text,
-};
+use crate::window_tests::{bounds_of, click, draw, open_path, open_window, press, type_text};
 use crate::window_tests_git::{
     git_state, has_selector, repository_with_origin, wait_for, wait_for_repository,
 };
@@ -100,13 +98,16 @@ fn log_subjects(cx: &mut TestAppContext) -> Vec<String> {
 }
 
 #[ui_kit::gpui::test]
-fn the_git_menu_lists_the_new_rows_with_tips_and_greys_them_without_a_repository(
+fn the_git_menu_lists_the_new_rows_with_tips_and_greys_the_ones_that_need_a_pick(
     cx: &mut TestAppContext,
 ) {
-    let root = scratch("log-menu-no-repository");
+    // A repository: a project outside one has the VCS section, and these rows are not in it.
+    let (root, _bare, _git) = repository_with_origin("log-menu-tips");
     let window = open_window(cx, root);
     cx.run_until_parked();
     draw(cx, window);
+    let state = git_state(cx);
+    wait_for_repository(cx, &state);
 
     let rows = git_menu(cx, window);
     for label in GIT_ROWS {
@@ -115,10 +116,20 @@ fn the_git_menu_lists_the_new_rows_with_tips_and_greys_them_without_a_repository
             .find(|entry| entry.label == label)
             .unwrap_or_else(|| panic!("{label} is missing from the Git menu"));
         assert!(row.tip.is_some(), "{label} has no tip");
-        assert!(
-            !row.is_enabled(),
-            "{label} is not grey without a repository"
-        );
+    }
+    // Nothing is picked in the log and no file is open: these wait for one of them.
+    for label in [
+        "Annotate with Git Blame",
+        "Rebase...",
+        "Cherry-pick",
+        "Revert Commit",
+        "Reset HEAD...",
+    ] {
+        let row = rows
+            .iter()
+            .find(|entry| entry.label == label)
+            .expect("the row is listed above");
+        assert!(!row.is_enabled(), "{label} is not grey without its pick");
     }
 }
 

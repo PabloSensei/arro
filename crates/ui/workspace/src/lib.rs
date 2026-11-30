@@ -32,8 +32,8 @@ pub use appearance::{
     checked_label, follow_system_theme, theme_of,
 };
 pub use editor::{
-    BundleLayout, BundleReader, BundleSetter, BundleTab, EditorFactory, EditorStatus, EditorTab,
-    FileIcons, HiddenGuard, IndentChoice, IndentSetter, PreviewLayout, PreviewReader,
+    BundleLayout, BundleReader, BundleSetter, BundleTab, CodeCrumb, EditorFactory, EditorStatus,
+    EditorTab, FileIcons, HiddenGuard, IndentChoice, IndentSetter, PreviewLayout, PreviewReader,
     PreviewSetter, PreviewTab,
 };
 pub use external::{OpenRequests, OpenTarget, Request, open_target};
@@ -52,7 +52,8 @@ pub use launch::{
 pub use layout::load_layout;
 pub use layout::{
     BookmarkGroupState, BookmarkLayout, BookmarkState, DockState, Layout, Location, LocationLog,
-    PaneState, WindowPlacement, load_recent, remember_project, save_layout,
+    PaneState, WindowPlacement, forget_recent, load_recent, remember_project, save_layout,
+    save_theme,
 };
 pub use native_menu::ScreenMenus;
 pub use run::{DebugControls, DebugRunState, RunControls, RunState};
@@ -67,10 +68,10 @@ pub use settings::{
     McpExecutePermission, McpRouterScope, McpToolChoice, RIGHT_MARGIN_STEP, ReformatScope,
     SETTINGS_FILE, Settings, SqlKeywordCase, TrimTrailingWhitespace, UI_SCALE_STEP,
 };
-pub use settings_file::{resume_settings_writes, stop_settings_writes};
+pub use settings_file::{resume_settings_writes, save_settings_changes, stop_settings_writes};
 pub use split::SplitLayout;
 pub use window::{
-    AI_CLIENTS, AI_TOOL, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
+    AI_CLIENTS, AI_TOOL, AddToVcs, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
     CALL_HIERARCHY_TOOL, CHECK_LANGUAGE_SETUP, COMMIT_TOOL, COVERAGE_TOOL, CloseTab, CommandFn,
     DATABASE_TOOL, DEBUG_TOOL, DOCUMENTATION_TOOL, Debug, Dismiss, DockSide, ENDPOINTS_TOOL,
     Evaluate, FILE_NEW_COMMANDS, HTTP_TOOL, INSPECTION_TOOL, JSHELL_TOOL, LOG_TOOL,
@@ -82,7 +83,7 @@ pub use window::{
     SELECTION_HISTORY_TOOL, SERVICES_TOOL, STACK_TRACE_TOOL, STRUCTURE_TOOL, SelectIn,
     SelectInProject, ShowBranches, ShowCommit, ShowSearch, ShowSettings, SplitRight,
     StatusProgress, StepInto, StepOut, StepOver, Stop, TASKS_TOOL, TERMINAL_TOOL, TODO_TOOL,
-    TRUST_PROJECT_COMMAND, TYPE_HIERARCHY_TOOL, TabListener, ToggleAi, ToggleBookmarks,
+    TRUST_PROJECT_COMMAND, TYPE_HIERARCHY_TOOL, TabListener, TabTitles, ToggleAi, ToggleBookmarks,
     ToggleBreakpoint, ToggleCommit, ToggleDatabase, ToggleDebug, ToggleEndpoints, ToggleFullScreen,
     ToggleHttp, ToggleLog, ToggleProject, ToggleRun, ToggleServices, ToggleStructure,
     ToggleTerminal, ToggleTheme, ToggleUsages, USAGES_TOOL, UpdateProject, VcsQuickList,

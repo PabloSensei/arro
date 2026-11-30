@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base::{Cancel, Result};
 use lang_api::CoverageReport;
@@ -19,7 +19,7 @@ use project_model::ProjectModel;
 use serde::{Deserialize, Serialize};
 
 use crate::coverage::{CoveragePlan, CoverageStart, ProfileStart, StartKind, StartedExtra};
-use crate::{Console, RunPlan};
+use crate::{Console, ConsoleEvent, RunPlan};
 
 const ACCEPT_POLL: Duration = Duration::from_millis(20);
 /// How long a test JVM may take to announce that its debug port listens. The same as the
@@ -27,6 +27,41 @@ const ACCEPT_POLL: Duration = Duration::from_millis(20);
 const DEBUG_READY: Duration = Duration::from_secs(300);
 /// The error of a start that Stop ended before the debugger could attach.
 pub const STOPPED_BY_USER: &str = "stopped by the user";
+/// How long the output of a start that failed is still read after its process was stopped.
+const FAILED_OUTPUT: Duration = Duration::from_secs(30);
+
+/// What the output of a test build says about a start that failed before its debugger could
+/// attach. A provider reads the output, since only it knows the words of its build tool.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartFailure {
+    /// The build ran no test of the request.
+    NoTests,
+    /// The build did not compile: the first line of its error.
+    CompileError(String),
+}
+
+/// A debug start that failed before the test JVM announced its debug port. `output` is
+/// what the build printed, so the window can show it in its console.
+#[derive(Debug)]
+pub struct DebugStartError {
+    message: String,
+    output: String,
+}
+
+impl DebugStartError {
+    /// What the build printed before it ended.
+    pub fn output(&self) -> &str {
+        &self.output
+    }
+}
+
+impl std::fmt::Display for DebugStartError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DebugStartError {}
 
 /// What to run. Nothing set runs every test of the project, a module alone all of its tests.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +194,12 @@ pub trait TestProvider: Send + Sync {
     /// provider whose debug JVM names its port provides it, and the run waits for it
     /// before the window attaches.
     fn debug_ready(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// What the output of a test build says about a start that ended before its debug port
+    /// was announced. The default knows no failure of its build tool.
+    fn start_failure(&self, _output: &str) -> Option<StartFailure> {
         None
     }
 }
@@ -307,7 +348,9 @@ impl TestRun {
             if stop.is_cancelled() {
                 return Err(STOPPED_BY_USER.into());
             }
-            return Err("the test JVM did not announce a debug port".into());
+            let output = console_output(run.console());
+            let message = start_failure_message(provider.start_failure(&output), request);
+            return Err(DebugStartError { message, output }.into());
         }
         Ok((run, debug))
     }
@@ -402,6 +445,52 @@ impl TestRun {
 impl Drop for TestRun {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+/// The output of a console that has ended, or ends within [`FAILED_OUTPUT`] after its
+/// process was stopped. Output that is taken aside by a wait for a marker is read too.
+fn console_output(console: &Console) -> String {
+    let events = console.events();
+    let deadline = Instant::now() + FAILED_OUTPUT;
+    let mut text = String::new();
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match events.recv_timeout(left) {
+            Ok(ConsoleEvent::Output { text: part, .. }) => text.push_str(&part),
+            Ok(ConsoleEvent::Failed { message }) => {
+                text.push_str(&message);
+                text.push('\n');
+            }
+            Ok(ConsoleEvent::Closed) | Err(_) => return text,
+            Ok(_) => {}
+        }
+    }
+}
+
+impl StartFailure {
+    /// The message of this failure for the request, as the window shows it.
+    pub fn describe(&self, request: &TestRequest) -> String {
+        match self {
+            Self::NoTests => {
+                let target = request
+                    .case
+                    .as_deref()
+                    .or(request.suite.as_deref())
+                    .unwrap_or("the selected tests");
+                format!("No tests found for {target}")
+            }
+            Self::CompileError(line) => format!("The build failed: {line}"),
+        }
+    }
+}
+
+/// The message of a debug start that failed. The provider says why when it can; otherwise
+/// the message names only the fact that the test JVM ended.
+fn start_failure_message(failure: Option<StartFailure>, request: &TestRequest) -> String {
+    match failure {
+        Some(failure) => failure.describe(request),
+        None => "The test JVM ended before the debugger could attach".to_owned(),
     }
 }
 
@@ -590,6 +679,12 @@ impl TestTree {
     pub fn cases(&self) -> impl Iterator<Item = &TreeNode> {
         let cases = self.nodes.iter();
         cases.filter(|node| node.node.kind == TestKind::Case)
+    }
+
+    /// Every suite so far, in the order they were found.
+    pub fn suites(&self) -> impl Iterator<Item = &TreeNode> {
+        let suites = self.nodes.iter();
+        suites.filter(|node| node.node.kind == TestKind::Suite)
     }
 
     /// Over cases only.
@@ -821,5 +916,107 @@ mod tests {
         );
         assert_eq!(outcome, Err(STOPPED_BY_USER.to_owned()));
         assert!(!is_running(&image), "the stopped process still runs");
+    }
+
+    /// A provider whose test process prints `echo` and ends without announcing its debug
+    /// port. Its `start_failure` knows one phrase, as the provider of a build tool knows its
+    /// own words.
+    #[cfg(windows)]
+    struct EndingDebug {
+        echo: &'static str,
+    }
+
+    #[cfg(windows)]
+    impl TestProvider for EndingDebug {
+        fn plan(
+            &self,
+            _model: &ProjectModel,
+            _request: &TestRequest,
+            _listen: &TestListen,
+        ) -> Result<RunPlan> {
+            let line = format!("echo {}", self.echo);
+            Ok(RunPlan {
+                before: None,
+                program: ProcessSpec::new("cmd.exe").args(["/d", "/c", line.as_str()]),
+                grace: Duration::ZERO,
+            })
+        }
+
+        fn debug_plan(
+            &self,
+            model: &ProjectModel,
+            request: &TestRequest,
+            listen: &TestListen,
+            _debug: &TestDebug,
+        ) -> Result<RunPlan> {
+            self.plan(model, request, listen)
+        }
+
+        fn debug_ready(&self) -> Option<&'static str> {
+            Some("Listening for transport dt_socket at address:")
+        }
+
+        fn start_failure(&self, output: &str) -> Option<StartFailure> {
+            output
+                .contains("No tests were executed")
+                .then_some(StartFailure::NoTests)
+        }
+    }
+
+    /// A build that ran no test of the request: the message names the case, and the output
+    /// of the build stays with the error for the console.
+    #[cfg(windows)]
+    #[test]
+    fn a_build_with_no_matching_test_says_so_and_keeps_its_output() {
+        let provider = EndingDebug {
+            echo: "No tests were executed",
+        };
+        let request = TestRequest {
+            suite: Some("OwnerNamesTest".to_owned()),
+            case: Some("namesAreCollected".to_owned()),
+            ..TestRequest::default()
+        };
+
+        let error = TestRun::debug_start(&provider, &ProjectModel::default(), &request)
+            .err()
+            .expect("the start fails");
+
+        let failure = error
+            .downcast_ref::<DebugStartError>()
+            .expect("the failure says why");
+        assert_eq!(failure.to_string(), "No tests found for namesAreCollected");
+        assert!(
+            failure.output().contains("No tests were executed"),
+            "{:?}",
+            failure.output()
+        );
+    }
+
+    /// A start the provider cannot explain: the message names the test JVM that ended, and
+    /// the output of the build stays with the error.
+    #[cfg(windows)]
+    #[test]
+    fn a_start_the_provider_cannot_explain_keeps_the_build_output() {
+        let provider = EndingDebug {
+            echo: "compiling the tests",
+        };
+
+        let error =
+            TestRun::debug_start(&provider, &ProjectModel::default(), &TestRequest::default())
+                .err()
+                .expect("the start fails");
+
+        let failure = error
+            .downcast_ref::<DebugStartError>()
+            .expect("the failure says why");
+        assert_eq!(
+            failure.to_string(),
+            "The test JVM ended before the debugger could attach"
+        );
+        assert!(
+            failure.output().contains("compiling the tests"),
+            "{:?}",
+            failure.output()
+        );
     }
 }

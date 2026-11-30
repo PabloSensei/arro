@@ -89,6 +89,7 @@ impl Provider<DocumentSpot, CompletionList> for LiveLanguage {
             CompletionList {
                 entries: self.entries.clone(),
                 complete: true,
+                expression_type: None,
             },
             Confidence::Certain,
             SOURCE,

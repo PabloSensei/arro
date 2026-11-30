@@ -830,6 +830,7 @@ impl Render for JShellPanel {
             .flex()
             .flex_col()
             .h_full()
+            .group(GROUP)
             .child(panel_header(
                 "JShell", GROUP, "jshell", options, hide, &theme,
             ))
@@ -1090,6 +1091,7 @@ impl Provider<DocumentSpot, CompletionList> for ConsoleLanguage {
                 CompletionList {
                     entries: Vec::new(),
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SourceId::new("console"),
@@ -1130,6 +1132,7 @@ impl Provider<DocumentSpot, CompletionList> for ConsoleLanguage {
                 CompletionList {
                     entries,
                     complete: true,
+                    expression_type: None,
                 },
                 Confidence::Certain,
                 SourceId::new("console"),

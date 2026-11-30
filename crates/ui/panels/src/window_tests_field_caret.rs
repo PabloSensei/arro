@@ -277,6 +277,7 @@ fn the_settings_field_has_a_caret_and_a_selection(cx: &mut TestAppContext) {
     let (_, window) = open_sample_window(cx, "field-settings");
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-terminal");
     click(cx, window, "settings-page-terminal");
     draw(cx, window);
     click(cx, window, "settings-terminal-shell");
@@ -386,6 +387,7 @@ fn the_start_screen_fields_have_a_caret_and_a_selection(cx: &mut TestAppContext)
     cx.run_until_parked();
     draw(cx, screen);
     click(cx, screen, "start-new");
+    let screen = crate::window_tests_start_welcome::dialog_window(cx, "new");
     draw(cx, screen);
     type_text(cx, screen, "demo");
     caret_and_selection(cx, screen, "start-field-caret", "start-field-selection");

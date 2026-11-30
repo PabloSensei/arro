@@ -876,7 +876,7 @@ impl DiagramView {
             ))
             .child(icon(
                 "diagram-zoom-out",
-                "general/minus",
+                "general/zoomOut",
                 "Zoom Out",
                 theme,
                 cx,
@@ -887,7 +887,7 @@ impl DiagramView {
             ))
             .child(icon(
                 "diagram-zoom-in",
-                "general/add",
+                "general/zoomIn",
                 "Zoom In",
                 theme,
                 cx,

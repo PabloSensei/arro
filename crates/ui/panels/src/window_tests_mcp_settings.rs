@@ -195,3 +195,27 @@ fn brave_mode_takes_away_the_question_of_execute_terminal_command(cx: &mut TestA
     );
     let _ = Arc::strong_count(&approvals);
 }
+
+#[ui_kit::gpui::test]
+fn the_description_of_a_tool_takes_one_line_and_stays_inside_its_row(cx: &mut TestAppContext) {
+    let home = test_support::scratch("mcp-settings-description");
+    let (_root, window) = open_mcp_page(cx, "mcp-settings-description", &home);
+    let selector = "settings-mcp-tool-get_diagnostics-description";
+    wait_for_selector(cx, window, selector);
+    let description = bounds_of(cx, window, selector);
+    assert!(
+        description.size.height < gpui::px(24.),
+        "a long description is cut to one line: {description:?}"
+    );
+    // The switch of the next tool stands in the middle of its row, below the name and the
+    // description of this one.
+    let next = bounds_of(
+        cx,
+        window,
+        "settings-mcp-tool-get_project_structure-enabled",
+    );
+    assert!(
+        description.bottom() <= next.top() + gpui::px(2.),
+        "the description ends before the next row: {description:?} against {next:?}"
+    );
+}

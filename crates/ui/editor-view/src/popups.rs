@@ -8,7 +8,7 @@
 //! rather than at every place that opens a popup.
 
 use text_core::TextStore;
-use ui_kit::metrics::CODE_LINE_HEIGHT;
+use ui_kit::metrics::{CODE_LINE_HEIGHT, SPACE_M};
 use ui_kit::*;
 
 use crate::element::TEXT_INSET;
@@ -78,6 +78,46 @@ fn word_span(store: &text_core::RopeStore, offset: usize) -> std::ops::Range<usi
         end = store.next_boundary(end);
     }
     start..end
+}
+
+/// The width of the completion list and of the documentation window beside it. The two
+/// windows stand side by side, so the place of the documentation is known before the first
+/// frame lays them out.
+pub(crate) const COMPLETION_WIDTH: f32 = 460.;
+pub(crate) const COMPLETION_DOC_WIDTH: f32 = 360.;
+/// The gap between the list and the documentation.
+const COMPLETION_GAP: f32 = 4.;
+
+/// Where the documentation of the selected row stands: to the right of the list where the
+/// window has room, else to the left of it, else under the list when neither side fits.
+/// IDEA never lets the documentation cover the list or leave the window.
+pub(crate) fn completion_doc_position(
+    list: Bounds<Pixels>,
+    editor: Bounds<Pixels>,
+) -> (Point<Pixels>, Anchor) {
+    let gap = px(COMPLETION_GAP);
+    let width = px(COMPLETION_DOC_WIDTH);
+    let margin = px(SPACE_M);
+    // The list itself is snapped into the window when it would run past the right edge:
+    // the documentation must follow the list it actually covers, not the anchor it was
+    // asked to stand at.
+    let mut origin = list.origin;
+    if list.right() > editor.right() - margin {
+        origin.x -= list.right() - (editor.right() - margin);
+    }
+    if origin.x < editor.left() + margin {
+        origin.x = editor.left() + margin;
+    }
+    let list = Bounds::new(origin, list.size);
+    let right = list.right() + gap;
+    if right + width <= editor.right() - margin {
+        return (point(right, list.top()), Anchor::TopLeft);
+    }
+    let left = list.left() - gap;
+    if left - width >= editor.left() + margin {
+        return (point(left, list.top()), Anchor::TopRight);
+    }
+    (point(list.left(), list.bottom() + gap), Anchor::TopLeft)
 }
 
 impl EditorView {
@@ -367,15 +407,9 @@ impl EditorView {
             return None;
         }
         let row = self.style.line_height.max(CODE_LINE_HEIGHT);
-        let mut height = rows as f32 * row + 8.;
-        // The documentation under the rows belongs to the same box: the rules that put
-        // Parameter Info and the note beside the list must know its whole height.
-        if let Some(doc) = &lsp.completion_doc
-            && completion.shown.get(completion.selected) == Some(&doc.entry)
-        {
-            height += crate::semantic::completion_doc_line_count(doc) as f32 * row + 12.;
-        }
-        Some(height)
+        // The documentation stands in a window of its own beside the list and does not
+        // add to its height.
+        Some(rows as f32 * row + 8.)
     }
 
     /// The x of a popup at `offset` and the top of its line, as the last frame put

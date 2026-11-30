@@ -357,6 +357,7 @@ impl Provider<DocumentSpot, CompletionList> for FakeLanguage {
         let _ = reply.send(self.answer(CompletionList {
             entries,
             complete: true,
+            expression_type: None,
         }));
     }
 }

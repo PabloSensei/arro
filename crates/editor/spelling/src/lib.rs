@@ -335,6 +335,22 @@ mod tests {
     }
 
     #[test]
+    fn the_technical_dictionaries_know_the_words_of_the_code() {
+        let speller = Speller::with_words(Vec::new());
+        for word in ["init", "mvc", "impl", "jdbc", "thymeleaf"] {
+            assert!(speller.check_word(word), "{word} is a technical word");
+        }
+        for word in ["Dynex", "recieve"] {
+            assert!(!speller.check_word(word), "{word} is no word");
+        }
+        let text = "MockMvc thymeleaf";
+        assert!(
+            speller.check(text, &regions_of(text)).is_empty(),
+            "the humps of a Spring name are technical words too"
+        );
+    }
+
+    #[test]
     fn a_declaration_reports_every_hump_of_its_name() {
         let speller = speller();
         let text = "calcualteTotal";

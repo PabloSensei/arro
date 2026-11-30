@@ -19,7 +19,8 @@ use workspace::{
 };
 
 use crate::window_tests::{
-    bounds_of, click, draw, editor_of, open_path, open_sample_window, press, with_window,
+    bounds_of, click, click_header_button, draw, editor_of, git_repository, hover_control,
+    open_path, open_sample_window, open_window, press, with_window,
 };
 use crate::window_tests_database_sources::data_sources_of;
 use crate::window_tests_nested_splits::open_saved_window;
@@ -62,6 +63,8 @@ fn check_header(cx: &mut TestAppContext, window: WindowHandle<Workspace>, header
         header.row
     );
 
+    // Options shows under the pointer over the window, so the pointer goes over the header first.
+    hover_control(cx, window, header.row);
     let hide = bounds_of(cx, window, header.hide);
     let options = bounds_of(cx, window, header.options);
     assert!(
@@ -160,9 +163,20 @@ fn eight_tool_windows_share_one_header_row_with_options_and_hide(cx: &mut TestAp
 #[ui_kit::gpui::test]
 fn the_tabs_of_git_sit_in_the_header_row(cx: &mut TestAppContext) {
     let (_, window) = open_sample_window(cx, "tool-headers-git");
+    window
+        .update(cx, |workspace, _, cx| {
+            workspace.update_settings(|settings| settings.git_non_modal_commit = false, cx)
+        })
+        .unwrap();
     show_tool(cx, window, LOG_TOOL);
     let row = bounds_of(cx, window, "log-header");
-    for tab in ["git-tab-local", "git-tab-log", "git-tab-console"] {
+    for tab in [
+        "git-tab-local",
+        "git-tab-shelf",
+        "git-tab-stash",
+        "git-tab-log",
+        "git-tab-console",
+    ] {
         let bounds = bounds_of(cx, window, tab);
         assert!(
             row.contains(&bounds.center()),
@@ -313,10 +327,14 @@ fn coverage_endpoints_and_local_history_share_the_header_row(cx: &mut TestAppCon
 #[ui_kit::gpui::test]
 fn the_tabs_of_commit_sit_in_the_header_row(cx: &mut TestAppContext) {
     cx.update(|cx| cx.set_global(SystemAppearance { dark: true }));
-    let (_, window) = open_sample_window(cx, "tool-headers-commit-tabs");
+    // A repository: the tabs of the window are there only when the project has one.
+    let root = git_repository("tool-headers-commit-tabs");
+    let window = open_window(cx, root);
+    cx.run_until_parked();
+    draw(cx, window);
     show_tool(cx, window, COMMIT_TOOL);
     let row = bounds_of(cx, window, "commit-header");
-    for tab in ["commit-tab", "shelf-tab"] {
+    for tab in ["commit-tab", "shelf-tab", "stash-tab"] {
         let bounds = bounds_of(cx, window, tab);
         assert!(
             row.contains(&bounds.center()),
@@ -414,7 +432,7 @@ fn move_to_right_moves_project_and_the_layout_keeps_it_there(cx: &mut TestAppCon
     cx.update(|cx| cx.set_global(SystemAppearance { dark: true }));
     let (root, window) = open_sample_window(cx, "tool-headers-move");
     show_tool(cx, window, PROJECT_TOOL);
-    click(cx, window, "project-options");
+    click_header_button(cx, window, "project-header", "project-options");
     draw(cx, window);
 
     let (labels, right_enabled, right) = menu_action(cx, window, "Move to", "Right");

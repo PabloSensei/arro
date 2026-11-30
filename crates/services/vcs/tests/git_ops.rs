@@ -114,6 +114,19 @@ fn stash_is_pushed_listed_applied_popped_and_dropped() {
     assert_eq!(stashes.len(), 1);
     assert_eq!(stashes[0].index, 0);
     assert_eq!(stashes[0].message, "On main: my work");
+    assert_eq!(stashes[0].branch.as_deref(), Some("main"));
+    assert!(
+        !stashes[0].date.is_empty(),
+        "git words the date of the stash"
+    );
+    let changes = repo.stash_changes(0).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].path, "a.txt");
+    let mut blobs = repo.blobs().unwrap();
+    let diff = repo.stash_file_diff(&mut blobs, 0, "a.txt").unwrap();
+    assert_eq!(diff.base, "one\ntwo\n");
+    assert_eq!(diff.current, "one\nTWO\n");
+    assert!(!diff.hunks.is_empty());
 
     repo.stash_apply(0).unwrap();
     assert_eq!(read(&root.join("a.txt")), "one\nTWO\n");
@@ -128,6 +141,25 @@ fn stash_is_pushed_listed_applied_popped_and_dropped() {
     repo.stash_pop(0).unwrap();
     assert_eq!(read(&root.join("a.txt")), "one\nTHREE\n");
     assert!(repo.stash_list().unwrap().is_empty(), "pop drops it");
+
+    fs::write(root.join("a.txt"), "one\nFOUR\n").unwrap();
+    repo.stash_push("third").unwrap();
+    assert_eq!(repo.stash_list().unwrap().len(), 1);
+    repo.stash_clear().unwrap();
+    assert!(
+        repo.stash_list().unwrap().is_empty(),
+        "clear drops every stash"
+    );
+
+    fs::write(root.join("a.txt"), "one\nFIVE\n").unwrap();
+    repo.stash_push("").unwrap();
+    let stashes = repo.stash_list().unwrap();
+    assert!(stashes[0].message.starts_with("WIP on main:"));
+    assert_eq!(
+        stashes[0].branch.as_deref(),
+        Some("main"),
+        "the branch of git's own message is read too"
+    );
 }
 
 #[test]

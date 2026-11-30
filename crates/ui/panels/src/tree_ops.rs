@@ -75,7 +75,7 @@ pub struct Creation {
 
 /// The place in a new file where the caret goes: the empty line between the braces of the
 /// first declaration. A line of spaces keeps its indentation for the caret.
-fn body_caret(text: &str) -> Option<(usize, usize)> {
+pub(crate) fn body_caret(text: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
     for (index, line) in lines.iter().enumerate() {
         if !line.trim_end().ends_with('{') {

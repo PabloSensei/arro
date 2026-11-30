@@ -30,19 +30,10 @@ use crate::{AgentOptions, LanguageServer, connect, install};
 
 const SOURCE: SourceId = SourceId::new("alt-enter-kinds");
 const TEXT: &str = "problem\n";
-/// The bulbs of the rows in the Arro set: the file of the light look and the one of the dark.
-const QUICK_FIX_BULB: [&str; 2] = [
-    "icons/codeInsight/quickFix.svg",
-    "icons/codeInsight/quickFix_dark.svg",
-];
-const WARNING_BULB: [&str; 2] = [
-    "icons/codeInsight/intention.svg",
-    "icons/codeInsight/intention_dark.svg",
-];
-const PLAIN_BULB: [&str; 2] = [
-    "icons/codeInsight/intentionBulb.svg",
-    "icons/codeInsight/intentionBulb_dark.svg",
-];
+/// The bulbs of the rows, by the logical names of the icon sets.
+const QUICK_FIX_BULB: &str = "codeInsight/quickFix";
+const WARNING_BULB: &str = "codeInsight/intention";
+const PLAIN_BULB: &str = "codeInsight/intentionBulb";
 
 unsafe extern "C" fn no_grammar() -> *const () {
     std::ptr::null()
@@ -222,10 +213,14 @@ fn shown(cx: &mut TestAppContext, window: WindowHandle<Workspace>, selector: &'s
     visual.debug_bounds(selector).is_some()
 }
 
-/// The file of a bulb in the look the window draws with: the theme of the window says which.
-fn bulb(cx: &mut TestAppContext, files: [&'static str; 2]) -> &'static str {
-    let dark = cx.read(|cx| cx.global::<Theme>().dark);
-    files[usize::from(dark)]
+/// The file of a bulb in the set and the look the window draws with: the theme says which.
+fn bulb(cx: &mut TestAppContext, name: &str) -> &'static str {
+    let (set, dark) = cx.read(|cx| {
+        let theme = cx.global::<Theme>();
+        (theme.icon_set(), theme.dark)
+    });
+    let path = ui_kit::icon_file(set, name, dark, ui_kit::metrics::ICON).to_string();
+    Box::leak(path.into_boxed_str())
 }
 
 /// The rows of the open list, as whether each is a quick fix and its label. `None` when no
@@ -255,6 +250,12 @@ fn alt_enter_lists_the_quick_fix_and_the_refactoring_with_their_bulbs(cx: &mut T
     draw(cx, window);
     open_path(cx, window, &path);
     let view = editor_of(cx, window, &path);
+    // The set of the IntelliJ New UI draws the bulb of a warning and the plain one alike, as
+    // the IDE does; the arro set tells the three apart.
+    window
+        .update(cx, |workspace, _, cx| workspace.assign_icon_set("arro", cx))
+        .unwrap();
+    draw(cx, window);
 
     press(cx, window, "alt-enter");
     draw(cx, window);

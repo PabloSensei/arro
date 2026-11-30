@@ -242,8 +242,18 @@ fn goto_keys_recent_windows_structure_and_alt_left_right(cx: &mut TestAppContext
     press(cx, window, "ctrl-f12");
     draw(cx, window);
     assert!(bounds_of(cx, window, "palette").size.height > px(0.));
+    // The caret is in the method `feed`: the File Structure selects that declaration, and Enter
+    // goes to it.
+    let selected = crate::window_tests_file_structure_signatures::palette(cx, window).read_with(
+        cx,
+        |popup, _| {
+            let rows = popup.rows_text();
+            rows[popup.selected_row()].0.clone()
+        },
+    );
+    assert_eq!(selected, "feed", "the declaration of the caret is selected");
     press(cx, window, "enter");
-    assert_eq!(view.read_with(cx, |view, _| view.caret()), (0, 6));
+    assert_eq!(view.read_with(cx, |view, _| view.caret()), (5, 11));
 
     // A place of an edit is in Recent Locations.
     view.update(cx, |view, cx| view.restore_caret(2, 0, cx));

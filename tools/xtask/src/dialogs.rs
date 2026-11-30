@@ -79,6 +79,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "crates/ui/panels/src/window_popups.rs",
         "the file path, navigation bar, scheme and scratch language pickers: dropdown lists",
     ),
+    (
+        "crates/ui/panels/src/start.rs",
+        "the project menu of the welcome window: an anchored menu at the pointer, and a backdrop that closes it on a click outside; the dialogs of the window are windows of their own",
+    ),
 ];
 
 pub fn run(root: &Path) -> Result {

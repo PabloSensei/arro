@@ -13,7 +13,10 @@
 //! closes the window when it does not, so a script never types into a login or permission
 //! screen. `wait-agent` waits until a chat ends its turn or asks for permission. `type` and `key` go to whatever has the focus,
 //! the terminal of a dock included.
-//! `report:FILE`, `quit`. `config:NAME` waits for a run configuration and selects it,
+//! `report:FILE`, `quit`. `shot:NAME` draws the window into `NAME.png` in the folder of
+//! `ARRO_SHOT_DIR` (or `shots` under the current folder), after two frames, for the
+//! pictures `xtask visual` compares; `window-size:1600x1000` gives the window that client
+//! area first. `config:NAME` waits for a run configuration and selects it,
 //! `show:TOOL` opens a tool window, `task:NAME` runs a task of the build tool, `until:TEXT`
 //! waits for the run console to show the text. `goto:LINE` moves the caret of the active
 //! editor, `mark:LINE` clicks the run mark on a line, `tests:CLASS[#METHOD]` runs tests,
@@ -187,7 +190,35 @@ pub enum Step {
     CloseNotification,
     CloseWindow,
     Report(PathBuf),
+    /// A picture of the window, `shot:NAME`, written as `NAME.png` into the folder of
+    /// [`SHOT_DIR_ENV`] or `shots` under the current folder.
+    Shot(String),
+    /// The client area of the window, `window-size:1600x1000`, so the pictures of a
+    /// scenario have one size.
+    WindowSize(u32, u32),
     Quit,
+}
+
+/// The folder the pictures of `shot:NAME` go to; without it they go to `shots` under the
+/// current folder.
+pub const SHOT_DIR_ENV: &str = "ARRO_SHOT_DIR";
+
+/// Draws the window into `NAME.png` and answers the path of the file.
+fn save_shot(name: &str) -> Result<PathBuf, String> {
+    let dir = std::env::var_os(SHOT_DIR_ENV).map_or_else(|| PathBuf::from("shots"), PathBuf::from);
+    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let picture = ::platform::capture_own_window().map_err(|error| error.to_string())?;
+    let path = dir.join(format!("{name}.png"));
+    let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+    let mut encoder =
+        png::Encoder::new(std::io::BufWriter::new(file), picture.width, picture.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().map_err(|error| error.to_string())?;
+    writer
+        .write_image_data(&picture.rgba)
+        .map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 pub fn parse_script(script: &str) -> Result<Vec<Step>, String> {
@@ -358,6 +389,17 @@ fn parse_step(step: &str) -> Result<Step, String> {
         "stop" => Step::Stop,
         "tests-idle" => Step::TestsIdle,
         "report" => Step::Report(value.into()),
+        "shot" => Step::Shot(named(value, "shot")?),
+        "window-size" => {
+            let size = value
+                .split_once('x')
+                .and_then(|(width, height)| {
+                    Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
+                })
+                .filter(|&(width, height): &(u32, u32)| width > 0 && height > 0)
+                .ok_or_else(|| format!("window-size takes WIDTHxHEIGHT, not `{value}`"))?;
+            Step::WindowSize(size.0, size.1)
+        }
         "quit" => Step::Quit,
         other => return Err(format!("unknown step {other}")),
     })
@@ -625,7 +667,7 @@ fn apply(step: &Step, workspace: &mut Workspace, window: &mut Window, cx: &mut C
             workspace.close_notification(cx);
         }
         // The loop writes the report with the lines of the checks it has run so far.
-        Step::Report(_) => {}
+        Step::Report(_) | Step::Shot(_) | Step::WindowSize(..) => {}
         Step::CloseWindow | Step::Quit => workspace.close_window(window, cx),
         Step::Goto(line) => {
             let view = workspace.active_view();
@@ -1098,6 +1140,33 @@ pub fn start(script: &str, window: &mut Window, cx: &mut Context<Workspace>) {
                         write_report(file, &snapshot, &outcome);
                     })
                     .ok();
+                    continue;
+                }
+                // Two frames pass first, so the picture holds what the steps before it drew.
+                Step::Shot(name) => {
+                    for _ in 0..2 {
+                        next_frame(cx).await;
+                    }
+                    let saved = save_shot(name);
+                    let passed = saved.is_ok();
+                    let line = match &saved {
+                        Ok(path) => path.display().to_string(),
+                        Err(reason) => format!("{name}: {reason}"),
+                    };
+                    outcome.record(passed, check_line(passed, "shot", &line));
+                    continue;
+                }
+                Step::WindowSize(width, height) => {
+                    let sized = ::platform::resize_own_window(*width, *height);
+                    for _ in 0..3 {
+                        next_frame(cx).await;
+                    }
+                    let passed = sized.is_ok();
+                    let line = match &sized {
+                        Ok(()) => format!("{width}x{height}"),
+                        Err(reason) => format!("{width}x{height}: {reason}"),
+                    };
+                    outcome.record(passed, check_line(passed, "window-size", &line));
                     continue;
                 }
                 Step::Click(selector) => {

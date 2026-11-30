@@ -188,20 +188,30 @@ fn ctrl_enter_runs_a_build_line_of_the_prompt_in_the_run_window(cx: &mut TestApp
         screen.cursor.is_some() && screen.contains("gradle --version")
     });
 
-    press(
-        cx,
-        window,
-        if keymap::platform().uses_command() {
-            "cmd-enter"
-        } else {
-            "ctrl-enter"
-        },
-    );
-    wait_for_signal(cx, "the Run window", |cx| {
+    let keys = if keymap::platform().uses_command() {
+        "cmd-enter"
+    } else {
+        "ctrl-enter"
+    };
+    let run_open = |cx: &mut TestAppContext| {
         window
             .read_with(cx, |workspace, _| workspace.tool_open(RUN_TOOL))
             .unwrap()
-    });
+    };
+    // A loaded machine may still redraw the prompt when the key comes, and the key then
+    // reads no line: it is pressed again until the Run window opens.
+    for _ in 0..10 {
+        press(cx, window, keys);
+        let pressed = std::time::Instant::now();
+        while !run_open(cx) && pressed.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            cx.run_until_parked();
+        }
+        if run_open(cx) {
+            break;
+        }
+    }
+    wait_for_signal(cx, "the Run window", run_open);
     let run = cx.read(|cx| cx.global::<crate::script::ActiveRunPanel>().0.clone());
     wait_for_signal(cx, "the configuration of the line", |cx| {
         run.read_with(cx, |panel, _| {

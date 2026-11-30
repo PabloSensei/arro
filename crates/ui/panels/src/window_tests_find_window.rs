@@ -16,8 +16,8 @@ use workspace::{USAGES_TOOL, Workspace};
 use crate::finder::ActiveFinder;
 use crate::usages::ActiveUsages;
 use crate::window_tests::{
-    bounds_of, click, draw, editor_of, open_palette, open_window, press, scratch,
-    wait_for_file_index, wait_for_settled_bounds, wait_for_signal,
+    bounds_of, click_header_button, draw, editor_of, hover_control, open_palette, open_window,
+    press, scratch, wait_for_file_index, wait_for_settled_bounds, wait_for_signal,
 };
 use crate::window_tests_finder_scope::{finder, wait_for_finder};
 
@@ -164,11 +164,12 @@ fn the_rerun_button_of_the_find_window_repeats_the_search(cx: &mut TestAppContex
 
     press(cx, window, "ctrl-enter");
     draw(cx, window);
+    hover_control(cx, window, "usages-header");
     wait_for_settled_bounds(cx, window, "item-button-find-rerun");
 
     // The file gains a match on disk; the rerun reads the file again.
     fs::write(root.join("a.txt"), "needle one\nneedle again\n").unwrap();
-    click(cx, window, "item-button-find-rerun");
+    click_header_button(cx, window, "usages-header", "item-button-find-rerun");
     let hub = cx.update(|cx| cx.global::<ActiveUsages>().0.clone());
     wait_for_signal(cx, "the places of the repeated search", |cx| {
         hub.read_with(cx, |hub, cx| hub.panel().read(cx).items().len() == 2)

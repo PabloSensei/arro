@@ -1,0 +1,10 @@
+# The Settings window on its first page.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+settings
+wait:600
+shot:settings
+key:escape
+quit

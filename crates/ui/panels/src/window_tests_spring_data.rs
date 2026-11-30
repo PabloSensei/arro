@@ -244,13 +244,14 @@ fn an_unknown_property_and_a_wrong_number_of_parameters_are_marked(cx: &mut Test
     draw(cx, window);
     let view = open_file(cx, window, &path, caret_after(UNKNOWN, "findByNickname"));
 
+    // The checks may come one after the other: the test waits for both.
     wait_for(
         cx,
         "the checks of the name",
         Duration::from_secs(10),
         |cx| {
             draw(cx, window);
-            !marks(&view, cx).is_empty()
+            marks(&view, cx).len() >= 2
         },
     );
     let found = marked_text(&view, cx);

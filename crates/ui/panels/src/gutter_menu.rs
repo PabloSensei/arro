@@ -282,7 +282,8 @@ pub(crate) fn show_gutter(
                     })
                     .ok();
             })
-            .icon("run/run"),
+            .icon("run/run")
+            .colored_icon(),
         ]);
     }
 

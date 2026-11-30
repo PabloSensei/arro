@@ -39,6 +39,7 @@ fn open_settings(cx: &mut TestAppContext, name: &str) -> WindowHandle<Workspace>
 fn the_font_page_has_the_typeface_the_size_and_the_line_height(cx: &mut TestAppContext) {
     let window = open_settings(cx, "settings-font-page");
 
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
     click(cx, window, "settings-page-font");
     draw(cx, window);
 
@@ -57,6 +58,7 @@ fn the_font_page_has_the_typeface_the_size_and_the_line_height(cx: &mut TestAppC
 #[gpui::test]
 fn a_step_of_the_size_changes_the_editor_font(cx: &mut TestAppContext) {
     let window = open_settings(cx, "settings-font-size-step");
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
     click(cx, window, "settings-page-font");
     draw(cx, window);
 
@@ -108,6 +110,8 @@ fn the_appearance_page_has_no_editor_font_or_update_rows(cx: &mut TestAppContext
         has(cx, window, "settings-presentation-font-size-up"),
         "the Window group keeps the Presentation Mode font size"
     );
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-updates");
     assert!(
         has(cx, window, "settings-page-font") && has(cx, window, "settings-page-updates"),
         "the tree names the pages of the moved rows"

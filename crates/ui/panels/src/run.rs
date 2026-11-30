@@ -22,9 +22,9 @@ use project_model::{
     SyncEvent, TaskOptions, ToolHome, ToolProgress, ToolSetup, open_project,
 };
 use runner::{
-    BeforeLaunchStep, Console, ConsoleEvent, CoverageOwner, FindTests, LiveApplication,
-    ProfileOwner, RunConfig, RunConfigProvider, RunPlan, STOPPED_BY_USER, ServiceRun, ServiceState,
-    Step, Stream, TestProvider, TestRequest, TestRun,
+    BeforeLaunchStep, Console, ConsoleEvent, CoverageOwner, DebugStartError, FindTests,
+    LiveApplication, ProfileOwner, RunConfig, RunConfigProvider, RunPlan, STOPPED_BY_USER,
+    ServiceRun, ServiceState, Step, Stream, TestProvider, TestRequest, TestRun,
 };
 use tool_gateway::{
     BuildOutcome, BuildProblem, BuildRequest, RunConfiguration, RunOutput, StartRunRequest,
@@ -56,6 +56,12 @@ use tests::{TestView, title_of};
 pub(crate) struct DebugOutput(pub(crate) std::sync::Mutex<Vec<String>>);
 
 impl Global for DebugOutput {}
+
+/// A class as the window writes it: a nested class joins its outer class with a dot, as
+/// IDEA writes it, though the build tool takes the binary name with `$`.
+pub(crate) fn class_display(name: &str) -> String {
+    name.replace('$', ".")
+}
 
 /// The list of run configurations changed, for the gutter marks of the open editors.
 pub(crate) struct ConfigsChanged;
@@ -150,7 +156,7 @@ const MAX_LINES: usize = 50_000;
 /// Tabs of earlier runs kept beside the current one.
 const MAX_OLD_RUNS: usize = 4;
 /// Temporary configurations kept: the oldest goes when another one appears.
-const MAX_TEMPORARY: usize = 5;
+const MAX_TEMPORARY: usize = runner::MAX_TEMPORARY_CONFIGS;
 /// Events handled in one poll, so that a flood of output does not freeze the window.
 const EVENTS_PER_POLL: usize = 2_000;
 /// How long a test holds the first look at a run, for a run that lasts that long.
@@ -225,11 +231,15 @@ pub struct RunPanel {
     /// them, and the names of the ones the offer already named.
     foreign: Vec<runner::ForeignConfigs>,
     foreign_offered: Option<String>,
-    /// Temporary configurations: started from a place or the keyboard and not written to
-    /// the file. The oldest goes first.
+    /// Temporary configurations: started from a place or the keyboard and kept in the state
+    /// of the window, not in the project. The oldest goes first.
     temporary: Vec<RunConfig>,
     /// Why the file could not be read. It is never overwritten while this is set.
     store_broken: Option<String>,
+    /// A write of `.arro/run.toml` is on its way.
+    store_writing: bool,
+    /// The list changed while the write was on its way: another write follows it.
+    store_again: bool,
     selected: Option<usize>,
     /// The next run of a configuration with the overrides a tool asked for. It is not in
     /// the list and is not written to the file.
@@ -247,6 +257,14 @@ pub struct RunPanel {
     console_search: ConsoleSearch,
     search_focus: FocusHandle,
     filter_focus: FocusHandle,
+    /// The console wraps its long lines at the width of the window.
+    wrap: bool,
+    /// The scroll handle of the wrapped console, which has no uniform rows.
+    wrap_scroll: ScrollHandle,
+    /// New output goes to the end of the console even after the reader scrolled up.
+    scroll_to_end: bool,
+    /// The console tab stays when the runs after it push the oldest tabs out.
+    pinned: bool,
     /// Planning in the background, the console comes next.
     starting: bool,
     /// Cancels a debug test start that still waits for its JVM. Stop sets it.
@@ -365,6 +383,9 @@ pub struct RunPanel {
     run_service: ServiceRun,
     /// A Run that stops the one that runs only after the user confirms it.
     confirm_rerun: Option<String>,
+    /// A run tab the user closed while its program still worked: the question waits for
+    /// an answer, as Stop and Close of IDEA does.
+    confirm_close: Option<CloseRequest>,
     /// Cancels a launch that is still planning in the background, as Stop does before
     /// the program of a configuration starts.
     launch: Cancel,
@@ -461,6 +482,17 @@ struct DrainingConsole {
     /// Its main process is still going, as a child of a compound configuration or a
     /// second instance of one that allows them.
     running: bool,
+    /// The tab was pinned: the oldest tabs go before it.
+    pinned: bool,
+}
+
+/// A run tab whose cross was pressed while its program still worked.
+#[derive(Clone)]
+struct CloseRequest {
+    /// The name of the run, for the question.
+    name: String,
+    /// The earlier run whose tab was closed, or `None` for the run of the window.
+    tab: Option<usize>,
 }
 
 /// The answer of a download of the missing build tool: the home it installed, or why it
@@ -676,6 +708,8 @@ impl RunPanel {
                 foreign_offered: None,
                 temporary: Vec::new(),
                 store_broken: None,
+                store_writing: false,
+                store_again: false,
                 selected: None,
                 pending_config: None,
                 console: None,
@@ -685,6 +719,10 @@ impl RunPanel {
                 console_search: ConsoleSearch::default(),
                 search_focus: cx.focus_handle(),
                 filter_focus: cx.focus_handle(),
+                wrap: false,
+                wrap_scroll: ScrollHandle::new(),
+                scroll_to_end: false,
+                pinned: false,
                 starting: false,
                 starting_tests: None,
                 rerun: false,
@@ -743,6 +781,7 @@ impl RunPanel {
                 run_config: None,
                 run_service: ServiceRun::default(),
                 confirm_rerun: None,
+                confirm_close: None,
                 launch: Cancel::new(),
                 launch_generation: 0,
                 auto_test: false,
@@ -1351,6 +1390,7 @@ impl RunPanel {
     pub fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if index < self.configs.len() {
             self.selected = Some(index);
+            self.store_selected();
             self.changed(cx);
         }
     }
@@ -1486,11 +1526,14 @@ impl RunPanel {
             .collect();
         // An unchanged found application stays a finding: the dialog did not make it a
         // configuration of the project.
-        let temporary: Vec<RunConfig> = items
+        let mut temporary: Vec<RunConfig> = items
             .iter()
             .filter(|(config, _, temporary)| *temporary && !self.is_suggested(config))
             .map(|(config, _, _)| config.clone())
             .collect();
+        while temporary.len() > MAX_TEMPORARY {
+            temporary.remove(0);
+        }
         let discovered: Vec<RunConfig> = items
             .iter()
             .filter(|(config, stored, temporary)| {
@@ -1510,23 +1553,39 @@ impl RunPanel {
         if changed {
             self.write_saved(cx);
         }
+        self.store_temporary();
+        self.store_selected();
         self.changed(cx);
         Ok(())
     }
 
-    /// Writes the stored configurations to the file, in the background.
+    /// Writes the stored configurations to the file, in the background. One write at a
+    /// time: a change that comes while one is on its way writes again after it, so the
+    /// newest list is the one on disk.
     fn write_saved(&mut self, cx: &mut Context<Self>) {
+        if self.store_broken.is_some() {
+            return;
+        }
+        if self.store_writing {
+            self.store_again = true;
+            return;
+        }
+        self.store_writing = true;
         let file = runner::configs_file(&self.root);
-        let stored = self.saved.clone();
+        let configs = self.saved.clone();
         let write = cx
             .background_executor()
-            .spawn(async move { runner::save_configs(&file, &stored) });
+            .spawn(async move { runner::save_configs(&file, &configs) });
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
+                this.store_writing = false;
                 if let Err(error) = result {
                     let text = format!("The configurations are not saved: {error}");
                     this.tell_error("Run configurations", text, cx);
+                }
+                if std::mem::take(&mut this.store_again) {
+                    this.write_saved(cx);
                 }
                 this.changed(cx);
             })
@@ -1622,7 +1681,9 @@ impl RunPanel {
 
     /// Makes `config` the selected configuration. A name already in the list is selected
     /// as it is; a new one becomes temporary, and the oldest temporary gives way when
-    /// there are five.
+    /// there are five. The new temporary configuration goes into the state of the window,
+    /// so the next opening of the project offers it again and the project folder stays
+    /// untouched.
     pub fn choose_configuration(&mut self, config: RunConfig, cx: &mut Context<Self>) {
         let name = config.name.clone();
         if !self.configs.iter().any(|known| known.name == name) {
@@ -1631,8 +1692,10 @@ impl RunPanel {
                 self.temporary.remove(0);
             }
             self.merge_lists();
+            self.store_temporary();
         }
         self.selected = self.configs.iter().position(|config| config.name == name);
+        self.store_selected();
         self.changed(cx);
     }
 
@@ -1656,6 +1719,8 @@ impl RunPanel {
         }
         self.merge_lists();
         self.write_saved(cx);
+        self.store_temporary();
+        self.store_selected();
         self.changed(cx);
     }
 
@@ -1692,6 +1757,7 @@ impl RunPanel {
             .position(|known| known.name == config.name)
         {
             self.selected = Some(index);
+            self.store_selected();
             self.changed(cx);
             return true;
         }
@@ -1705,6 +1771,7 @@ impl RunPanel {
             .unwrap_or_default();
         self.selected = self.configs.iter().position(|config| config.name == name);
         self.write_saved(cx);
+        self.store_selected();
         self.changed(cx);
         true
     }
@@ -1788,6 +1855,81 @@ impl RunPanel {
             "run-foreign-configs:{}",
             crate::project_state::project_key(&self.root)
         )
+    }
+
+    /// The state key of the configuration the user ran or picked last.
+    fn selected_key(&self) -> String {
+        format!(
+            "run-selected:{}",
+            crate::project_state::project_key(&self.root)
+        )
+    }
+
+    /// The state key of the temporary configurations of the project.
+    fn temporary_key(&self) -> String {
+        format!(
+            "run-temporary:{}",
+            crate::project_state::project_key(&self.root)
+        )
+    }
+
+    /// Keeps the temporary configurations in the state of the window, the working file of
+    /// the IDE rather than a file of the project: a run from a gutter mark never adds a
+    /// file to the repository of the user.
+    fn store_temporary(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Ok(text) = runner::format_temporary_configs(&self.temporary) else {
+            return;
+        };
+        let _ = store.put(&self.temporary_key(), &text);
+    }
+
+    /// The temporary configurations of the last runs: the ones of the state of the window,
+    /// then the ones an earlier version left in `.arro/run.toml`, which move here and are
+    /// never written back. The oldest over the limit go first.
+    fn restore_temporary(&self, legacy: Vec<RunConfig>) -> Vec<RunConfig> {
+        let mut temporary = self
+            .store
+            .as_ref()
+            .and_then(|store| store.get(&self.temporary_key()).ok().flatten())
+            .and_then(|text| runner::parse_temporary_configs(&text).ok())
+            .unwrap_or_default();
+        for config in legacy {
+            if !temporary.iter().any(|known| known.name == config.name) {
+                temporary.push(config);
+            }
+        }
+        let extra = temporary.len().saturating_sub(MAX_TEMPORARY);
+        temporary.drain(..extra);
+        temporary
+    }
+
+    /// Keeps the selected configuration, so the next opening picks it again.
+    fn store_selected(&self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let name = self
+            .selected
+            .and_then(|index| self.configs.get(index))
+            .map(|config| config.name.as_str())
+            .unwrap_or_default();
+        let _ = store.put(&self.selected_key(), name);
+    }
+
+    /// Takes the configuration of the last window as the selected one, when it is here.
+    fn restore_selected(&mut self) {
+        let Some(store) = &self.store else {
+            return;
+        };
+        let Ok(Some(name)) = store.get(&self.selected_key()) else {
+            return;
+        };
+        if let Some(index) = self.configs.iter().position(|config| config.name == name) {
+            self.selected = Some(index);
+        }
     }
 
     /// Offers the configurations of another IDE the project holds, once for the names it
@@ -1994,6 +2136,7 @@ impl RunPanel {
                 while self.temporary.len() > MAX_TEMPORARY {
                     self.temporary.remove(0);
                 }
+                self.store_temporary();
             }
             if !self.configs.iter().any(|config| config.name == name) {
                 self.configs.push(found);
@@ -2054,17 +2197,19 @@ impl RunPanel {
         let running = self.console_running;
         self.program_pid = None;
         let lines = self.lines.drain(..).collect();
-        // Old runs whose output has ended are kept as tabs, the latest few of them.
+        // Old runs whose output has ended are kept as tabs, the latest few of them. A
+        // pinned tab stays when the runs after it push the oldest ones out.
         while self.draining.len() >= MAX_OLD_RUNS {
             let Some(oldest) = self
                 .draining
                 .iter()
-                .position(|drain| drain.console.is_none() && !drain.running)
+                .position(|drain| drain.console.is_none() && !drain.running && !drain.pinned)
             else {
                 break;
             };
             self.draining.remove(oldest);
         }
+        let pinned = std::mem::take(&mut self.pinned);
         self.draining.push(DrainingConsole {
             title,
             console: Some(console),
@@ -2074,6 +2219,7 @@ impl RunPanel {
             config,
             service,
             running,
+            pinned,
         });
         self.viewing = None;
         self.console_running = false;
@@ -2108,6 +2254,7 @@ impl RunPanel {
                 return;
             }
             let name = config.map_or_else(|| self.title.to_string(), |config| config.name);
+            self.confirm_close = None;
             self.confirm_rerun = Some(name);
             self.changed(cx);
             return;
@@ -2126,6 +2273,181 @@ impl RunPanel {
     /// Cancel of that question: the program that runs keeps running.
     pub fn cancel_rerun(&mut self, cx: &mut Context<Self>) {
         self.confirm_rerun = None;
+        self.changed(cx);
+    }
+
+    /// Something of this window was run: a console, a test run or the live sections of a
+    /// program. The window keeps a tab for it, as IDEA keeps a tab for every run.
+    fn has_run(&self) -> bool {
+        !self.lines.is_empty()
+            || self.console.is_some()
+            || !self.draining.is_empty()
+            || self.tests.active()
+            || self.live.is_some()
+            || self.run_config.is_some()
+    }
+
+    /// The cross of a run tab: an earlier run goes at once, the run of the window asks
+    /// before it stops a program that still works, as Stop and Close of IDEA asks.
+    fn close_run_tab(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        match index {
+            Some(index) => {
+                let Some(drain) = self.draining.get(index) else {
+                    return;
+                };
+                if drain.running {
+                    self.confirm_rerun = None;
+                    self.confirm_close = Some(CloseRequest {
+                        name: drain.title.to_string(),
+                        tab: Some(index),
+                    });
+                    self.changed(cx);
+                } else {
+                    self.drop_old_run(index, cx);
+                }
+            }
+            None => {
+                if self.busy() || self.starting {
+                    self.confirm_rerun = None;
+                    self.confirm_close = Some(CloseRequest {
+                        name: self.title.to_string(),
+                        tab: None,
+                    });
+                    self.changed(cx);
+                } else {
+                    self.discard_current_run(window, cx);
+                }
+            }
+        }
+    }
+
+    /// Stop and Close of the question: the program that ran stops and its tab goes.
+    pub fn close_confirmed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.confirm_close.take() else {
+            return;
+        };
+        match request.tab {
+            Some(index) => {
+                if let Some(drain) = self.draining.get_mut(index) {
+                    if drain.service.state().active() {
+                        drain.service.stopped();
+                    }
+                    drain.running = false;
+                    if let Some(console) = &drain.console {
+                        console.stop();
+                    }
+                }
+                self.drop_old_run(index, cx);
+            }
+            None => {
+                self.stop_current_run(cx);
+                self.discard_current_run(window, cx);
+            }
+        }
+    }
+
+    /// Stops what the run of the window does and leaves the runs of the earlier tabs alone,
+    /// as Stop and Close of a tab does in IDEA.
+    fn stop_current_run(&mut self, cx: &mut Context<Self>) {
+        self.rerun = false;
+        self.waiting = false;
+        self.waiting_tests = None;
+        self.queued_tests = None;
+        self.debugging_tests = false;
+        // A launch that still plans in the background starts nothing when it comes.
+        if self.starting {
+            self.launch.cancel();
+            self.launch_generation = self.launch_generation.wrapping_add(1);
+        }
+        self.starting = false;
+        if let Some(starting) = self.starting_tests.take() {
+            starting.cancel();
+        }
+        if let Some(console) = &self.console {
+            console.stop();
+        }
+        if let Some(run) = &self.tests.run {
+            run.stop();
+        }
+        if self.run_service.state().active() {
+            self.run_service.stopped();
+        }
+        self.console_running = false;
+        self.program_pid = None;
+        self.program_started = false;
+        self.stop_live(cx);
+    }
+
+    /// Cancel of that question: the tab and its run stay.
+    pub fn cancel_close(&mut self, cx: &mut Context<Self>) {
+        self.confirm_close = None;
+        self.changed(cx);
+    }
+
+    /// Removes the tab of an earlier run. Its console may still wait for the output of a
+    /// child, so it ends on a thread of its own: the window never waits for a process.
+    fn drop_old_run(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index >= self.draining.len() {
+            return;
+        }
+        let drain = self.draining.remove(index);
+        match self.viewing {
+            Some(viewing) if viewing == index => self.viewing = None,
+            Some(viewing) if viewing > index => self.viewing = Some(viewing - 1),
+            _ => {}
+        }
+        std::thread::spawn(move || drop(drain));
+        self.changed(cx);
+    }
+
+    /// Removes the console of the run of the window and its tab. The tab of the run before
+    /// it takes the window, as IDEA shows the tab that is left when a closed tab had the
+    /// front; without one the window waits for the next run.
+    fn discard_current_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(console) = self.console.take() {
+            // The keeper of the console may still wait for a child, so it ends elsewhere.
+            std::thread::spawn(move || drop(console));
+        }
+        self.console_running = false;
+        self.program_pid = None;
+        self.program_started = false;
+        self.console_process = None;
+        self.console_search.open = false;
+        self.console_search.filter_open = false;
+        self.console_search.clear();
+        self.console_search.clear_filter();
+        let Some(last) = self.draining.pop() else {
+            self.clear_run(window, cx);
+            return;
+        };
+        self.title = last.title;
+        self.lines = last.lines.into();
+        self.output = last.output;
+        self.console_process = last.process;
+        self.console = last.console;
+        self.run_config = last.config;
+        self.run_service = last.service;
+        self.console_running = last.running;
+        self.viewing = None;
+        window.focus(&self.focus, cx);
+        self.changed(cx);
+    }
+
+    /// The window after the run it showed is closed and no earlier run is left: nothing
+    /// ran in it until the next Run.
+    fn clear_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.title = "Run".into();
+        self.lines.clear();
+        self.output = OutputBuffers::default();
+        self.run_config = None;
+        self.run_service = ServiceRun::default();
+        self.live = None;
+        self.live_open = false;
+        self.viewing = None;
+        self.console_input.restart();
+        self.tests.clear();
+        cx.emit(TestsChanged);
+        window.focus(&self.focus, cx);
         self.changed(cx);
     }
 
@@ -2188,6 +2510,7 @@ impl RunPanel {
         let (cancel, generation) = self.begin_launch();
         self.archive_console();
         self.confirm_rerun = None;
+        self.confirm_close = None;
         self.live = None;
         self.live_open = false;
         self.run_config = Some(title.clone());
@@ -2301,6 +2624,7 @@ impl RunPanel {
         let (cancel, generation) = self.begin_launch();
         self.archive_console();
         self.confirm_rerun = None;
+        self.confirm_close = None;
         self.live = None;
         self.live_open = false;
         self.run_config = None;
@@ -2400,6 +2724,7 @@ impl RunPanel {
                                 config: Some(name),
                                 service,
                                 running: true,
+                                pinned: false,
                             });
                         }
                     }
@@ -4525,6 +4850,7 @@ impl RunPanel {
                                 .ok();
                         })
                         .icon("run/stop")
+                        .colored_icon()
                     })
                     .collect();
                 self.workspace
@@ -4703,6 +5029,7 @@ impl RunPanel {
     pub fn stop(&mut self, cx: &mut Context<Self>) {
         self.rerun = false;
         self.confirm_rerun = None;
+        self.confirm_close = None;
         self.auto_pending = false;
         self.waiting = false;
         self.waiting_tests = None;
@@ -4752,6 +5079,68 @@ impl RunPanel {
         self.stop_running();
         self.stop_live(cx);
         self.changed(cx);
+    }
+
+    /// Soft-Wrap of the console: a long line wraps at the width of the window instead of
+    /// running past its edge.
+    fn toggle_wrap(&mut self, cx: &mut Context<Self>) {
+        self.wrap = !self.wrap;
+        cx.notify();
+    }
+
+    /// Scroll to the End of the console: new output takes the reader to the last line even
+    /// after they scrolled up.
+    fn toggle_scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        self.scroll_to_end = !self.scroll_to_end;
+        if self.scroll_to_end {
+            let kept = self.console_search.kept_count(self.console_line_count());
+            let last = kept + usize::from(self.takes_input());
+            self.follow.scroll_to(last, ScrollStrategy::Bottom);
+            self.wrap_scroll.scroll_to_bottom();
+        }
+        cx.notify();
+    }
+
+    /// Clear All: the console of the tab in view starts empty, and the program keeps
+    /// writing into it.
+    fn clear_console(&mut self, cx: &mut Context<Self>) {
+        match self.viewing.and_then(|index| self.draining.get_mut(index)) {
+            Some(drain) => {
+                drain.lines.clear();
+                drain.output = OutputBuffers::default();
+            }
+            None => {
+                self.lines.clear();
+                self.output = OutputBuffers::default();
+            }
+        }
+        self.console_search.clear();
+        cx.notify();
+    }
+
+    /// Pin Tab: the tab of the run in view stays when the runs after it push the oldest
+    /// tabs out of the window.
+    fn toggle_pin(&mut self, cx: &mut Context<Self>) {
+        match self.viewing.and_then(|index| self.draining.get_mut(index)) {
+            Some(drain) => drain.pinned = !drain.pinned,
+            None => self.pinned = !self.pinned,
+        }
+        cx.notify();
+    }
+
+    /// Whether the console wraps its lines, for the window tests.
+    // Only the window tests of Windows read it.
+    #[cfg(all(test, windows))]
+    pub(crate) fn wraps(&self) -> bool {
+        self.wrap
+    }
+
+    /// Whether the console tab in view is pinned.
+    fn pinned_tab(&self) -> bool {
+        match self.viewing.and_then(|index| self.draining.get(index)) {
+            Some(drain) => drain.pinned,
+            None => self.pinned,
+        }
     }
 
     /// The Dump Threads button: asks the JDK of the project for the threads of the
@@ -5019,6 +5408,54 @@ impl RunPanel {
         .detach();
     }
 
+    /// The result of the tests of the last run, as the Test Results name it: its text and the
+    /// icon of its verdict. `None` when no run has tests.
+    pub fn test_summary(&self) -> Option<(String, &'static str)> {
+        self.tests.active().then(|| self.tests.summary())
+    }
+
+    /// A finished run with one passed case, for the window tests of the Debugger tab.
+    #[cfg(all(test, windows))]
+    pub(crate) fn seed_test_passed(&mut self, case: &str) {
+        use runner::{TestEvent, TestKind, TestNode, TestOutcome};
+
+        self.tests.request = Some(TestRequest::default());
+        let node =
+            |id: &str, parent: Option<&str>, name: &str, kind: TestKind, case: Option<&str>| {
+                TestNode {
+                    id: id.to_owned(),
+                    parent: parent.map(ToOwned::to_owned),
+                    name: name.to_owned(),
+                    kind,
+                    suite: (id != "seed").then(|| "Suite".to_owned()),
+                    case: case.map(ToOwned::to_owned),
+                }
+            };
+        let events = [
+            TestEvent::Started(node("seed", None, "Engine", TestKind::Suite, None)),
+            TestEvent::Started(node("seed/c", Some("seed"), "Suite", TestKind::Suite, None)),
+            TestEvent::Started(node(
+                "seed/c/f",
+                Some("seed/c"),
+                &format!("{case}()"),
+                TestKind::Case,
+                Some(case),
+            )),
+            TestEvent::Finished {
+                id: "seed/c/f".to_owned(),
+                outcome: TestOutcome::Passed,
+                message: None,
+                error_type: None,
+                trace: None,
+                duration_ms: 3,
+            },
+        ];
+        for event in &events {
+            self.tests.tree.apply(event);
+        }
+        self.tests.finished = true;
+    }
+
     /// Starts a test run with a debug agent and attaches to its JVM.
     pub fn debug_tests(
         &mut self,
@@ -5118,7 +5555,6 @@ impl RunPanel {
         self.starting_tests = Some(stop.clone());
         let plan = cx.background_executor().spawn(async move {
             TestRun::debug_start_with_stop(&*provider, &model, &request, &stop)
-                .map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
             let started = plan.await;
@@ -5148,22 +5584,40 @@ impl RunPanel {
                                 cx,
                             )
                         });
-                        if let Err(error) = attached {
-                            this.debugging_tests = false;
-                            this.stop_running();
-                            this.tell_error("Cannot debug tests", error, cx);
+                        match attached {
+                            Ok(()) => {
+                                // The Debugger tab shows the result of this run once the session ends.
+                                let runs = cx.entity();
+                                panel.update(cx, |panel, cx| panel.follow_tests(runs, cx));
+                            }
+                            Err(error) => {
+                                this.debugging_tests = false;
+                                this.stop_running();
+                                this.tell_error("Cannot debug tests", error, cx);
+                            }
                         }
                     }
-                    Err(message) if stopped || message == STOPPED_BY_USER => {
+                    Err(error) if stopped || error.to_string() == STOPPED_BY_USER => {
                         this.debugging_tests = false;
                         this.note("Stopped by the user", false);
                         this.tests.finished = true;
                     }
-                    Err(message) => {
+                    Err(error) => {
                         this.debugging_tests = false;
+                        // The output of the build goes to the Debug console, the reason after it.
+                        let (message, output) = match error.downcast::<DebugStartError>() {
+                            Ok(failure) => (failure.to_string(), failure.output().to_owned()),
+                            Err(error) => (error.to_string(), String::new()),
+                        };
                         this.note(&message, true);
-                        this.tell_error("Cannot debug tests", message, cx);
+                        this.tell_error("Cannot debug tests", message.clone(), cx);
                         this.tests.finished = true;
+                        if let Some(debug) = cx.try_global::<crate::debug::ActiveDebug>() {
+                            let panel = debug.0.clone();
+                            panel.update(cx, |panel, cx| {
+                                panel.show_start_failure(&message, &output, cx)
+                            });
+                        }
                     }
                 }
                 cx.emit(TestsChanged);
@@ -5525,11 +5979,19 @@ impl RunPanel {
         if changed {
             // The console waits for a line below the last one, so that row is in view too,
             // unless the reader scrolled up: then their place stays. A search keeps the
-            // view on its match instead.
+            // view on its match instead. Scroll to the End takes the reader back to the
+            // last line whatever they were reading.
             if !self.console_search.open {
                 let kept = self.console_search.kept_count(self.console_line_count());
                 let last = kept + usize::from(self.takes_input());
-                self.follow.follow_end(last);
+                if self.scroll_to_end {
+                    self.follow.scroll_to(last, ScrollStrategy::Bottom);
+                } else {
+                    self.follow.follow_end(last);
+                }
+            }
+            if self.wrap && self.scroll_to_end {
+                self.wrap_scroll.scroll_to_bottom();
             }
             self.changed(cx);
         }
@@ -6053,15 +6515,27 @@ impl RunPanel {
                 match stored.error {
                     Some(error) => {
                         this.saved.clear();
+                        // The temporary configurations live in the state of the window and
+                        // are still good while the file of the project is not.
+                        this.temporary = this.restore_temporary(Vec::new());
                         this.store_broken = Some(error.clone());
                         problems.push(error);
                     }
                     None => {
-                        this.saved = stored.configs;
+                        this.saved = stored.store.configs;
+                        let legacy = stored.store.temporary;
+                        this.temporary = this.restore_temporary(legacy.clone());
+                        if !legacy.is_empty() {
+                            // An earlier version kept them in the file: they live in the
+                            // state of the window now, and the next write of the file
+                            // leaves only the stored configurations there.
+                            this.store_temporary();
+                        }
                         this.store_broken = None;
                     }
                 }
                 this.merge_lists();
+                this.restore_selected();
                 for problem in problems {
                     this.tell_error("Run configurations", problem, cx);
                 }
@@ -6075,8 +6549,12 @@ impl RunPanel {
     }
 
     /// The watcher of the project saw a change of `.arro/run.toml`, perhaps made outside
-    /// the IDE, such as a git pull.
+    /// the IDE, such as a git pull. A write of this window itself is not read back: the
+    /// list in the window is newer than the file it is writing.
     pub(crate) fn store_changed(&mut self, cx: &mut Context<Self>) {
+        if self.store_writing || self.store_again {
+            return;
+        }
         self.reload_store(cx);
     }
 
@@ -6091,11 +6569,17 @@ impl RunPanel {
                 match stored.error {
                     Some(error) => {
                         this.saved.clear();
+                        this.temporary = this.restore_temporary(Vec::new());
                         this.store_broken = Some(error.clone());
                         this.tell_error("Run configurations", error, cx);
                     }
                     None => {
-                        this.saved = stored.configs;
+                        this.saved = stored.store.configs;
+                        let legacy = stored.store.temporary;
+                        this.temporary = this.restore_temporary(legacy.clone());
+                        if !legacy.is_empty() {
+                            this.store_temporary();
+                        }
                         this.store_broken = None;
                     }
                 }
@@ -6208,7 +6692,45 @@ impl RunPanel {
         tool.failure_reason(&output)
     }
 
-    /// The buttons above the output: the search bar and the filter.
+    /// The row over the output: the console tab, the live sections of the program and, at
+    /// its right, the search and the filter of the console, as IDEA puts them in one row.
+    fn console_view_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = div()
+            .id("run-view-row")
+            .debug_selector(|| "run-view-row".to_owned())
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(SPACE_M))
+            .gap(px(SPACE_S))
+            .child(view_tab(
+                "run-console-tab",
+                !self.live_open,
+                theme,
+                cx.listener(|this, _, _, cx| this.show_console(cx)),
+                div().child("Console"),
+            ));
+        if let Some(live) = self.live.as_ref() {
+            let started = live.read(cx).started();
+            let stopped = live.read(cx).stopped();
+            let title = live.read(cx).title();
+            row = row.child(view_tab(
+                "run-live-tab",
+                self.live_open,
+                theme,
+                cx.listener(|this, _, _, cx| this.show_live(cx)),
+                crate::live_panel::live_tab_label(&title, started, stopped, theme),
+            ));
+        }
+        row = row.child(div().flex_1());
+        if self.console_search.filter_open {
+            row = row.child(self.filter_row(theme, cx));
+        }
+        row.child(self.console_tools(theme, cx)).into_any_element()
+    }
+
+    /// The buttons at the right of the row over the output: the search and the filter.
     fn console_tools(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let filtering = self.console_search.filter_open;
         div()
@@ -6218,8 +6740,6 @@ impl RunPanel {
             .items_center()
             .gap(px(SPACE_XS))
             .flex_none()
-            .px(px(SPACE_M))
-            .pt(px(SPACE_S))
             .child(
                 icon_button(
                     "run-console-find",
@@ -6365,7 +6885,9 @@ impl RunPanel {
             .into_any_element()
     }
 
-    /// The field of the filter: only the lines with its text stay on screen.
+    /// The field of the filter, in the row over the output: only the lines with its text
+    /// stay on screen. The field takes no row of its own, so the output starts right under
+    /// the tabs, as IDEA shows it.
     fn filter_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         div()
             .id("run-console-filter-row")
@@ -6373,9 +6895,8 @@ impl RunPanel {
             .flex()
             .items_center()
             .flex_none()
-            .h(px(CONTROL_HEIGHT))
-            .mx(px(SPACE_M))
-            .mb(px(SPACE_S))
+            .w(px(240.))
+            .h(px(CONTROL_HEIGHT - SPACE_M))
             .px(px(SPACE_M))
             .rounded(px(CONTROL_RADIUS))
             .border_1()
@@ -6502,6 +7023,71 @@ impl RunPanel {
                 };
                 let ranges = self.console_search.ranges(index);
                 let text = line_element_with_matches(line, theme, ranges);
+                let linked = console_links::looks_like_link(&line.text);
+                let selector = format!("run-console-line-{index}");
+                let row = div()
+                    .id(("run-console-line", index))
+                    .debug_selector(move || selector)
+                    .child(text);
+                if !linked {
+                    return row.into_any_element();
+                }
+                row.cursor_pointer()
+                    .hover(|style| style.underline())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_console_line(index, window, cx)
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// The rows of the console with its lines wrapped, for Soft-Wrap: the same lines the
+    /// uniform list shows, each at the height of the parts it takes at the width of the
+    /// window.
+    fn wrapped_rows(
+        &mut self,
+        range: std::ops::Range<usize>,
+        theme: &Theme,
+        view: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let total = self.console_line_count();
+        let kept = self.console_search.kept_count(total);
+        let drain = view.and_then(|index| self.draining.get(index));
+        let current = match drain {
+            Some(drain) => drain.output.current(),
+            None => self.output.current(),
+        };
+        let current = current.cloned().unwrap_or_default();
+        let typed = (view.is_none() && self.takes_input()).then_some(kept + 1);
+        range
+            .map(|row| {
+                if typed == Some(row) {
+                    return self.console_input.element(
+                        FieldMouse::new(cx, |this| Some(&mut this.console_input.field))
+                            .without_menu(),
+                        "run-console-input",
+                        theme,
+                    );
+                }
+                if row >= kept {
+                    let selector = format!("run-console-line-{total}");
+                    return div()
+                        .debug_selector(move || selector)
+                        .child(wrapped_line_element(&current, theme))
+                        .into_any_element();
+                }
+                let index = self.console_search.line_of_row(total, row);
+                let line = match drain {
+                    Some(drain) => drain.lines.get(index),
+                    None => self.lines.get(index),
+                };
+                let Some(line) = line else {
+                    return div().into_any_element();
+                };
+                let ranges = self.console_search.ranges(index);
+                let text = wrapped_line_with_matches(line, theme, ranges);
                 let linked = console_links::looks_like_link(&line.text);
                 let selector = format!("run-console-line-{index}");
                 let row = div()
@@ -6675,19 +7261,16 @@ fn names_list(names: &[String]) -> String {
 
 /// What `.arro/run.toml` held at one moment. Runs on a background thread.
 struct StoreRead {
-    configs: Vec<RunConfig>,
+    store: runner::ConfigStore,
     /// The file is there but cannot be read: the list stays as the providers found it.
     error: Option<String>,
 }
 
 fn read_store(file: &StdPath) -> StoreRead {
-    match runner::load_configs(file) {
-        Ok(configs) => StoreRead {
-            configs,
-            error: None,
-        },
+    match runner::load_config_store(file) {
+        Ok(store) => StoreRead { store, error: None },
         Err(error) => StoreRead {
-            configs: Vec::new(),
+            store: runner::ConfigStore::default(),
             error: Some(format!("Cannot read {}: {error}", file.display())),
         },
     }
@@ -6766,6 +7349,21 @@ pub(crate) fn wrapped_line_element(line: &Line, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
+/// A wrapped line of a console with the places the search found painted over its own
+/// colours.
+fn wrapped_line_with_matches(
+    line: &Line,
+    theme: &Theme,
+    matches: &[std::ops::Range<usize>],
+) -> AnyElement {
+    div()
+        .min_h(px(CODE_LINE_HEIGHT))
+        .px(px(LINE_PAD))
+        .whitespace_normal()
+        .child(crate::ansi::highlighted(line, theme, matches))
+        .into_any_element()
+}
+
 /// The finished output lines of the console on screen, in order.
 fn console_texts<'a>(
     drain: Option<&'a DrainingConsole>,
@@ -6827,34 +7425,31 @@ fn search_toggle(
     )
 }
 
-/// One console tab: the current run or an earlier one that still writes.
-fn tab_button(
-    id: impl Into<ElementId>,
+/// The tab of one run of the window: the name of the configuration and the cross that
+/// closes it, as IDEA keeps a tab for every run.
+fn run_tab(
+    id: SharedString,
     label: SharedString,
     selected: bool,
     theme: &Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .flex_none()
-        .h(px(22.))
-        .px(px(8.))
-        .rounded(px(CONTROL_RADIUS))
-        .truncate()
-        .text_color(if selected {
-            theme.text
-        } else {
-            theme.text_secondary
-        })
-        .when(selected, |this| this.bg(theme.selection))
-        .when(!selected, |this| {
-            this.hover(move |style| style.bg(theme.selection_hover))
-        })
-        .on_click(on_click)
-        .child(label)
+    on_select: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_close: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let style = TabStyle {
+        id: ElementId::Name(id.clone()),
+        close_id: ElementId::Name(format!("{id}-close").into()),
+        group: format!("{id}-group").into(),
+        tooltip: label.clone(),
+        label,
+        icon: "run/run",
+        selected,
+        deleted: false,
+        dirty: false,
+        pinned: false,
+    };
+    ui_kit::tab(style, on_close, theme)
+        .debug_selector(move || id.to_string())
+        .on_click(on_select)
 }
 
 /// A tab of the main views of the window, the console and the live sections.
@@ -6921,12 +7516,9 @@ impl Render for RunPanel {
             stop_icon.grayscale(true).opacity(0.4)
         };
         let dump_icon = icon("general/logs", &theme);
-        let dump_icon = if self.program_pid.is_some() {
-            dump_icon
-        } else {
-            dump_icon.grayscale(true).opacity(0.4)
-        };
-        let side = div()
+        let alive = self.program_pid.is_some();
+        let (wrap, scroll_to_end, pinned) = (self.wrap, self.scroll_to_end, self.pinned_tab());
+        let program_side = div()
             .flex()
             .flex_col()
             .items_center()
@@ -6936,24 +7528,59 @@ impl Render for RunPanel {
             .child(
                 button_frame("run-rerun", "Rerun", Some("Ctrl+F5".into()), &theme)
                     .debug_selector(|| "run-rerun".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.rerun_last(cx)))
                     .child(rerun_icon),
             )
             .child(
                 button_frame("run-stop", "Stop", Some("Ctrl+F2".into()), &theme)
                     .debug_selector(|| "run-stop".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx)))
                     .child(stop_icon),
             )
             .child(
-                button_frame("run-dump-threads", "Dump Threads", None, &theme)
-                    .debug_selector(|| "run-dump-threads".to_owned())
-                    .on_click(cx.listener(|this, _, window, cx| this.dump_threads(window, cx)))
-                    .child(dump_icon),
+                button_frame("run-soft-wrap", "Soft-Wrap", None, &theme)
+                    .debug_selector(|| "run-soft-wrap".to_owned())
+                    .flex_none()
+                    .when(wrap, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_wrap(cx)))
+                    .child(icon("general/wordWrap", &theme)),
             )
             .child(
+                button_frame("run-scroll-end", "Scroll to the End", None, &theme)
+                    .debug_selector(|| "run-scroll-end".to_owned())
+                    .flex_none()
+                    .when(scroll_to_end, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_scroll_to_end(cx)))
+                    .child(icon("general/arrowDown", &theme)),
+            )
+            .child(
+                button_frame("run-clear-all", "Clear All", None, &theme)
+                    .debug_selector(|| "run-clear-all".to_owned())
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_console(cx)))
+                    .child(icon("general/clear", &theme)),
+            )
+            .child(
+                button_frame("run-pin", "Pin Tab", None, &theme)
+                    .debug_selector(|| "run-pin".to_owned())
+                    .flex_none()
+                    .when(pinned, |button| button.bg(theme.selection))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx)))
+                    .child(icon("general/pin", &theme)),
+            )
+            .children(alive.then(|| {
+                button_frame("run-dump-threads", "Dump Threads", None, &theme)
+                    .debug_selector(|| "run-dump-threads".to_owned())
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| this.dump_threads(window, cx)))
+                    .child(dump_icon)
+            }))
+            .children(alive.then(|| {
                 button_frame("run-heap-dump", "Capture Memory Snapshot", None, &theme)
                     .debug_selector(|| "run-heap-dump".to_owned())
+                    .flex_none()
                     .on_click(cx.listener(|this, _, window, cx| {
                         let workspace = this.workspace.clone();
                         workspace
@@ -6962,68 +7589,78 @@ impl Render for RunPanel {
                             })
                             .ok();
                     }))
-                    .child(icon("general/logs", &theme)),
-            )
-            .children(self.tests.has_failures().then(|| {
-                button_frame("run-rerun-failed", "Rerun Failed Tests", None, &theme)
-                    .debug_selector(|| "run-rerun-failed".to_owned())
-                    .on_click(cx.listener(|this, _, _, cx| this.rerun_failed(cx)))
-                    .child(icon("run/restart", &theme))
+                    .child(icon("general/download", &theme))
             }))
             .children(profiling.then(|| {
                 button_frame("run-stop-snapshot", "Stop and Show Snapshot", None, &theme)
                     .debug_selector(|| "run-stop-snapshot".to_owned())
+                    .flex_none()
                     .on_click(
                         cx.listener(|this, _, window, cx| this.stop_and_show_profile(window, cx)),
                     )
                     .child(icon("run/profiler", &theme))
             }));
-        let tabs = (!self.draining.is_empty()).then(|| {
-            let current = tab_button(
-                "run-tab-current",
-                self.title.clone(),
+        // The tests of the window have their own bar: Dump Threads and the memory snapshot
+        // belong to a program that runs.
+        let side = match self.tests.active() {
+            true => self.tests_bar(&theme, cx),
+            false => program_side,
+        };
+        let current_label: SharedString = match self.title.is_empty() {
+            true => "Run".into(),
+            false => self.title.clone(),
+        };
+        let header_tabs = self.has_run().then(|| {
+            let close = cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.close_run_tab(None, window, cx);
+            });
+            let select = cx.listener(|this, _, _, cx| {
+                this.viewing = None;
+                this.rebuild_console_filter();
+                cx.notify();
+            });
+            let current = run_tab(
+                "run-tab-current".into(),
+                current_label,
                 view.is_none(),
                 &theme,
-                cx.listener(|this, _, _, cx| {
-                    this.viewing = None;
-                    this.rebuild_console_filter();
-                    cx.notify();
-                }),
+                select,
+                close,
             );
             let old = self.draining.iter().enumerate().map(|(index, drain)| {
-                let id = format!("run-tab-{index}");
-                tab_button(
+                let id = SharedString::from(format!("run-tab-{index}"));
+                let close = cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_run_tab(Some(index), window, cx);
+                });
+                let select = cx.listener(move |this, _, _, cx| {
+                    this.viewing = Some(index);
+                    this.rebuild_console_filter();
+                    cx.notify();
+                });
+                run_tab(
                     id,
                     drain.title.clone(),
                     view == Some(index),
                     &theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.viewing = Some(index);
-                        this.rebuild_console_filter();
-                        cx.notify();
-                    }),
+                    select,
+                    close,
                 )
             });
             div()
                 .flex()
-                .flex_none()
                 .items_center()
                 .gap(px(SPACE_S))
-                .px(px(SPACE_M))
-                .pt(px(SPACE_S))
+                .min_w_0()
                 .overflow_hidden()
                 .child(current)
                 .children(old)
         });
-        let tools = self.console_tools(&theme, cx);
         let search = self
             .console_search
             .open
             .then(|| self.search_row(&theme, cx));
-        let filter = self
-            .console_search
-            .filter_open
-            .then(|| self.filter_row(&theme, cx));
         let nothing_to_run = self.configs.is_empty()
             && self.lines.is_empty()
             && self.draining.is_empty()
@@ -7079,6 +7716,27 @@ impl Render for RunPanel {
                 .into_any_element()
         } else if let Some(name) = idle {
             self.idle_body(name, &theme, cx)
+        } else if self.wrap {
+            let rows = self.wrapped_rows(0..count, &theme, view, cx);
+            scrollable(
+                "run-console-wrapped",
+                &self.wrap_scroll,
+                div()
+                    .id("run-console-wrapped")
+                    .debug_selector(|| "run-console-wrapped".to_owned())
+                    .flex()
+                    .flex_col()
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.wrap_scroll)
+                    .children(rows),
+                &theme,
+                window,
+                cx,
+            )
+            .flex_1()
+            .min_h_0()
+            .into_any_element()
         } else {
             scrollable(
                 "run-console",
@@ -7100,98 +7758,74 @@ impl Render for RunPanel {
             .min_h_0()
             .into_any_element()
         };
-        let console = div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .font_family(MONO_FONT)
-            .text_size(px(CODE_SIZE))
-            .text_color(theme.code)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
-            )
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                    this.console_menu(event.position, cx)
-                }),
-            )
-            .children(tabs)
-            .child(tools)
-            .children(search)
-            .children(filter)
-            .child(console_body)
-            .into_any_element();
-        let body = if self.tests.active() {
-            self.tests_body(console, &theme, window, cx)
-        } else if let Some(live) = self.live.clone() {
-            let started = live.read(cx).started();
-            let stopped = live.read(cx).stopped();
-            let title = live.read(cx).title();
-            let labels = div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_S))
-                .px(px(SPACE_M))
-                .pt(px(SPACE_S))
-                .overflow_hidden()
-                .child(view_tab(
-                    "run-console-tab",
-                    !self.live_open,
-                    &theme,
-                    cx.listener(|this, _, _, cx| this.show_console(cx)),
-                    div().child("Console"),
-                ))
-                .child(view_tab(
-                    "run-live-tab",
-                    self.live_open,
-                    &theme,
-                    cx.listener(|this, _, _, cx| this.show_live(cx)),
-                    crate::live_panel::live_tab_label(&title, started, stopped, &theme),
-                ));
-            let content = if self.live_open {
-                live.into_any_element()
-            } else {
-                console
-            };
-            div()
+        let view_row = self.console_view_row(&theme, cx);
+        // The live sections of the program take the place of the console, as the tab of
+        // the view row says.
+        let content: AnyElement = match self.live.clone() {
+            Some(live) if self.live_open => live.into_any_element(),
+            _ => div()
                 .flex()
                 .flex_col()
                 .size_full()
-                .child(labels)
-                .child(div().flex_1().min_h_0().child(content))
-                .into_any_element()
+                .font_family(MONO_FONT)
+                .text_size(px(CODE_SIZE))
+                .text_color(theme.code)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                        this.console_menu(event.position, cx)
+                    }),
+                )
+                .child(console_body)
+                .into_any_element(),
+        };
+        let column = div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(view_row)
+            .children(search)
+            .child(div().flex_1().min_h_0().child(content));
+        let body = if self.tests.active() {
+            self.tests_body(column.into_any_element(), &theme, window, cx)
         } else {
-            console
+            column.into_any_element()
         };
         let ready = self
             .live
             .as_ref()
             .is_some_and(|live| live.read(cx).started());
-        let header = tool_header(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(SPACE_XS))
-                .font_weight(FontWeight::MEDIUM)
-                .children(ready.then(|| {
-                    div()
-                        .debug_selector(|| "run-ready-dot".to_owned())
-                        .flex_none()
-                        .size(px(6.))
-                        .rounded_full()
-                        .bg(theme.semantic_type)
-                }))
-                .child(self.title.clone()),
-            div(),
-            GROUP,
-            "run",
-            options,
-            hide,
-            &theme,
-        )
-        .debug_selector(|| "run-header".to_owned());
+        let title = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .flex_none()
+            .children(ready.then(|| {
+                div()
+                    .debug_selector(|| "run-ready-dot".to_owned())
+                    .flex_none()
+                    .size(px(6.))
+                    .rounded_full()
+                    .bg(theme.semantic_type)
+            }))
+            .child("Run");
+        // The probe names the window for the tests, which read what the header says.
+        #[cfg(test)]
+        let title = title.child(bounds_probe("run-title", Some("Run".into())));
+        let head = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_M))
+            .min_w_0()
+            .font_weight(FontWeight::MEDIUM)
+            .child(title)
+            .children(header_tabs);
+        let header = tool_header(head, div(), GROUP, "run", options, hide, &theme)
+            .debug_selector(|| "run-header".to_owned());
         let panel = island(&theme)
             .id("run-panel")
             .key_context("RunPanel ToolWindow")
@@ -7208,69 +7842,102 @@ impl Render for RunPanel {
                     .child(side)
                     .child(div().flex_1().min_w_0().h_full().child(body)),
             );
-        let Some(name) = self.confirm_rerun.clone() else {
+        let question = if let Some(name) = self.confirm_rerun.clone() {
+            Some(run_question(
+                "run-confirm",
+                "run-confirm-cancel",
+                "run-confirm-rerun",
+                "Stop and Rerun",
+                format!("{name} is already running. Stop and rerun?"),
+                &theme,
+                cx.listener(|this, _, _, cx| this.cancel_rerun(cx)),
+                cx.listener(|this, _, _, cx| this.rerun_confirmed(cx)),
+            ))
+        } else if let Some(request) = self.confirm_close.clone() {
+            Some(run_question(
+                "run-close-confirm",
+                "run-close-confirm-cancel",
+                "run-close-confirm-stop",
+                "Stop and Close",
+                format!("Stop '{}' and close its tab?", request.name),
+                &theme,
+                cx.listener(|this, _, _, cx| this.cancel_close(cx)),
+                cx.listener(|this, _, window, cx| this.close_confirmed(window, cx)),
+            ))
+        } else {
+            None
+        };
+        let Some(question) = question else {
             return panel.into_any_element();
         };
-        // The question of a second Run stays inside the tool window, so the toolbar and
-        // the keys need no window of their own to ask it.
-        let question = format!("{name} is already running. Stop and rerun?");
-        let button = |id: &'static str, label: &'static str, primary: bool| {
-            div()
-                .id(id)
-                .debug_selector(move || id.to_owned())
-                .flex()
-                .items_center()
-                .h(px(CONTROL_HEIGHT))
-                .px(px(SPACE_L))
-                .rounded(px(CONTROL_RADIUS))
-                .when(primary, |this| {
-                    this.bg(theme.accent).text_color(theme.over_accent)
-                })
-                .when(!primary, |this| {
-                    this.border_1()
-                        .border_color(theme.control_border)
-                        .hover(move |style| style.bg(theme.hover))
-                })
-                .child(label)
-        };
-        let dialog = div()
-            .id("run-confirm")
-            .debug_selector(|| "run-confirm".to_owned())
-            .absolute()
-            .left(px(SPACE_L))
-            .top(px(CONTROL_HEIGHT + SPACE_L))
-            .w(px(380.))
-            .p(px(DIALOG_PADDING))
-            .rounded(px(CONTROL_RADIUS))
-            .border_1()
-            .border_color(theme.border)
-            .bg(theme.island_bg)
-            .shadow_lg()
-            .flex()
-            .flex_col()
-            .gap(px(DIALOG_GAP))
-            .text_size(px(UI_SIZE))
-            .text_color(theme.text)
-            .child(question)
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap(px(SPACE_M))
-                    .child(
-                        button("run-confirm-cancel", "Cancel", false)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_rerun(cx))),
-                    )
-                    .child(
-                        button("run-confirm-rerun", "Stop and Rerun", true)
-                            .on_click(cx.listener(|this, _, _, cx| this.rerun_confirmed(cx))),
-                    ),
-            );
         div()
             .relative()
             .size_full()
             .child(panel)
-            .child(dialog)
+            .child(question)
             .into_any_element()
     }
+}
+
+/// The question of a run stays inside the tool window, so the toolbar and the keys need no
+/// window of their own to ask it.
+#[allow(clippy::too_many_arguments)]
+fn run_question(
+    id: &'static str,
+    cancel_id: &'static str,
+    confirm_id: &'static str,
+    confirm_label: &'static str,
+    question: String,
+    theme: &Theme,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let theme = *theme;
+    let button = |id: &'static str, label: &'static str, primary: bool| {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_owned())
+            .flex()
+            .items_center()
+            .h(px(CONTROL_HEIGHT))
+            .px(px(SPACE_L))
+            .rounded(px(CONTROL_RADIUS))
+            .when(primary, |this| {
+                this.bg(theme.accent).text_color(theme.over_accent)
+            })
+            .when(!primary, |this| {
+                this.border_1()
+                    .border_color(theme.control_border)
+                    .hover(move |style| style.bg(theme.hover))
+            })
+            .child(label)
+    };
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .absolute()
+        .left(px(SPACE_L))
+        .top(px(CONTROL_HEIGHT + SPACE_L))
+        .w(px(380.))
+        .p(px(DIALOG_PADDING))
+        .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.island_bg)
+        .shadow_lg()
+        .flex()
+        .flex_col()
+        .gap(px(DIALOG_GAP))
+        .text_size(px(UI_SIZE))
+        .text_color(theme.text)
+        .child(question)
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(SPACE_M))
+                .child(button(cancel_id, "Cancel", false).on_click(on_cancel))
+                .child(button(confirm_id, confirm_label, true).on_click(on_confirm)),
+        )
+        .into_any_element()
 }

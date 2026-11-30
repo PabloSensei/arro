@@ -18,7 +18,9 @@ pub fn icon_sized(name: &str, size: f32, theme: &Theme) -> Img {
     let path = crate::icon_file(theme.icon_set(), name, theme.dark, size);
     #[cfg(any(test, feature = "test-support"))]
     let selector = path.to_string();
-    let image = img(path).size(px(size)).flex_none();
+    let image = img(crate::icon_raster::icon_source(path, size))
+        .size(px(size))
+        .flex_none();
     #[cfg(any(test, feature = "test-support"))]
     let image = image.debug_selector(move || selector.clone());
     image
@@ -181,6 +183,8 @@ pub fn select_menu(theme: &Theme) -> Div {
 
 /// One value of the list of a dropdown. `chosen` marks the value in force, `marked` the
 /// one the pointer or the keys are on.
+/// One value of the list of a dropdown. `chosen` marks the value in force, `marked` the
+/// one the pointer or the keys are on.
 pub fn select_option(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
@@ -188,14 +192,57 @@ pub fn select_option(
     marked: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    let hover = theme.selection_hover;
     let label = label.into();
+    option_row(id, chosen, marked, theme, move || {
+        div().min_w_0().truncate().child(label.clone())
+    })
+}
+
+/// [`select_option`] with a second line of grey detail, such as the folder of a JDK under
+/// its version.
+pub fn select_option_detailed(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+    chosen: bool,
+    marked: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let label = label.into();
+    let detail = detail.into();
+    let muted = theme.text_secondary;
+    option_row(id, chosen, marked, theme, move || {
+        div()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .child(div().truncate().child(label.clone()))
+            .child(
+                div()
+                    .truncate()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(muted)
+                    .child(detail.clone()),
+            )
+    })
+}
+
+/// The row of a value of a dropdown: the mark of the chosen value and the label the caller
+/// draws, on the highlighted or the hovered background.
+fn option_row(
+    id: impl Into<ElementId>,
+    chosen: bool,
+    marked: bool,
+    theme: &Theme,
+    label: impl FnOnce() -> Div,
+) -> Stateful<Div> {
+    let hover = theme.selection_hover;
     div()
         .id(id)
         .flex()
         .items_center()
         .gap(px(SPACE_S))
-        .h(px(ROW_HEIGHT))
+        .min_h(px(ROW_HEIGHT))
         .px(px(SPACE_S))
         .rounded(px(ROW_RADIUS))
         .text_color(theme.text)
@@ -208,7 +255,91 @@ pub fn select_option(
                 .flex_none()
                 .children(chosen.then(|| icon_sized("general/check", TEXT_SMALL, theme))),
         )
-        .child(div().min_w_0().truncate().child(label))
+        .child(label())
+}
+
+/// The icon button that stands inside a field at its right edge, such as the folder of a
+/// path field. It is smaller than the button of a toolbar, so the border of the field keeps
+/// its inset.
+pub fn field_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    shortcut: Option<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, pressed) = (theme.hover, theme.pressed);
+    let label = label.into();
+    let id = id.into();
+    #[cfg(any(test, feature = "test-support"))]
+    let probe = id.to_string();
+    let button = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(FIELD_BUTTON))
+        .rounded(px(ROW_RADIUS))
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .tooltip(move |_, cx| tooltip(label.clone(), shortcut.clone(), cx))
+        .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
+        .child(icon_sized(name, FIELD_BUTTON_ICON, theme));
+    #[cfg(any(test, feature = "test-support"))]
+    let button = button.child(crate::bounds_probe(probe, None));
+    button
+}
+
+/// The header of a block that folds away, such as the advanced settings of a form: a
+/// chevron that names the state and the title. The caller draws the block itself and
+/// toggles it on a click.
+pub fn collapsible_row(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    open: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let (hover, pressed) = (theme.hover, theme.pressed);
+    let label = label.into();
+    let id = id.into();
+    #[cfg(any(test, feature = "test-support"))]
+    let probe = id.to_string();
+    let row = div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(SPACE_XS))
+        .h(px(CONTROL_HEIGHT))
+        .rounded(px(ROW_RADIUS))
+        .cursor_pointer()
+        .hover(move |style| style.bg(hover))
+        .active(move |style| style.bg(pressed))
+        .child(icon_sized(
+            if open {
+                "general/chevronDown"
+            } else {
+                "general/chevronRight"
+            },
+            TEXT_SMALL,
+            theme,
+        ))
+        .child(div().min_w_0().child(label.clone()));
+    #[cfg(any(test, feature = "test-support"))]
+    let row = row.child(crate::bounds_probe(probe, Some(label)));
+    row
+}
+
+/// The icon button of a tool window header: `icon_button` without the occlusion. An occluding
+/// button would take the hover of its window away, and the header would hide under the pointer
+/// that reached one of its buttons.
+pub fn header_icon_button(
+    id: impl Into<ElementId>,
+    name: &str,
+    label: impl Into<SharedString>,
+    shortcut: Option<SharedString>,
+    theme: &Theme,
+) -> Stateful<Div> {
+    icon_button_with_occlusion(id, name, label, shortcut, false, theme)
 }
 
 /// Toolbar-style square button with hover and pressed states, its name and its key.
@@ -388,7 +519,8 @@ pub fn stripe_button(
         .flex()
         .items_center()
         .justify_center()
-        .size(px(ICON_BUTTON))
+        .size(px(STRIPE_BUTTON))
+        .flex_none()
         .rounded(px(CONTROL_RADIUS))
         .occlude()
         .when(selected, |this| this.bg(pressed))
@@ -396,7 +528,7 @@ pub fn stripe_button(
         .active(move |style| style.bg(pressed))
         .tooltip(move |_, cx| tooltip(label.clone(), shortcut.clone(), cx))
         .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
-        .child(icon_sized(icon_name, ICON, theme));
+        .child(icon_sized(icon_name, STRIPE_ICON, theme));
     #[cfg(any(test, feature = "test-support"))]
     let button = button.child(crate::bounds_probe(name, None));
     button
@@ -443,9 +575,10 @@ pub fn panel_tools(
 
 /// The header of every tool window, one height and one row: the title and the tabs of the
 /// window on the left, its actions on the right, then the Options button, which opens the
-/// menu of the window, and the Hide button, which shows only under the pointer. `name` is
-/// the window alone: the ids and the debug selectors of its buttons are its own, while the
-/// tools of a group share the names of the group.
+/// menu of the window, and the Hide button. The actions, the Options button and Hide show
+/// only under the pointer over the window. `name` is the window alone: the ids and the debug
+/// selectors of its buttons are its own, while the tools of a group share the names of the
+/// group.
 pub fn tool_header(
     head: impl IntoElement,
     actions: impl IntoElement,
@@ -478,20 +611,31 @@ pub fn tool_header(
                 .items_center()
                 .gap(px(SPACE_XS))
                 .flex_none()
-                .child(actions)
+                // The actions and the Options button show only under the pointer over the
+                // window, as Hide does. A hidden element is not painted, so its buttons are not
+                // on screen until the pointer reaches the window.
                 .child(
                     div()
-                        .debug_selector(move || format!("{name}-options"))
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .invisible()
+                        .group_hover(group, |style| style.visible())
+                        .child(actions)
                         .child(
-                            icon_button_with_occlusion(
-                                SharedString::from(format!("{name}-options")),
-                                "general/moreVertical",
-                                "Options",
-                                None,
-                                false,
-                                theme,
-                            )
-                            .on_click(on_options),
+                            div()
+                                .debug_selector(move || format!("{name}-options"))
+                                .child(
+                                    icon_button_with_occlusion(
+                                        SharedString::from(format!("{name}-options")),
+                                        "general/moreVertical",
+                                        "Options",
+                                        None,
+                                        false,
+                                        theme,
+                                    )
+                                    .on_click(on_options),
+                                ),
                         ),
                 )
                 .child(

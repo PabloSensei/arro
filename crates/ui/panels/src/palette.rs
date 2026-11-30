@@ -200,6 +200,8 @@ enum Item {
     RunConfig(String),
     /// A tool window of the Switcher, by id.
     Tool(&'static str),
+    /// A tool window of the Recent Files column, by its place in [`Palette::menu_tools`].
+    MenuTool(usize),
 }
 
 /// A row on screen: a group header when `item` is empty.
@@ -217,6 +219,18 @@ struct RowData {
     item: Option<Item>,
 }
 
+/// The file a row opens, when the row is a file or a symbol inside a file.
+fn row_file(row: &RowData) -> Option<&Path> {
+    match row.item.as_ref()? {
+        Item::File { path, .. } => Some(path),
+        Item::Symbol(symbol) => match &symbol.target {
+            Target::Offset { path, .. } | Target::Line { path, .. } => Some(path),
+            Target::Uri(_) => None,
+        },
+        _ => None,
+    }
+}
+
 impl RowData {
     fn header(title: &str) -> Self {
         Self {
@@ -232,9 +246,9 @@ impl RowData {
     }
 }
 
-/// Whether a row is a tool window, which the Switcher lists in its left column.
+/// Whether a row is a tool window, which the Switcher and Recent Files list in their left column.
 fn is_tool(row: &RowData) -> bool {
-    matches!(row.item, Some(Item::Tool(_)))
+    matches!(row.item, Some(Item::Tool(_) | Item::MenuTool(_)))
 }
 
 const TABS: [(Tab, &str); 5] = [
@@ -510,6 +524,54 @@ struct ToolEntry {
     shortcut: Option<String>,
 }
 
+/// A tool window of the Recent Files column: a row of View > Tool Windows in the main menu,
+/// with the key and the icon the menu shows and the action the menu runs.
+struct MenuTool {
+    title: String,
+    icon: &'static str,
+    shortcut: Option<String>,
+    run: MenuAction,
+}
+
+/// The rows of View > Tool Windows in `entries`, the main menu, in the order of the menu. The
+/// Recent Files column lists these rows, so it has the windows and the keys of the menu.
+fn tool_window_menu(entries: &[MenuEntry]) -> Vec<MenuTool> {
+    let tool_windows = entries
+        .iter()
+        .find(|entry| entry.label.as_ref() == "View")
+        .and_then(|view| {
+            view.submenu
+                .iter()
+                .find(|entry| entry.label.as_ref() == "Tool Windows")
+        });
+    let Some(tool_windows) = tool_windows else {
+        return Vec::new();
+    };
+    tool_windows
+        .submenu
+        .iter()
+        .filter_map(|entry| {
+            let run = entry.on_click.clone()?;
+            (!entry.label.is_empty()).then(|| MenuTool {
+                title: entry.label.to_string(),
+                icon: entry.icon.unwrap_or(""),
+                shortcut: entry.shortcut.as_ref().map(|shortcut| shortcut.to_string()),
+                run,
+            })
+        })
+        .collect()
+}
+
+/// The declarations that have declarations inside them: the next item of the outline is one
+/// level deeper. Keyed by the offset of their names.
+fn parents_of(items: &[OutlineItem]) -> HashSet<usize> {
+    items
+        .windows(2)
+        .filter(|pair| pair[1].depth > pair[0].depth)
+        .map(|pair| pair[0].name_range.start)
+        .collect()
+}
+
 /// The key that opens a tool window, as the menus write it, when the window has one.
 fn tool_shortcut(workspace: &Workspace, tool: &str) -> Option<String> {
     TOOL_WINDOW_ACTIONS
@@ -561,6 +623,12 @@ fn push_ranked(
     row: RowData,
 ) {
     if let Some((kind, score)) = matcher.classify(search) {
+        // A scattered match reads one word of a name, as `tdo` reads `TODO`. Letters
+        // spread over several words, as `owner` over `Soft-Wrap in This Editor`, do not
+        // make the row an action the user meant.
+        if kind == MatchKind::Scattered && !matcher.scattered_in_one_word(search) {
+            return;
+        }
         let word_exact = matcher.spells_word(search);
         found.push(RankedRow {
             kind,
@@ -679,6 +747,24 @@ fn file_spot(query: &GotoQuery) -> Option<Spot> {
     })
 }
 
+/// The commands run from the popup, the latest first. They live in memory only, so Find Action
+/// lists them without a query until the application closes.
+#[derive(Default)]
+struct RecentActions(Vec<&'static str>);
+
+impl Global for RecentActions {}
+
+/// How many commands Find Action keeps for an empty query.
+const RECENT_ACTIONS: usize = 10;
+
+/// Remembers that a command was run from the popup, as the latest one.
+fn remember_action(cx: &mut App, id: &'static str) {
+    let recent = &mut cx.default_global::<RecentActions>().0;
+    recent.retain(|known| *known != id);
+    recent.insert(0, id);
+    recent.truncate(RECENT_ACTIONS);
+}
+
 pub struct Palette {
     project: ProjectIndex,
     files: Entity<Arc<Vec<PathBuf>>>,
@@ -710,6 +796,14 @@ pub struct Palette {
     /// The Recent Files checkbox: only the files that were edited in the project.
     edited_only: bool,
     structure: Option<(PathBuf, Arc<[OutlineItem]>)>,
+    /// The rows of View > Tool Windows: the tool windows of the Recent Files column.
+    menu_tools: Vec<MenuTool>,
+    /// The declarations of the File Structure that are folded, by the offset of their names.
+    collapsed: HashSet<usize>,
+    /// The declarations that have declarations inside them, see [`parents_of`].
+    structure_parents: HashSet<usize>,
+    /// The declaration the caret of the editor is in: the File Structure selects it.
+    caret_declaration: Option<usize>,
     /// Answers of the symbol sources for the query on screen, by scope and source.
     symbol_batches: HashMap<(usize, usize), Vec<SymbolRow>>,
     serial: usize,
@@ -742,7 +836,9 @@ impl Palette {
         // The icons come from the rows of the main menu, by command: the same rows the menus
         // show, so that a command has the icon of its menu row here as well. A command that
         // opens a tool window has the icon of that window instead.
-        let menu_icons = menu_icons(&workspace.main_menu(cx));
+        let main_menu = workspace.full_main_menu(cx);
+        let menu_icons = menu_icons(&main_menu);
+        let menu_tools = tool_window_menu(&main_menu);
         let mut actions: Vec<ActionEntry> = workspace
             .commands()
             .visible()
@@ -804,11 +900,14 @@ impl Palette {
             .unwrap_or_default();
         // The open editor knows the signatures the language sent; the project index only
         // has names, so it is the fallback for a tab that is not an editor.
+        let mut caret_declaration = None;
         let structure = workspace
             .active_editor()
             .and_then(|(path, view)| {
                 let editor = view.downcast::<EditorView>().ok()?;
-                let items = editor.read(cx).outline().to_vec();
+                let editor = editor.read(cx);
+                caret_declaration = editor.enclosing().last().map(|item| item.name_range.start);
+                let items = editor.outline().to_vec();
                 Some((path, Arc::<[OutlineItem]>::from(items)))
             })
             .or_else(|| {
@@ -817,6 +916,10 @@ impl Palette {
                 let items = crate::outline::items_of(&found);
                 Some((path, Arc::<[OutlineItem]>::from(items)))
             });
+        let structure_parents = structure
+            .as_ref()
+            .map(|(_, items)| parents_of(items))
+            .unwrap_or_default();
         let weak = cx.weak_entity();
         let icons = workspace.icons().clone();
         let edited_only = mode == Mode::RecentChanged;
@@ -845,6 +948,10 @@ impl Palette {
                 switcher,
                 edited_only,
                 structure,
+                menu_tools,
+                collapsed: HashSet::new(),
+                structure_parents,
+                caret_declaration,
                 symbol_batches: HashMap::new(),
                 serial: 0,
                 navigated: false,
@@ -863,12 +970,43 @@ impl Palette {
         workspace.show_overlay(view.into(), focus, window, cx);
     }
 
+    /// The mode the popup was opened in, for the key tests of the window.
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> Mode {
+        self.mode
+    }
+
+    /// Whether the popup has two columns: the tool windows on the left and the files on the
+    /// right. The Switcher has them, and so do Recent Files and Recently Changed Files.
+    fn has_columns(&self) -> bool {
+        matches!(
+            self.mode,
+            Mode::Switcher | Mode::Recent | Mode::RecentChanged
+        )
+    }
+
     fn tab(&self) -> Tab {
         match self.mode {
             Mode::Everywhere(tab) => tab,
             Mode::Recent | Mode::RecentChanged | Mode::Switcher => Tab::Files,
             Mode::Structure => Tab::Symbols,
             Mode::RunAnything | Mode::ChooseRun { .. } => Tab::Actions,
+        }
+    }
+
+    /// The hint that an empty list shows while nothing is typed, or `None` when the list has
+    /// rows, the query is not empty or the popup is not a search.
+    fn empty_hint(&self) -> Option<&'static str> {
+        if !self.rows.is_empty() || !self.query.text.is_empty() {
+            return None;
+        }
+        match self.mode {
+            Mode::Everywhere(Tab::All) => Some("Type to search everywhere"),
+            Mode::Everywhere(Tab::Classes) => Some("Type to search for classes"),
+            Mode::Everywhere(Tab::Files) => Some("Type to search for files"),
+            Mode::Everywhere(Tab::Symbols) => Some("Type to search for symbols"),
+            Mode::Everywhere(Tab::Actions) => Some("Type to search actions"),
+            _ => None,
         }
     }
 
@@ -1103,22 +1241,43 @@ impl Palette {
         self.edited.clone()
     }
 
-    /// The tool windows of the Switcher's left column, each with the key that opens it. The
-    /// query keeps the windows whose names it matches, as it keeps the files.
+    /// The tool windows of the left column of the Switcher, each with the key that opens it, or
+    /// of Recent Files, which lists the rows of View > Tool Windows. The query keeps the windows
+    /// whose names it matches, as it keeps the files.
     fn tool_rows(&self) -> Vec<RowData> {
-        let rows = self.switcher_tools.iter().map(|tool| RowData {
-            title: tool.title.to_owned(),
-            detail: String::new(),
-            icon: tool.icon,
-            shortcut: tool.shortcut.clone(),
-            indent: 0,
-            toggle: None,
-            matched: Vec::new(),
-            item: Some(Item::Tool(tool.id)),
-        });
+        let rows: Vec<RowData> = if self.mode == Mode::Switcher {
+            self.switcher_tools
+                .iter()
+                .map(|tool| RowData {
+                    title: tool.title.to_owned(),
+                    detail: String::new(),
+                    icon: tool.icon,
+                    shortcut: tool.shortcut.clone(),
+                    indent: 0,
+                    toggle: None,
+                    matched: Vec::new(),
+                    item: Some(Item::Tool(tool.id)),
+                })
+                .collect()
+        } else {
+            self.menu_tools
+                .iter()
+                .enumerate()
+                .map(|(at, tool)| RowData {
+                    title: tool.title.clone(),
+                    detail: String::new(),
+                    icon: tool.icon,
+                    shortcut: tool.shortcut.clone(),
+                    indent: 0,
+                    toggle: None,
+                    matched: Vec::new(),
+                    item: Some(Item::MenuTool(at)),
+                })
+                .collect()
+        };
         let pattern = GotoQuery::parse(&self.query.text).pattern;
         if pattern.is_empty() {
-            return rows.collect();
+            return rows;
         }
         let mut matcher = NameMatcher::new();
         let matcher: &mut dyn FuzzyMatcher = &mut matcher;
@@ -1231,6 +1390,29 @@ impl Palette {
         found.into_iter().map(|ranked| ranked.row).collect()
     }
 
+    /// The commands run from the popup lately, the latest first: what Find Action lists for an
+    /// empty query.
+    fn recent_action_rows(&self, cx: &App) -> Vec<RowData> {
+        let Some(recent) = cx.try_global::<RecentActions>() else {
+            return Vec::new();
+        };
+        recent
+            .0
+            .iter()
+            .filter_map(|id| self.actions.iter().find(|action| action.id == *id))
+            .map(|action| RowData {
+                title: action.title.clone(),
+                detail: String::new(),
+                icon: action.icon,
+                shortcut: action.shortcut.clone(),
+                indent: 0,
+                toggle: None,
+                matched: Vec::new(),
+                item: Some(Item::Action(action.id)),
+            })
+            .collect()
+    }
+
     /// Find Action ranks the commands, the tool windows and the settings together: a
     /// name that matches better comes first, whatever the kind of the row, and an
     /// action comes before a setting with the same match.
@@ -1285,8 +1467,7 @@ impl Palette {
 
     fn matched_actions(&self, matcher: &mut NameMatcher) -> Vec<RankedRow> {
         let mut found = Vec::new();
-        // The windows lead the rows of their names while the user searches; without a
-        // query the list keeps the alphabetical order of every action.
+        // The windows lead the rows of their names while the user searches.
         let searching = !self.query.text.trim().is_empty();
         for action in &self.actions {
             push_ranked(
@@ -1381,9 +1562,25 @@ impl Palette {
         let Some((_, items)) = &self.structure else {
             return Vec::new();
         };
-        let wanted = |item: &&OutlineItem| item.kind != OutlineKind::Module;
-        let mut shown: Vec<&OutlineItem> = items.iter().filter(wanted).collect();
-        if !self.query.text.trim().is_empty() {
+        let filtering = !self.query.text.trim().is_empty();
+        let mut shown: Vec<&OutlineItem> = Vec::new();
+        // The depth of a folded declaration: the declarations inside it are left out, as they
+        // come after it at a deeper level. A filter lists every match, folded or not.
+        let mut folded: Option<u32> = None;
+        for item in items.iter() {
+            if folded.is_some_and(|depth| item.depth > depth) {
+                continue;
+            }
+            folded = None;
+            if item.kind == OutlineKind::Module {
+                continue;
+            }
+            shown.push(item);
+            if !filtering && self.collapsed.contains(&item.name_range.start) {
+                folded = Some(item.depth);
+            }
+        }
+        if filtering {
             let mut matcher = NameMatcher::new();
             let matcher: &mut dyn FuzzyMatcher = &mut matcher;
             // The filter looks at the name alone: a type in a signature finds no row.
@@ -1509,7 +1706,11 @@ impl Palette {
             .flatten();
         let mut rows = Vec::new();
         match self.mode {
-            Mode::Recent | Mode::RecentChanged => rows = self.file_rows(cx, MAX_ROWS),
+            Mode::Recent | Mode::RecentChanged => {
+                rows = self.file_rows(cx, MAX_ROWS);
+                // The tool windows of the left column come after the files.
+                rows.extend(self.tool_rows());
+            }
             Mode::Switcher => {
                 // The checkbox brings the whole edited list, also the files whose tab
                 // is closed; without it the Switcher lists the open tabs.
@@ -1527,8 +1728,14 @@ impl Palette {
                     rows = self.command_rows();
                 } else {
                     let all = tab == Tab::All;
-                    let limit = if all { GROUP_ROWS } else { MAX_ROWS };
                     let searching = !GotoQuery::parse(&self.query.text).pattern.is_empty();
+                    // All shows its groups for a query only. Without one it lists the recent
+                    // files as Files does, so it takes the same length.
+                    let limit = if all && searching {
+                        GROUP_ROWS
+                    } else {
+                        MAX_ROWS
+                    };
                     let group = |title: &str, found: Vec<RowData>, rows: &mut Vec<RowData>| {
                         if found.is_empty() {
                             return;
@@ -1538,11 +1745,33 @@ impl Palette {
                         }
                         rows.extend(found);
                     };
-                    if matches!(tab, Tab::All | Tab::Classes) && searching {
-                        group("Classes", self.symbol_rows(0, limit, true, cx), &mut rows);
-                    }
-                    if matches!(tab, Tab::All | Tab::Files) && (searching || tab == Tab::Files) {
-                        group("Files", self.file_rows(cx, limit), &mut rows);
+                    // A class shown under Classes takes its file out of Files in All: the
+                    // same file twice tells the user nothing new.
+                    let class_files = if all && searching {
+                        let classes = self.symbol_rows(0, limit, true, cx);
+                        let files = classes
+                            .iter()
+                            .filter_map(row_file)
+                            .map(::platform::path_key)
+                            .collect::<HashSet<_>>();
+                        group("Classes", classes, &mut rows);
+                        files
+                    } else {
+                        if matches!(tab, Tab::All | Tab::Classes) && searching {
+                            group("Classes", self.symbol_rows(0, limit, true, cx), &mut rows);
+                        }
+                        HashSet::new()
+                    };
+                    if matches!(tab, Tab::All | Tab::Files) {
+                        let mut files = self.file_rows(cx, limit);
+                        if all {
+                            files.retain(|row| {
+                                row_file(row).is_none_or(|path| {
+                                    !class_files.contains(&::platform::path_key(path))
+                                })
+                            });
+                        }
+                        group("Files", files, &mut rows);
                     }
                     if matches!(tab, Tab::All | Tab::Symbols) && searching {
                         let at = usize::from(all);
@@ -1560,12 +1789,9 @@ impl Palette {
                         }
                     }
                     if tab == Tab::Actions && !searching {
-                        // Every command, so that the alphabetical end of the list is reachable
-                        // without a query; the settings follow them.
-                        rows = self.action_rows(
-                            self.actions.len() + self.new_actions.len() + self.tools.len(),
-                        );
-                        rows.extend(self.setting_rows(MAX_ROWS, cx));
+                        // Without a query Find Action lists only the commands run from it lately.
+                        // With none of them the popup shows its hint instead.
+                        rows = self.recent_action_rows(cx);
                     }
                 }
             }
@@ -1580,22 +1806,36 @@ impl Palette {
         }) {
             Some(index) => index,
             None => match (self.mode, self.query.text.is_empty()) {
-                // The previous file, so that a second Ctrl+E or Ctrl+Tab goes back.
-                (Mode::Recent | Mode::RecentChanged, true) if self.rows.len() > 1 => 1,
+                // The previous file, so that a second Ctrl+E or Ctrl+Tab goes back. With one
+                // file it stays on that file, not on a tool window after it.
                 // The Switcher starts on the previous file; with one file it stays on the
                 // current one and the first Tab reaches the tool windows.
-                (Mode::Switcher, true) => self
+                (Mode::Recent | Mode::RecentChanged | Mode::Switcher, true) => self
                     .rows
                     .iter()
                     .enumerate()
                     .skip(1)
                     .find(|(_, row)| matches!(row.item, Some(Item::File { .. })))
                     .map_or(first, |(index, _)| index),
+                // The File Structure starts on the declaration the caret is in.
+                (Mode::Structure, true) => self.caret_row().unwrap_or(first),
                 _ => first,
             },
         };
+        if self.mode == Mode::Structure {
+            self.scroll_to_selected();
+        }
         self.show_selected_preview(cx);
         cx.notify();
+    }
+
+    /// The row of the declaration the caret of the editor is in, when the File Structure
+    /// shows it.
+    fn caret_row(&self) -> Option<usize> {
+        let offset = self.caret_declaration?;
+        self.rows.iter().position(
+            |row| matches!(row.item, Some(Item::Declaration { offset: at, .. }) if at == offset),
+        )
     }
 
     fn first_selectable(&self) -> usize {
@@ -1644,6 +1884,12 @@ impl Palette {
         changed
     }
 
+    /// The scroll of the list of files, or of the only list, for a test of the bottom gap.
+    #[cfg(test)]
+    pub(crate) fn list_scroll(&self) -> &ScrollHandle {
+        &self.scroll
+    }
+
     /// The query field, for a test of selection and editing.
     #[cfg(test)]
     pub(crate) fn query_field(&self) -> &TextField {
@@ -1680,6 +1926,21 @@ impl Palette {
                 )),
                 _ => None,
             })
+            .collect()
+    }
+
+    /// The commands and the tool windows that Find Action lists, with the key and the icon of
+    /// each, whatever the query: for tests that check every command.
+    #[cfg(test)]
+    pub(crate) fn command_entries(&self) -> Vec<(String, Option<String>, &'static str)> {
+        self.actions
+            .iter()
+            .map(|action| (action.title.clone(), action.shortcut.clone(), action.icon))
+            .chain(
+                self.tools
+                    .iter()
+                    .map(|tool| (tool.title.to_owned(), tool.shortcut.clone(), tool.icon)),
+            )
             .collect()
     }
 
@@ -1828,7 +2089,7 @@ impl Palette {
     /// Tab, Shift+Tab and the arrow keys: the Switcher walks its list, the other lists
     /// of Search Everywhere keep Tab for their tabs.
     fn iterate(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.mode == Mode::Switcher {
+        if self.has_columns() {
             self.move_in_column(delta, true, cx);
             return;
         }
@@ -1862,7 +2123,7 @@ impl Palette {
     /// PgDn and Ctrl+Down: the first row of the next group of Search Everywhere. The
     /// groups that find nothing are not in the list at all.
     fn next_group(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.mode == Mode::Switcher {
+        if self.has_columns() {
             self.move_in_column(delta, true, cx);
             return;
         }
@@ -1930,7 +2191,7 @@ impl Palette {
     /// Scrolls the list that holds the selected row so that the row is on screen. The
     /// Switcher has two lists, and each counts only its own rows.
     fn scroll_to_selected(&self) {
-        if self.mode != Mode::Switcher {
+        if !self.has_columns() {
             self.scroll.scroll_to_item(self.selected);
             return;
         }
@@ -1970,7 +2231,7 @@ impl Palette {
     /// Left goes to the tool windows and Right to the files of the Switcher. The selection
     /// keeps its place in the column, or takes the last row of a shorter column.
     fn switch_column(&mut self, to_tools: bool, cx: &mut Context<Self>) {
-        if self.mode != Mode::Switcher || self.selected_is_tool() == to_tools {
+        if !self.has_columns() || self.selected_is_tool() == to_tools {
             return;
         }
         let from = self.column_of(self.selected_is_tool());
@@ -1982,6 +2243,51 @@ impl Palette {
             return;
         };
         self.select_index(target[at.min(last)], cx);
+    }
+
+    /// Folds or unfolds the declaration of the File Structure whose name starts at `offset`,
+    /// and selects it. The row of the declaration stays on screen, so it stays selected.
+    fn toggle_fold(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if !self.collapsed.remove(&offset) {
+            self.collapsed.insert(offset);
+        }
+        let row = self.rows.iter().position(
+            |row| matches!(row.item, Some(Item::Declaration { offset: at, .. }) if at == offset),
+        );
+        if let Some(row) = row {
+            self.selected = row;
+        }
+        self.navigated = true;
+        self.rebuild_keeping_selection(cx);
+    }
+
+    /// Right unfolds the selected declaration when it is folded, or else moves to its first
+    /// declaration inside. Left folds it when it is open, or else moves to the declaration it
+    /// sits in.
+    fn arrow_fold(&mut self, right: bool, cx: &mut Context<Self>) {
+        let Some(row) = self.rows.get(self.selected) else {
+            return;
+        };
+        let Some(Item::Declaration { offset, .. }) = row.item else {
+            return;
+        };
+        let indent = row.indent;
+        let parent = self.structure_parents.contains(&offset);
+        let folded = self.collapsed.contains(&offset);
+        if right {
+            if parent && folded {
+                self.toggle_fold(offset, cx);
+            } else if parent && self.selected + 1 < self.rows.len() {
+                self.select_index(self.selected + 1, cx);
+            }
+        } else if parent && !folded {
+            self.toggle_fold(offset, cx);
+        } else if let Some(at) = self.rows[..self.selected]
+            .iter()
+            .rposition(|row| row.indent < indent)
+        {
+            self.select_index(at, cx);
+        }
     }
 
     /// Ctrl released: the Switcher opens what its list points at.
@@ -2000,12 +2306,23 @@ impl Palette {
         }
         // The Switcher's columns: Left goes to the tool windows and Right to the files, also
         // with Ctrl held. The keys do not reach the query, so its caret stays where it is.
-        if self.mode == Mode::Switcher
+        if self.has_columns() && !key.modifiers.alt && matches!(key.key.as_str(), "left" | "right")
+        {
+            cx.stop_propagation();
+            self.switch_column(key.key == "left", cx);
+            self.ask_for_frame(window);
+            return;
+        }
+        // The File Structure folds with Left and Right while the query is empty, as the tree of
+        // IDEA does: the keys have no caret to move then.
+        if self.mode == Mode::Structure
+            && self.query.text.is_empty()
+            && !key.modifiers.control
             && !key.modifiers.alt
             && matches!(key.key.as_str(), "left" | "right")
         {
             cx.stop_propagation();
-            self.switch_column(key.key == "left", cx);
+            self.arrow_fold(key.key == "right", cx);
             self.ask_for_frame(window);
             return;
         }
@@ -2027,7 +2344,7 @@ impl Palette {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if self.mode == Mode::Switcher {
+        if self.has_columns() {
             self.move_in_column(delta, false, cx);
             return;
         }
@@ -2053,6 +2370,9 @@ impl Palette {
         let Some(item) = self.rows.get(index).and_then(|row| row.item.clone()) else {
             return;
         };
+        if let Item::Action(id) = &item {
+            remember_action(cx, id);
+        }
         let structure_path = self.structure.as_ref().map(|(path, _)| path.clone());
         // Shift+Enter opens the file in a split. In the list of run configurations it
         // still starts the chosen one under the debugger.
@@ -2064,6 +2384,12 @@ impl Palette {
         let project_panel = cx
             .try_global::<ActiveProjectPanel>()
             .map(|panel| panel.0.clone());
+        // A row of the menu runs its action after the popup is gone: the action reaches the
+        // workspace, which the update below holds.
+        let menu_run = match &item {
+            Item::MenuTool(at) => self.menu_tools.get(*at).map(|tool| tool.run.clone()),
+            _ => None,
+        };
         let handle = window.window_handle();
         self.workspace
             .update(cx, |workspace, cx| {
@@ -2109,6 +2435,8 @@ impl Palette {
                         SettingsView::show_at(workspace, window, cx, Some(id));
                     }
                     Item::Tool(id) => workspace.show_tool(id, window, cx),
+                    // Run after the update, see `menu_run`.
+                    Item::MenuTool(_) => {}
                     Item::RunConfig(name) => {
                         let Some(runs) = cx
                             .try_global::<crate::script::ActiveRunPanel>()
@@ -2136,6 +2464,9 @@ impl Palette {
                 }
             })
             .ok();
+        if let Some(run) = menu_run {
+            run(window, cx);
+        }
         // The window draws the file without waiting for the pointer to move.
         self.ask_for_frame(window);
     }
@@ -2230,6 +2561,40 @@ impl Palette {
                 .child(data.shortcut.clone().unwrap_or(data.detail.clone()))
                 .into_any_element(),
         };
+        // The File Structure draws an arrow before each declaration that has declarations in it,
+        // and an empty place before the others, so that the names stand in one column.
+        let tree = self.mode == Mode::Structure && self.query.text.trim().is_empty();
+        let fold_arrow = match &data.item {
+            Some(Item::Declaration { offset, .. }) if tree => {
+                let offset = *offset;
+                let parent = self.structure_parents.contains(&offset);
+                let folded = self.collapsed.contains(&offset);
+                let arrow = if folded {
+                    "general/chevronRight"
+                } else {
+                    "general/chevronDown"
+                };
+                Some(
+                    div()
+                        .id(("palette-fold", index))
+                        .debug_selector(move || format!("palette-fold-{index}"))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size(px(ICON))
+                        .when(parent, |this| {
+                            this.on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_fold(offset, cx);
+                            }))
+                            .child(icon(arrow, theme))
+                        })
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
         div()
             .id(("palette-row", index))
             .flex()
@@ -2249,6 +2614,7 @@ impl Palette {
                     .flex()
                     .items_center()
                     .gap(px(SPACE_S))
+                    .children(fold_arrow)
                     .when(!data.icon.is_empty(), |this| {
                         this.child(
                             div()
@@ -2344,10 +2710,16 @@ impl Render for Palette {
         let viewport = window.viewport_size();
         // The Switcher is as tall as its taller column, up to HEIGHT. It has a key of its own,
         // because the window keeps the size of each key and Search Everywhere keeps a height.
-        let switcher = self.mode == Mode::Switcher;
-        let key: &'static str = if switcher { "switcher" } else { "palette" };
+        // The popups with two columns are as tall as their taller column, up to HEIGHT. Each of
+        // them has a key of its own, because the window keeps the size of each key.
+        let columns = self.has_columns();
+        let key: &'static str = match self.mode {
+            Mode::Switcher => "switcher",
+            Mode::Recent | Mode::RecentChanged => "recent",
+            _ => "palette",
+        };
         let mut top = f32::from(viewport.height) * 0.205;
-        if switcher {
+        if columns {
             // Its height is only known after the layout and may reach HEIGHT, so on a short
             // window it starts as high as a window of HEIGHT would, to stay on screen.
             top = top.min(f32::from(viewport.height) - HEIGHT).max(0.);
@@ -2356,20 +2728,22 @@ impl Render for Palette {
             left: (f32::from(viewport.width) - WIDTH) / 2.,
             top,
             width: WIDTH,
-            height: (!switcher).then_some(HEIGHT),
+            height: (!columns).then_some(HEIGHT),
         };
         let query = self.query.clone();
-        // The Switcher shows its query line only once something is typed.
-        let show_input = !switcher || !query.text.is_empty();
+        // The popups with columns show their query line only once something is typed.
+        let show_input = !columns || !query.text.is_empty();
         let collapsed =
             self.rows.is_empty() && query.text.is_empty() && self.mode != Mode::Structure;
         let empty = self.rows.is_empty();
-        // The tool windows of the Switcher stand in their own column; the rest share one list.
+        let empty_hint = self.empty_hint();
+        // The tool windows of the Switcher and of Recent Files stand in their own column; the
+        // rest share one list.
         let mut tool_column = Vec::new();
         let mut rows = Vec::new();
         for index in 0..self.rows.len() {
             let row = self.row(index, &theme, cx);
-            if switcher && is_tool(&self.rows[index]) {
+            if columns && is_tool(&self.rows[index]) {
                 tool_column.push(row);
             } else {
                 rows.push(row);
@@ -2438,6 +2812,31 @@ impl Render for Palette {
                     .child(name)
             }));
 
+        // Recent Files has the checkbox at the right of its title row, as IDEA does; the
+        // Switcher keeps it under its query line.
+        let edited_checkbox = matches!(self.mode, Mode::Recent | Mode::RecentChanged).then(|| {
+            div()
+                .id("palette-edited-only")
+                .debug_selector(|| "palette-edited-only".to_owned())
+                .flex()
+                .items_center()
+                .flex_none()
+                .gap(px(SPACE_S))
+                .h(px(ROW_HEIGHT))
+                .px(px(ROW_PADDING_X))
+                .rounded(px(ROW_RADIUS))
+                .hover(move |style| style.bg(theme.selection_hover))
+                // A press on the checkbox is not the start of a drag of the header.
+                .on_mouse_down(
+                    MouseButton::Left,
+                    |_: &MouseDownEvent, _: &mut Window, cx: &mut App| {
+                        cx.stop_propagation();
+                    },
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_edited(cx)))
+                .child(checkbox(self.edited_only, &theme))
+                .child("Show edited only")
+        });
         let header = div()
             .flex_none()
             .h(px(42.))
@@ -2457,7 +2856,14 @@ impl Render for Palette {
                         Some(title) => div().px(px(ROW_PADDING_X)).child(title).into_any_element(),
                         None => chips.into_any_element(),
                     })
-                    .children(preview_button),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(SPACE_S))
+                            .children(edited_checkbox)
+                            .children(preview_button),
+                    ),
             ));
 
         let body =
@@ -2546,36 +2952,30 @@ impl Render for Palette {
                             ),
                     )
                 })
-                .when(
-                    matches!(
-                        self.mode,
-                        Mode::Recent | Mode::RecentChanged | Mode::Switcher
-                    ),
-                    |this| {
-                        this.child(
-                            div()
-                                .id("palette-edited-only")
-                                .debug_selector(|| "palette-edited-only".to_owned())
-                                .flex()
-                                .items_center()
-                                .flex_none()
-                                .gap(px(SPACE_S))
-                                .h(px(ROW_HEIGHT))
-                                .mb(px(SPACE_S))
-                                .px(px(ROW_PADDING_X))
-                                .rounded(px(ROW_RADIUS))
-                                .hover(move |style| style.bg(theme.selection_hover))
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_edited(cx)))
-                                .child(checkbox(self.edited_only, &theme))
-                                .child("Show edited only"),
-                        )
-                    },
-                )
+                .when(self.mode == Mode::Switcher, |this| {
+                    this.child(
+                        div()
+                            .id("palette-edited-only")
+                            .debug_selector(|| "palette-edited-only".to_owned())
+                            .flex()
+                            .items_center()
+                            .flex_none()
+                            .gap(px(SPACE_S))
+                            .h(px(ROW_HEIGHT))
+                            .mb(px(SPACE_S))
+                            .px(px(ROW_PADDING_X))
+                            .rounded(px(ROW_RADIUS))
+                            .hover(move |style| style.bg(theme.selection_hover))
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_edited(cx)))
+                            .child(checkbox(self.edited_only, &theme))
+                            .child("Show edited only"),
+                    )
+                })
                 .when(!collapsed, |this| {
                     // Two lists side by side, each with its own scroll and bar: the tool
                     // windows on the left, the files on the right. The popup is as tall as
                     // the taller of them.
-                    if switcher {
+                    if columns {
                         let tools = scrollable(
                             "palette-tools",
                             &self.tool_scroll,
@@ -2641,7 +3041,22 @@ impl Render for Palette {
                                         .min_w_0()
                                         .min_h_0()
                                         .child(files),
-                                ),
+                                )
+                                // Recent Files keeps the preview of its files on the right.
+                                .when(self.preview_open && self.preview_applies(), |this| {
+                                    this.child(
+                                        div()
+                                            .id("palette-preview-box")
+                                            .debug_selector(|| "palette-preview-box".to_owned())
+                                            .flex_none()
+                                            .w(px(PREVIEW_WIDTH))
+                                            .h_full()
+                                            .overflow_hidden()
+                                            .border_l_1()
+                                            .border_color(theme.border)
+                                            .child(self.preview.clone()),
+                                    )
+                                }),
                         );
                     }
                     let list = scrollable(
@@ -2654,6 +3069,9 @@ impl Render for Palette {
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
                             .children(rows)
+                            // The last row keeps the gap the list has above its first row, so
+                            // that it does not stand on the edge of the popup.
+                            .pb(px(POPUP_PADDING))
                             .when(empty, |this| {
                                 this.items_center()
                                     .justify_center()
@@ -2684,6 +3102,23 @@ impl Render for Palette {
                     } else {
                         this.child(list)
                     }
+                })
+                // Before anything is typed an empty list says how to start, centred in the room
+                // the popup keeps; the popup does not shrink to fit it.
+                .when_some(empty_hint, |this, text| {
+                    let hint = div()
+                        .debug_selector(|| "palette-empty".to_owned())
+                        .flex()
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text_muted)
+                        .child(text);
+                    #[cfg(test)]
+                    let hint = hint.child(bounds_probe("palette-empty-hint", Some(text.into())));
+                    this.child(hint)
                 });
 
         popup_window(
@@ -2691,8 +3126,8 @@ impl Render for Palette {
                 key,
                 place: first,
                 min: (MIN_WIDTH, MIN_HEIGHT),
-                content_height: switcher,
-                max_height: switcher.then_some(HEIGHT),
+                content_height: columns,
+                max_height: columns.then_some(HEIGHT),
             },
             body,
             window,

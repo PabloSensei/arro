@@ -974,6 +974,16 @@ pub mod workspace {
         // of a tool window. The history of the finder keeps it in its own key handling.
         ("ShowSearchHistory", SHOW_SEARCH_HISTORY),
     ];
+
+    /// The command that reads the project again, from the Build menu.
+    pub const RELOAD_PROJECT: &str = "language.reimport_project";
+
+    /// Default keys that IDEA's plugins give and `idea-default.json` does not list, as
+    /// (Windows and Linux key, macOS key, action). The plugin descriptors of IDEA 2026.1.3
+    /// give the reload of the external projects Ctrl+Shift+O, and Command+Shift+I on macOS
+    /// 10.5 and later: Command+Shift+O there is Go to File.
+    pub const PLUGIN_KEYS: &[(&str, &str, &str)] =
+        &[("ctrl-shift-o", "cmd-shift-i", RELOAD_PROJECT)];
 }
 
 /// The actions of a table such as [`editor::IDEA_IDS`].
@@ -1010,6 +1020,14 @@ pub fn default_keymap_for(chosen: Platform) -> (ActionRegistry, Keymap) {
                     .expect("the action was just registered");
             }
         }
+    }
+    registry.register_in(workspace::CONTEXT, &[workspace::RELOAD_PROJECT]);
+    for &(windows, mac, action) in workspace::PLUGIN_KEYS {
+        let chord = if chosen.uses_command() { mac } else { windows };
+        let shortcut = Shortcut::parse(chord).expect("the plugin keys parse");
+        keymap
+            .bind(&registry, workspace::CONTEXT, &shortcut, action)
+            .expect("the action was just registered");
     }
     (registry, keymap)
 }

@@ -156,7 +156,11 @@ impl Provider<DocumentSpot, CompletionList> for SpeedLanguage {
         if delay.is_zero() {
             if !cancel.is_cancelled() {
                 let _ = reply.send(Answer::new(
-                    CompletionList { entries, complete },
+                    CompletionList {
+                        entries,
+                        complete,
+                        expression_type: None,
+                    },
                     Confidence::Certain,
                     SOURCE,
                 ));
@@ -167,7 +171,11 @@ impl Provider<DocumentSpot, CompletionList> for SpeedLanguage {
         std::thread::spawn(move || {
             if wait_or_cancel(&cancel, delay, &cancelled) {
                 let _ = reply.send(Answer::new(
-                    CompletionList { entries, complete },
+                    CompletionList {
+                        entries,
+                        complete,
+                        expression_type: None,
+                    },
                     Confidence::Certain,
                     SOURCE,
                 ));

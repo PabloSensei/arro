@@ -41,6 +41,13 @@ impl Choice {
     }
 }
 
+/// A link under the list of a choice field, such as the page that offers a download.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldLink {
+    pub label: String,
+    pub url: String,
+}
+
 /// How the form shows a field.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -66,6 +73,10 @@ pub struct Field {
     pub shown_when: Option<(String, String)>,
     /// Whether the field starts with the name of the project in the form of an artifact.
     pub from_name: bool,
+    /// The field stands in the collapsed block of the advanced settings of the form.
+    pub advanced: bool,
+    /// A link at the bottom of the list of a choice field.
+    pub link: Option<FieldLink>,
 }
 
 impl Field {
@@ -100,6 +111,8 @@ impl Field {
             hint: None,
             shown_when: None,
             from_name: false,
+            advanced: false,
+            link: None,
         }
     }
 
@@ -111,6 +124,21 @@ impl Field {
     /// The field follows the project name until the user types into it.
     pub fn from_name(mut self) -> Self {
         self.from_name = true;
+        self
+    }
+
+    /// The field stands in the block of the advanced settings, which is folded at first.
+    pub fn advanced(mut self) -> Self {
+        self.advanced = true;
+        self
+    }
+
+    /// A link at the bottom of the list of a choice field, such as the page of a download.
+    pub fn with_link(mut self, label: impl Into<String>, url: impl Into<String>) -> Self {
+        self.link = Some(FieldLink {
+            label: label.into(),
+            url: url.into(),
+        });
         self
     }
 

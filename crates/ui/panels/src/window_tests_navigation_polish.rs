@@ -361,7 +361,10 @@ fn show_content_lists_the_tabs_of_the_tool_window(cx: &mut TestAppContext) {
                 .collect::<Vec<_>>()
         })
         .unwrap();
-    assert_eq!(labels, vec!["Commit".to_owned(), "Shelf".to_owned()]);
+    assert_eq!(
+        labels,
+        vec!["Commit".to_owned(), "Shelf".to_owned(), "Stash".to_owned()]
+    );
     click(cx, window, "menu-1");
     draw(cx, window);
 

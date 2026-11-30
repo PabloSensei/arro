@@ -734,7 +734,11 @@ fn completion_list(response: Option<CompletionResponse>) -> CompletionList {
         Some(CompletionResponse::List(list)) => (list.items, !list.is_incomplete),
     };
     let entries = items.into_iter().map(completion_entry).collect();
-    CompletionList { entries, complete }
+    CompletionList {
+        entries,
+        complete,
+        expression_type: None,
+    }
 }
 
 fn marked(text: MarkedString) -> String {

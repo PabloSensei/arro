@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 /// The words every project knows, compiled in: one per line, `#` starts a note.
 const BUILTIN: &str = include_str!("builtin.txt");
+/// The technical words of the IntelliJ IDEA dictionaries, compiled in: one per line,
+/// `#` starts a note.
+const IDEA: &str = include_str!("idea-words.txt");
 
 /// The folder of the project that keeps the IDE's own files.
 const METADATA_FOLDER: &str = ".arro";
@@ -37,10 +40,12 @@ impl Dictionary {
         Self::default()
     }
 
-    /// The built-in words of a programmer.
+    /// The built-in words of a programmer: this crate's list and the technical
+    /// dictionaries of IntelliJ IDEA.
     pub fn builtin() -> Self {
         let mut dictionary = Self::new();
         dictionary.extend_lines(BUILTIN);
+        dictionary.extend_lines(IDEA);
         dictionary
     }
 
@@ -314,5 +319,27 @@ mod tests {
             assert!(dictionary.contains(word), "{word} is a built-in word");
         }
         assert!(dictionary.len() > 100);
+    }
+
+    #[test]
+    fn the_builtin_words_name_the_terms_of_the_frameworks() {
+        let dictionary = Dictionary::builtin();
+        for word in [
+            "autowired",
+            "webmvc",
+            "mockmvc",
+            "javafxplugin",
+            "kustomize",
+            "websocket",
+        ] {
+            assert!(
+                dictionary.contains(word),
+                "{word} is a word of the built-in dictionaries"
+            );
+        }
+        assert!(
+            !dictionary.contains("dynex"),
+            "the dictionary of names of people stays out"
+        );
     }
 }

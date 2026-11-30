@@ -54,6 +54,7 @@ fn open_settings_on_font(
     name: &str,
 ) -> (WindowHandle<Workspace>, PathBuf) {
     let (window, file) = open_settings(cx, name);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
     click(cx, window, "settings-page-font");
     draw(cx, window);
     (window, file)
@@ -185,6 +186,7 @@ fn the_close_button_and_escape_cancel(cx: &mut TestAppContext) {
 
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-font");
     click(cx, window, "settings-page-font");
     draw(cx, window);
     click(cx, window, "settings-font-up");

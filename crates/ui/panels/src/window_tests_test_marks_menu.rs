@@ -153,7 +153,7 @@ pub(crate) fn open_probe(cx: &mut TestAppContext, name: &str, with_debugger: boo
     }
 }
 
-fn menu_labels(cx: &TestAppContext, window: WindowHandle<Workspace>) -> Vec<String> {
+pub(crate) fn menu_labels(cx: &TestAppContext, window: WindowHandle<Workspace>) -> Vec<String> {
     window
         .read_with(cx, |workspace, _| {
             workspace
@@ -179,7 +179,7 @@ fn click_selector(cx: &mut TestAppContext, window: WindowHandle<Workspace>, sele
     cx.run_until_parked();
 }
 
-fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &str) {
+pub(crate) fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &str) {
     wait_for(cx, "the menu row", |cx| {
         window
             .read_with(cx, |workspace, _| {
@@ -203,7 +203,10 @@ fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &
 }
 
 /// The editor with the class open and its mark on the line of the test.
-fn open_mark(cx: &mut TestAppContext, probe: &Probe) -> gpui::Entity<editor_view::EditorView> {
+pub(crate) fn open_mark(
+    cx: &mut TestAppContext,
+    probe: &Probe,
+) -> gpui::Entity<editor_view::EditorView> {
     let source = probe.root.join("src").join("Probe.code");
     open_path(cx, probe.window, &source);
     let view = editor_of(cx, probe.window, &source);

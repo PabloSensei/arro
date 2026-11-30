@@ -1,0 +1,19 @@
+# The light theme: the editor with the project tree, the File menu and Settings.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+theme
+wait:1200
+open:src/main/java/demo/App.java
+show:project
+wait:500
+shot:editor
+click:menu-bar-0
+shot:file-menu
+key:escape
+settings
+wait:600
+shot:settings
+key:escape
+quit

@@ -60,6 +60,7 @@ fn settings_at_end(
     }
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, page);
     click(cx, window, page);
     draw(cx, window);
     scroll_to_end(cx, window, "scroll-area-settings-content");

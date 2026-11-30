@@ -162,7 +162,17 @@ fn symbols_are_indexed_and_searched_by_kind() {
     };
     let groups = search_everywhere("owner", Tab::All, &sources, 3);
     let tabs: Vec<Tab> = groups.iter().map(|group| group.tab).collect();
-    assert_eq!(tabs, [Tab::Classes, Tab::Files, Tab::Symbols]);
+    // Every file the query finds is the file of a class under Classes, so the All tab
+    // leaves the Files section out.
+    assert_eq!(tabs, [Tab::Classes, Tab::Symbols]);
+    let files_tab = search_everywhere("owner", Tab::Files, &sources, 3);
+    assert!(
+        files_tab[0]
+            .items
+            .iter()
+            .any(|ranked| ranked.item == Found::File(files[0].clone())),
+        "the Files tab keeps the file of the class"
+    );
     let Found::Symbol(best) = &groups[0].items[0].item else {
         panic!("classes come first");
     };

@@ -205,11 +205,13 @@ fn a_test_folder_runs_its_package_and_a_main_folder_has_no_test_rows(cx: &mut Te
     select(cx, window, &test);
     let labels = menu_labels(cx);
     assert!(
-        labels.iter().any(|label| label == "Run 'Tests in shop'"),
+        labels.iter().any(|label| label == "Run 'Tests in 'shop''"),
         "the test package has Run: {labels:?}"
     );
     assert!(
-        labels.iter().any(|label| label == "Debug 'Tests in shop'"),
+        labels
+            .iter()
+            .any(|label| label == "Debug 'Tests in 'shop''"),
         "the test package has Debug: {labels:?}"
     );
 
@@ -218,19 +220,19 @@ fn a_test_folder_runs_its_package_and_a_main_folder_has_no_test_rows(cx: &mut Te
     assert!(
         !labels
             .iter()
-            .any(|label| label.starts_with("Run 'Tests in")),
+            .any(|label| label.starts_with("Run 'Tests in '")),
         "a folder outside the test roots has no Run: {labels:?}"
     );
     assert!(
         !labels
             .iter()
-            .any(|label| label.starts_with("Debug 'Tests in")),
+            .any(|label| label.starts_with("Debug 'Tests in '")),
         "a folder outside the test roots has no Debug: {labels:?}"
     );
 
     select(cx, window, &test);
     open_menu(cx, window);
-    click_menu_row(cx, window, "Run 'Tests in shop'");
+    click_menu_row(cx, window, "Run 'Tests in 'shop''");
     wait_for_signal(cx, "the request of the package", |_| {
         !runs(&requests).is_empty()
     });
@@ -248,15 +250,11 @@ fn a_test_file_runs_and_debugs_its_class(cx: &mut TestAppContext) {
     select(cx, window, &test);
     let labels = menu_labels(cx);
     assert!(
-        labels
-            .iter()
-            .any(|label| label == "Run 'Tests in OwnerTest'"),
+        labels.iter().any(|label| label == "Run 'OwnerTest'"),
         "the test class has Run: {labels:?}"
     );
     assert!(
-        labels
-            .iter()
-            .any(|label| label == "Debug 'Tests in OwnerTest'"),
+        labels.iter().any(|label| label == "Debug 'OwnerTest'"),
         "the test class has Debug: {labels:?}"
     );
 }

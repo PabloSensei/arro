@@ -329,7 +329,11 @@ fn insert_mode_carets_and_simple_paste(cx: &mut TestAppContext) {
         .read_with(cx, |workspace, cx| workspace.editor_status(cx))
         .unwrap()
         .map(|status| status.insert);
-    assert_eq!(status.as_deref(), Some("Insert"));
+    assert_eq!(
+        status.as_deref(),
+        Some(""),
+        "the status bar names no mode while Insert inserts"
+    );
     type_text(cx, window, "Y");
     assert_eq!(
         view.read_with(cx, |view, _| view.text())

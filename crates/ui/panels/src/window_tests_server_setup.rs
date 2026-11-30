@@ -128,8 +128,12 @@ fn a_ready_line_has_nothing_to_explain(cx: &mut TestAppContext) {
         status(cx, window).as_deref() == Some("Fixture: ready")
     });
 
+    // A ready server is not named in the status bar, so there is no line to click.
     draw(cx, window);
-    click(cx, window, "st-language");
+    assert!(
+        !crate::window_tests_status_line::shown(cx, window, "st-language"),
+        "the status bar leaves a ready server out"
+    );
 
     let notification = window
         .read_with(cx, |workspace, _| workspace.last_notification())

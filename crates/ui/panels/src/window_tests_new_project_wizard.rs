@@ -169,6 +169,8 @@ fn the_hint_under_build_system_follows_the_chosen_tool(cx: &mut TestAppContext) 
     let first = hint(cx);
     assert!(first.contains("first build downloads"), "{first}");
 
+    click(cx, screen, "new-project-choice-build");
+    draw(cx, screen);
     click(cx, screen, "new-project-choice-build-gradle");
     draw(cx, screen);
     let second = hint(cx);

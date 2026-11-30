@@ -82,6 +82,18 @@ pub struct PreviewTab {
     pub set_layout: PreviewSetter,
 }
 
+/// A declaration around the caret. The path of the status bar names them after the file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CodeCrumb {
+    /// The name of the declaration.
+    pub label: String,
+    /// The icon of its kind, as the Structure window draws it.
+    pub icon: &'static str,
+    /// Where the name of the declaration starts, from zero.
+    pub line: usize,
+    pub column: usize,
+}
+
 /// What the status bar shows about the active tab.
 #[derive(Clone, Default)]
 pub struct EditorStatus {
@@ -98,9 +110,15 @@ pub struct EditorStatus {
     /// A `.editorconfig` file named the indentation.
     pub indent_editorconfig: bool,
     pub dirty: bool,
+    /// The file is gone from disk while the tab keeps its text.
+    pub deleted: bool,
+    /// `Overwrite` while the editor replaces the character under the caret; empty otherwise,
+    /// and then the status bar shows nothing.
     pub insert: String,
     /// The file has the read-only attribute on disk.
     pub read_only: bool,
+    /// The declarations around the caret, outermost first.
+    pub crumbs: Vec<CodeCrumb>,
 }
 
 /// An open editor as the workspace sees it.

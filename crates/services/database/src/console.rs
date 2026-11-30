@@ -355,6 +355,31 @@ fn statement_end(text: &str) -> usize {
     text.len()
 }
 
+/// Whether a statement changes the structure of the database: its first word is a statement
+/// of a schema change. Comments before it do not count, and `TRUNCATE` changes rows only.
+pub fn changes_structure(statement: &str) -> bool {
+    let word = first_word(statement).to_ascii_uppercase();
+    matches!(word.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME")
+}
+
+/// The first word of a statement after its blanks and comments.
+fn first_word(statement: &str) -> &str {
+    let mut rest = statement;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("--") {
+            rest = after.split_once('\n').map_or("", |(_, next)| next);
+        } else if let Some(after) = rest.strip_prefix("/*") {
+            rest = after.split_once("*/").map_or("", |(_, next)| next);
+        } else {
+            break;
+        }
+    }
+    rest.split(|c: char| !c.is_ascii_alphabetic())
+        .next()
+        .unwrap_or("")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +463,23 @@ mod tests {
             bind_parameters(text, &values),
             [Param::Integer(7), Param::Text("Ann".into())]
         );
+    }
+
+    #[test]
+    fn a_schema_change_is_told_apart_from_a_read_and_a_truncate() {
+        assert!(changes_structure("create table pets(id int)"));
+        assert!(changes_structure(
+            "  -- the new table
+/* more */ ALTER TABLE pets ADD x int"
+        ));
+        assert!(changes_structure("DROP TABLE pets"));
+        assert!(changes_structure("rename table a to b"));
+        assert!(!changes_structure("SELECT * FROM pets"));
+        assert!(!changes_structure(
+            "-- create later
+INSERT INTO pets VALUES (1)"
+        ));
+        assert!(!changes_structure("TRUNCATE TABLE pets"));
+        assert!(!changes_structure(""));
     }
 }

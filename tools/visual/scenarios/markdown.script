@@ -1,0 +1,9 @@
+# A Markdown file in its split of text and preview.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:README.md
+wait:1200
+shot:readme
+quit

@@ -4,23 +4,25 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use editor_view::EditorView;
 use lang_api::Severity;
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
-use vcs::{CommitOptions, CommitRequest, FileStatus, Hunk, PartialFile};
+use vcs::{CommitOptions, CommitRequest, FileStatus, Hunk, PartialFile, Stash};
 use workspace::{COMMIT_TOOL, FileIcons, Settings, Workspace};
 
 use crate::change_tree::{self, FOLDER_ICON, MODULE_ICON, NodeKind, TreeNode};
 use crate::changelists::{Changelists, Grouping};
-use crate::diff_view::DiffView;
+use crate::diff_view::{DiffColours, DiffView, read_diff_colours};
 use crate::git::{CommitOutcome, GitState, Kind, relative_of, short_commit};
 use crate::inspect::ActiveInspect;
 use crate::project_state::project_key;
 use crate::prompt::{Prompt, TextField};
-use crate::shelf::{Shelf, ShelfStore, UnshelveDialog};
+use crate::shelf::{Shelf, ShelfRow, ShelfStore, UnshelveDialog, created_label, shelf_rows};
+use crate::stash::{StashRow, stash_rows};
 
 const GROUP: &str = "left-panel";
 const ROW_MARGIN: f32 = SPACE_L;
@@ -43,7 +45,8 @@ actions!(
         ShowCommitOptions,
         Shelve,
         Unshelve,
-        ShowDiff
+        ShowDiff,
+        AddToVcs
     ]
 );
 
@@ -142,6 +145,7 @@ commit_keys![
         None
     ),
     ("ctrl-d", ShowDiff, Some("Diff.ShowDiff"), None),
+    ("ctrl-alt-a", AddToVcs, None, Some("cmd-alt-a")),
 ];
 
 /// F2 and Shift+F6 rename the selected shelf on the Shelf tab: the same keys and action.
@@ -160,6 +164,7 @@ pub enum Tab {
     #[default]
     Commit,
     Shelf,
+    Stash,
 }
 
 /// An open editor that may hold text the file on disk does not have yet.
@@ -268,43 +273,37 @@ struct ShelfPreview {
     base: String,
     current: String,
     hunks: Vec<vcs::Hunk>,
+    /// The syntax colours of both texts, read in the background after the diff.
+    colours: DiffColours,
 }
 
-/// One row of the tree of a shelf: a folder or one of its files.
-struct ShelfEntry {
-    depth: usize,
-    label: String,
-    file: Option<usize>,
+/// The preview of the Shelf tab or the one of the Stash tab.
+#[derive(Clone, Copy)]
+enum PreviewOf {
+    Shelf,
+    Stash,
 }
 
-/// The files of a shelf as a tree: folders first, then the files inside them.
-fn shelf_entries(files: &[String]) -> Vec<ShelfEntry> {
-    let mut paths: Vec<(usize, Vec<&str>)> = files
+/// The text and the colour of each piece of the lines of a preview, as the preview paints them.
+#[cfg(test)]
+fn preview_runs(preview: Option<&ShelfPreview>, cx: &App) -> Vec<(String, Hsla)> {
+    let Some(preview) = preview else {
+        return Vec::new();
+    };
+    let theme = *cx.global::<Theme>();
+    preview
+        .hunks
         .iter()
-        .enumerate()
-        .map(|(index, file)| (index, file.split('/').collect()))
-        .collect();
-    paths.sort_by(|a, b| a.1.cmp(&b.1));
-    let mut shown: HashSet<String> = HashSet::new();
-    let mut entries = Vec::new();
-    for (index, parts) in paths {
-        for depth in 1..parts.len() {
-            let folder = parts[..depth].join("/");
-            if shown.insert(folder) {
-                entries.push(ShelfEntry {
-                    depth: depth - 1,
-                    label: parts[depth - 1].to_string(),
-                    file: None,
-                });
-            }
-        }
-        entries.push(ShelfEntry {
-            depth: parts.len().saturating_sub(1),
-            label: parts.last().unwrap_or(&"").to_string(),
-            file: Some(index),
-        });
-    }
-    entries
+        .flat_map(|hunk| {
+            crate::diff_view::hunk_runs(
+                &preview.base,
+                &preview.current,
+                &preview.colours,
+                hunk,
+                &theme,
+            )
+        })
+        .collect()
 }
 
 /// How the ticks under a row add up.
@@ -539,6 +538,16 @@ fn untracked_paths(status: &vcs::Status) -> HashSet<String> {
         .collect()
 }
 
+/// The kind of a file of a stash, from the change git wrote for it.
+fn kind_of_change(change: vcs::Change) -> Kind {
+    match change {
+        vcs::Change::Added => Kind::Added,
+        vcs::Change::Deleted => Kind::Deleted,
+        vcs::Change::Conflicted => Kind::Conflicted,
+        _ => Kind::Modified,
+    }
+}
+
 pub struct CommitPanel {
     git: Entity<GitState>,
     workspace: WeakEntity<Workspace>,
@@ -562,8 +571,9 @@ pub struct CommitPanel {
     collapsed: HashSet<String>,
     scroll_files: ScrollHandle,
     scroll_shelves: ScrollHandle,
-    scroll_shelf_files: ScrollHandle,
     scroll_shelf_diff: ScrollHandle,
+    scroll_stashes: ScrollHandle,
+    scroll_stash_diff: ScrollHandle,
     /// The keys go to the list of files rather than to the message field.
     files_focused: bool,
     /// Alt+M: the next commit rewrites the last one.
@@ -582,10 +592,29 @@ pub struct CommitPanel {
     shelf_selected: Option<usize>,
     shelf_file: Option<usize>,
     shelf_preview: Option<ShelfPreview>,
+    /// The keys of the shelves and folders of the Shelf tree whose rows are closed.
+    shelf_collapsed: HashSet<String>,
+    /// Whether the files of the Shelf tree are grouped by their folders.
+    shelf_grouped: bool,
     /// The serial of the shelf list read in the background, so a late one is dropped.
     shelves_serial: u64,
     /// The serial of the preview read in the background, so a late one is dropped.
     preview_serial: u64,
+    /// The stashes of the repository, newest first.
+    stashes: Vec<Stash>,
+    /// The files of each stash with the kind of their change, in the order of [`Self::stashes`].
+    stash_files: Vec<Vec<(String, Kind)>>,
+    stash_selected: Option<usize>,
+    stash_file: Option<usize>,
+    stash_preview: Option<ShelfPreview>,
+    /// The keys of the stashes and folders of the Stash tree whose rows are closed.
+    stash_collapsed: HashSet<String>,
+    /// The serial of the stash list read in the background, so a late one is dropped.
+    stashes_serial: u64,
+    /// The serial of the stash preview read in the background.
+    stash_preview_serial: u64,
+    /// The revision of the git state the stash list was read at, so an action reloads it.
+    git_revision: u64,
     /// The commit whose analysis is running.
     analyzing: Option<PendingCommit>,
     analysis_observe: Option<Subscription>,
@@ -616,9 +645,18 @@ impl CommitPanel {
         let shelf_store = ShelfStore::new(&state_dir, &root);
         let window = window.window_handle();
         let panel = cx.new(|cx| {
+            let git_revision = git.read(cx).revision();
             let observe = cx.observe(&git, |this: &mut Self, git, cx| {
+                let revision = git.read(cx).revision();
                 let status = git.read(cx).status().clone();
                 this.status_changed(&status, cx);
+                if revision != this.git_revision {
+                    this.git_revision = revision;
+                    // Apply, Pop, Drop and Clear change only the stash list.
+                    if this.tab == Tab::Stash {
+                        this.reload_stashes(false, cx);
+                    }
+                }
                 cx.notify();
             });
             let observe_draft = cx.observe(&draft, |this: &mut Self, _, cx| {
@@ -652,8 +690,9 @@ impl CommitPanel {
                 collapsed: HashSet::new(),
                 scroll_files: ScrollHandle::new(),
                 scroll_shelves: ScrollHandle::new(),
-                scroll_shelf_files: ScrollHandle::new(),
                 scroll_shelf_diff: ScrollHandle::new(),
+                scroll_stashes: ScrollHandle::new(),
+                scroll_stash_diff: ScrollHandle::new(),
                 files_focused: false,
                 amend,
                 last_message,
@@ -667,8 +706,19 @@ impl CommitPanel {
                 shelf_selected: None,
                 shelf_file: None,
                 shelf_preview: None,
+                shelf_collapsed: HashSet::new(),
+                shelf_grouped: false,
                 shelves_serial: 0,
                 preview_serial: 0,
+                stashes: Vec::new(),
+                stash_files: Vec::new(),
+                stash_selected: None,
+                stash_file: None,
+                stash_preview: None,
+                stash_collapsed: HashSet::new(),
+                stashes_serial: 0,
+                stash_preview_serial: 0,
+                git_revision,
                 analyzing: None,
                 analysis_observe: None,
                 pending_commit: None,
@@ -779,6 +829,28 @@ impl CommitPanel {
     }
 
     #[cfg(test)]
+    pub fn stashes(&self) -> &[Stash] {
+        &self.stashes
+    }
+
+    /// The files of the stash at `index`, with the kind of their change, for tests.
+    #[cfg(test)]
+    pub fn stash_files(&self, index: usize) -> &[(String, Kind)] {
+        self.stash_files
+            .get(index)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// How many hunks the preview of the stash file shows, for tests.
+    #[cfg(test)]
+    pub fn stash_preview_hunks(&self) -> usize {
+        self.stash_preview
+            .as_ref()
+            .map_or(0, |preview| preview.hunks.len())
+    }
+
+    #[cfg(test)]
     pub fn signs_off(&self) -> bool {
         self.sign_off
     }
@@ -818,6 +890,18 @@ impl CommitPanel {
         self.shelf_preview
             .as_ref()
             .map_or(0, |preview| preview.hunks.len())
+    }
+
+    /// The text and the colour of each piece of the lines of the shelf preview, for tests.
+    #[cfg(test)]
+    pub fn shelf_preview_runs(&self, cx: &App) -> Vec<(String, Hsla)> {
+        preview_runs(self.shelf_preview.as_ref(), cx)
+    }
+
+    /// The text and the colour of each piece of the lines of the stash preview, for tests.
+    #[cfg(test)]
+    pub fn stash_preview_runs(&self, cx: &App) -> Vec<(String, Hsla)> {
+        preview_runs(self.stash_preview.as_ref(), cx)
     }
 
     pub fn set_message(&mut self, text: &str, cx: &mut Context<Self>) {
@@ -1092,6 +1176,8 @@ impl CommitPanel {
         self.selected_node = None;
         if tab == Tab::Shelf {
             self.reload_shelves(true, cx);
+        } else if tab == Tab::Stash {
+            self.reload_stashes(true, cx);
         }
         cx.notify();
     }
@@ -1144,8 +1230,10 @@ impl CommitPanel {
         cx.notify();
     }
 
-    fn select_shelf_file(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.shelf_file = Some(index);
+    /// Selects a file of a shelf and reads its diff. A file of another shelf selects that shelf.
+    fn select_shelf_file(&mut self, shelf: usize, file: usize, cx: &mut Context<Self>) {
+        self.shelf_selected = Some(shelf);
+        self.shelf_file = Some(file);
         self.refresh_shelf_preview(cx);
         cx.notify();
     }
@@ -1171,6 +1259,7 @@ impl CommitPanel {
             return;
         };
         let absolute = self.root.join(&file);
+        let path = absolute.clone();
         let patch = shelf.patch.clone();
         let job = cx.background_executor().spawn(async move {
             let relative = relative_of(repo.root(), &absolute);
@@ -1186,7 +1275,9 @@ impl CommitPanel {
                     base: diff.base,
                     current: diff.current,
                     hunks: diff.hunks,
+                    colours: DiffColours::default(),
                 });
+                this.colour_preview(PreviewOf::Shelf, serial, &path, cx);
                 cx.notify();
             })
             .ok();
@@ -1214,11 +1305,243 @@ impl CommitPanel {
         );
     }
 
+    /// Lists the stashes and their files on the background executor: every stash holds a
+    /// patch. The list replaces the stashes when it is read, and a list that a later one has
+    /// overtaken is dropped. With `select_first`, the first stash and its first file are
+    /// selected when nothing is selected, and the preview follows.
+    fn reload_stashes(&mut self, select_first: bool, cx: &mut Context<Self>) {
+        self.stashes_serial += 1;
+        let serial = self.stashes_serial;
+        let Some(repo) = self.git.read(cx).repo() else {
+            self.stashes.clear();
+            self.stash_files.clear();
+            return;
+        };
+        let job = cx.background_executor().spawn(async move {
+            let stashes = repo.stash_list()?;
+            let mut files = Vec::with_capacity(stashes.len());
+            for stash in &stashes {
+                let changes = repo.stash_changes(stash.index).unwrap_or_default();
+                files.push(
+                    changes
+                        .into_iter()
+                        .map(|change| (change.path, kind_of_change(change.change)))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            Ok::<_, std::io::Error>((stashes, files))
+        });
+        cx.spawn(async move |this, cx| {
+            let read = job.await;
+            this.update(cx, |this, cx| {
+                if serial != this.stashes_serial {
+                    return;
+                }
+                let (stashes, files) = read.unwrap_or_default();
+                this.stashes = stashes;
+                this.stash_files = files;
+                if this
+                    .stash_selected
+                    .is_some_and(|index| index >= this.stashes.len())
+                {
+                    this.stash_selected = None;
+                    this.stash_file = None;
+                    this.stash_preview = None;
+                }
+                if select_first {
+                    if this.stash_selected.is_none() && !this.stashes.is_empty() {
+                        this.stash_selected = Some(0);
+                        this.stash_file = this
+                            .stash_files
+                            .first()
+                            .and_then(|files| (!files.is_empty()).then_some(0));
+                    }
+                    this.refresh_stash_preview(cx);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn select_stash(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.stash_selected = Some(index);
+        self.stash_file = self
+            .stash_files
+            .get(index)
+            .and_then(|files| (!files.is_empty()).then_some(0));
+        self.refresh_stash_preview(cx);
+        cx.notify();
+    }
+
+    /// Selects a file of a stash and reads its diff. A file of another stash selects that stash.
+    fn select_stash_file(&mut self, stash: usize, file: usize, cx: &mut Context<Self>) {
+        self.stash_selected = Some(stash);
+        self.stash_file = Some(file);
+        self.refresh_stash_preview(cx);
+        cx.notify();
+    }
+
+    /// Reads the diff of the selected stash file in the background for the preview.
+    fn refresh_stash_preview(&mut self, cx: &mut Context<Self>) {
+        self.stash_preview_serial += 1;
+        let serial = self.stash_preview_serial;
+        let (Some(stash_index), Some(file_index)) = (self.stash_selected, self.stash_file) else {
+            self.stash_preview = None;
+            return;
+        };
+        let Some(stash) = self.stashes.get(stash_index).cloned() else {
+            self.stash_preview = None;
+            return;
+        };
+        let Some(file) = self
+            .stash_files
+            .get(stash_index)
+            .and_then(|files| files.get(file_index))
+            .map(|(path, _)| path.clone())
+        else {
+            self.stash_preview = None;
+            return;
+        };
+        let Some(repo) = self.git.read(cx).repo() else {
+            self.stash_preview = None;
+            return;
+        };
+        let path = self.root.join(&file);
+        let job = cx.background_executor().spawn(async move {
+            let Ok(mut blobs) = repo.blobs() else {
+                return None;
+            };
+            repo.stash_file_diff(&mut blobs, stash.index, &file).ok()
+        });
+        cx.spawn(async move |this, cx| {
+            let diff = job.await;
+            this.update(cx, |this, cx| {
+                if serial != this.stash_preview_serial {
+                    return;
+                }
+                this.stash_preview = diff.map(|diff| ShelfPreview {
+                    base: diff.base,
+                    current: diff.current,
+                    hunks: diff.hunks,
+                    colours: DiffColours::default(),
+                });
+                this.colour_preview(PreviewOf::Stash, serial, &path, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the syntax colours of both texts of the preview in the background, once for its
+    /// file. They reach the preview when they are read, and only while the serial the preview was
+    /// read with is still the current one: a file selected since keeps its own colours.
+    fn colour_preview(&self, which: PreviewOf, serial: u64, path: &Path, cx: &mut Context<Self>) {
+        let preview = match which {
+            PreviewOf::Shelf => self.shelf_preview.as_ref(),
+            PreviewOf::Stash => self.stash_preview.as_ref(),
+        };
+        let Some(preview) = preview.filter(|preview| !preview.hunks.is_empty()) else {
+            return;
+        };
+        let Some(task) = read_diff_colours(path, &preview.base, &preview.current, cx) else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let colours = task.await;
+            this.update(cx, |this, cx| {
+                let (current, slot) = match which {
+                    PreviewOf::Shelf => (this.preview_serial, &mut this.shelf_preview),
+                    PreviewOf::Stash => (this.stash_preview_serial, &mut this.stash_preview),
+                };
+                if let Some(preview) = slot.as_mut().filter(|_| current == serial) {
+                    preview.colours = colours;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Apply or Pop of the selected stash: git puts its changes back, and a Pop drops the
+    /// entry once they are applied.
+    fn apply_selected_stash(&mut self, pop: bool, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .stash_selected
+            .or((self.stashes.len() == 1).then_some(0))
+        else {
+            self.git.update(cx, |git, cx| {
+                git.report("Unstash", "Choose a stash first".to_string(), cx)
+            });
+            return;
+        };
+        self.git
+            .update(cx, |git, cx| git.apply_stash(index, pop, cx));
+    }
+
+    fn ask_drop_stash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(index) = self.stash_selected else {
+            self.git.update(cx, |git, cx| {
+                git.report("Drop Stash", "Choose a stash first".to_string(), cx)
+            });
+            return;
+        };
+        let me = cx.weak_entity();
+        let question = format!("Drop stash@{{{index}}}?");
+        self.workspace
+            .update(cx, |workspace, cx| {
+                Prompt::ask(
+                    "Drop Stash",
+                    &question,
+                    move |cx| {
+                        me.update(cx, |this, cx| {
+                            this.git.update(cx, |git, cx| git.drop_stash(index, cx))
+                        })
+                        .ok();
+                    },
+                    workspace,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    }
+
+    fn ask_clear_stashes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stashes.is_empty() {
+            return;
+        }
+        let me = cx.weak_entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                Prompt::ask(
+                    "Clear Stashes",
+                    "Drop every stash of the repository?",
+                    move |cx| {
+                        me.update(cx, |this, cx| {
+                            this.git.update(cx, |git, cx| git.clear_stashes(cx))
+                        })
+                        .ok();
+                    },
+                    workspace,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    }
+
     fn show_diff(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tab == Tab::Shelf {
             if let Some(index) = self.shelf_file {
                 self.open_shelf_diff(index, window, cx);
             }
+            return;
+        }
+        if self.tab == Tab::Stash {
             return;
         }
         if let Some(index) = self.selected {
@@ -1576,6 +1899,12 @@ impl CommitPanel {
 
     pub(crate) fn shelve(&mut self, cx: &mut Context<Self>) {
         let paths = self.checked_paths(cx);
+        self.shelve_paths(paths, cx);
+    }
+
+    /// Shelves `paths`, which the button takes from the ticks and the context menu of a
+    /// file from the selection.
+    fn shelve_paths(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
         if paths.is_empty() {
             self.git.update(cx, |git, cx| {
                 git.report("Shelve", "Tick at least one file".to_string(), cx)
@@ -2204,8 +2533,293 @@ impl CommitPanel {
             .ok();
     }
 
+    /// Opens the file of the selected row, as a double click does.
+    fn open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected {
+            self.open_file(index, window, cx);
+        }
+    }
+
+    /// The context menu of a file of the tree: open it, show its diff, roll it back or
+    /// shelve the selected changes.
+    fn show_file_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.files_focused = true;
+        self.selected = Some(index);
+        self.selected_node = None;
+        let me = cx.weak_entity();
+        let untracked = self
+            .git
+            .read(cx)
+            .status()
+            .files
+            .get(index)
+            .is_some_and(|file| Kind::of(file) == Kind::Untracked);
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Open", move |window, cx| {
+                    me.update(cx, |this, cx| this.open_selected(window, cx))
+                        .ok();
+                })
+                .icon("fileTypes/text"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Show Diff", move |window, cx| {
+                    me.update(cx, |this, cx| this.show_diff(window, cx)).ok();
+                })
+                .icon("general/diff")
+                .shortcut("Ctrl+D")
+                .keys("ctrl-d"),
+            );
+        }
+        if untracked {
+            let me = me.clone();
+            let path = self
+                .git
+                .read(cx)
+                .status()
+                .files
+                .get(index)
+                .map(|file| file.path.clone())
+                .unwrap_or_default();
+            entries.push(
+                MenuEntry::new("Add to VCS", move |_, cx| {
+                    me.update(cx, |this, cx| this.add_paths_to_vcs(vec![path.clone()], cx))
+                        .ok();
+                })
+                .icon("general/vcs")
+                .shortcut("Ctrl+Alt+A")
+                .keys("ctrl-alt-a"),
+            );
+        }
+        entries.push(MenuEntry::separator());
+        if untracked {
+            let me = me.clone();
+            let path = self
+                .git
+                .read(cx)
+                .status()
+                .files
+                .get(index)
+                .map(|file| file.path.clone())
+                .unwrap_or_default();
+            entries.push(
+                MenuEntry::new("Delete...", move |window, cx| {
+                    me.update(cx, |this, cx| {
+                        this.ask_delete_paths(vec![path.clone()], window, cx)
+                    })
+                    .ok();
+                })
+                .icon("general/trash"),
+            );
+        } else {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Rollback...", move |window, cx| {
+                    me.update(cx, |this, cx| this.revert_selected(window, cx))
+                        .ok();
+                })
+                .icon("general/trash")
+                .shortcut("Ctrl+Alt+Z")
+                .keys("ctrl-alt-z"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Shelve Changes...", move |_, cx| {
+                    me.update(cx, |this, cx| {
+                        let paths = this.target_paths(cx);
+                        this.shelve_paths(paths, cx);
+                    })
+                    .ok();
+                })
+                .icon("general/vcs"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// The menu of a heading or a folder: Add to VCS and Delete of its unversioned files, and
+    /// Rollback of the tracked ones.
+    fn show_node_menu(
+        &mut self,
+        key: String,
+        indices: Vec<usize>,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.files_focused = true;
+        self.selected = None;
+        self.selected_node = Some(key);
+        let untracked: Vec<String> = self
+            .paths_of(&indices, cx)
+            .into_iter()
+            .filter(|path| self.untracked.contains(path))
+            .collect();
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        if !untracked.is_empty() {
+            let paths = untracked.clone();
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Add to VCS", move |_, cx| {
+                    me.update(cx, |this, cx| this.add_paths_to_vcs(paths.clone(), cx))
+                        .ok();
+                })
+                .icon("general/vcs")
+                .shortcut("Ctrl+Alt+A")
+                .keys("ctrl-alt-a"),
+            );
+        }
+        let tracked = indices.len() > untracked.len();
+        if tracked {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Rollback...", move |window, cx| {
+                    me.update(cx, |this, cx| this.revert_selected(window, cx))
+                        .ok();
+                })
+                .icon("general/trash")
+                .shortcut("Ctrl+Alt+Z")
+                .keys("ctrl-alt-z"),
+            );
+        }
+        if !untracked.is_empty() {
+            let me = cx.weak_entity();
+            entries.push(
+                MenuEntry::new("Delete...", move |window, cx| {
+                    me.update(cx, |this, cx| {
+                        this.ask_delete_paths(untracked.clone(), window, cx)
+                    })
+                    .ok();
+                })
+                .icon("general/trash"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Ctrl+Alt+A: `git add` of the unversioned files of the selection or the ticks.
+    fn add_selected_to_vcs(&mut self, cx: &mut Context<Self>) {
+        let paths = self.target_paths(cx);
+        let untracked: Vec<String> = paths
+            .into_iter()
+            .filter(|path| self.untracked.contains(path))
+            .collect();
+        self.add_paths_to_vcs(untracked, cx);
+    }
+
+    fn add_paths_to_vcs(&mut self, paths: Vec<String>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            self.git.update(cx, |git, cx| {
+                git.report(
+                    "Add to VCS",
+                    "Choose an unversioned file first".to_string(),
+                    cx,
+                )
+            });
+            return;
+        }
+        let absolute: Vec<PathBuf> = paths.iter().map(|path| self.root.join(path)).collect();
+        self.git.update(cx, |git, cx| git.add_to_vcs(absolute, cx));
+    }
+
+    /// The question before the files of the selection leave the disk for good.
+    fn ask_delete_paths(
+        &mut self,
+        paths: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let absolute: Vec<PathBuf> = paths.iter().map(|path| self.root.join(path)).collect();
+        let question = if absolute.len() == 1 {
+            format!("Delete {}?", paths[0])
+        } else {
+            format!("Delete {} files?", absolute.len())
+        };
+        let git = self.git.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                Prompt::ask(
+                    "Delete Files",
+                    &question,
+                    move |cx| {
+                        for path in &absolute {
+                            crate::history::snapshot_file(
+                                path,
+                                local_history::Cause::BeforeDelete,
+                                cx,
+                            );
+                            if let Err(error) = crate::tree_ops::delete_on_disk(path) {
+                                git.update(cx, |git, cx| {
+                                    git.report("Delete", format!("{}: {error}", path.display()), cx)
+                                });
+                            }
+                        }
+                        git.update(cx, |git, cx| git.refresh(cx));
+                    },
+                    workspace,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+        cx.notify();
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &event.keystroke;
+        if self.tab == Tab::Stash {
+            match key.key.as_str() {
+                "up" => {
+                    self.stash_selected = Some(
+                        self.stash_selected
+                            .map_or(0, |index| index.saturating_sub(1)),
+                    );
+                    self.stash_file = None;
+                    self.refresh_stash_preview(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "down" => {
+                    let count = self.stashes.len().saturating_sub(1);
+                    self.stash_selected = Some(
+                        self.stash_selected
+                            .map_or(0, |index| (index + 1).min(count)),
+                    );
+                    self.stash_file = None;
+                    self.refresh_stash_preview(cx);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                "enter" | "f4" => {
+                    self.apply_selected_stash(false, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.tab == Tab::Shelf {
             match key.key.as_str() {
                 "up" => {
@@ -2214,6 +2828,7 @@ impl CommitPanel {
                             .map_or(0, |index| index.saturating_sub(1)),
                     );
                     self.shelf_file = None;
+                    self.refresh_shelf_preview(cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -2225,6 +2840,7 @@ impl CommitPanel {
                             .map_or(0, |index| (index + 1).min(count)),
                     );
                     self.shelf_file = None;
+                    self.refresh_shelf_preview(cx);
                     cx.stop_propagation();
                     cx.notify();
                     return;
@@ -2528,6 +3144,8 @@ impl CommitPanel {
         let indent = node.depth as f32 * change_tree::INDENT;
         let key = node.key.clone();
         let indices = node.files.clone();
+        let menu_key = node.key.clone();
+        let menu_files = node.files.clone();
         let tick_element = tick_box(tick, partial_selector, theme)
             .id(("commit-tick", position))
             .debug_selector(move || tick_selector.clone());
@@ -2620,17 +3238,30 @@ impl CommitPanel {
                     }
                     cx.notify();
                 });
-                let open_menu =
-                    cx.listener(move |this, _, window, cx| this.open_file(index, window, cx));
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_file_menu(index, event.position, cx)
+                });
                 base.on_click(open_diff)
                     .on_mouse_down(MouseButton::Right, open_menu)
             }
-            None => base.on_click(cx.listener(move |this, _, _, cx| {
-                this.files_focused = true;
-                this.selected = None;
-                this.selected_node = Some(key.clone());
-                this.toggle_row(&key, cx);
-            })),
+            None => base
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.files_focused = true;
+                    this.selected = None;
+                    this.selected_node = Some(key.clone());
+                    this.toggle_row(&key, cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.show_node_menu(
+                            menu_key.clone(),
+                            menu_files.clone(),
+                            event.position,
+                            cx,
+                        )
+                    }),
+                ),
         };
         let wrapper = div().w_full().px(px(ROW_MARGIN)).child(row);
         match node.file {
@@ -2947,13 +3578,53 @@ impl CommitPanel {
         }
     }
 
+    /// The body of the Commit window in a project outside any repository: what the window is
+    /// for, and the link that makes a repository, which runs VCS > Create Git Repository....
+    fn no_repository_body(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .gap(px(SPACE_S))
+            .p(px(SPACE_M))
+            .child(
+                div()
+                    .text_color(theme.text_secondary)
+                    .child("Version control integration is not enabled"),
+            )
+            .child(
+                div()
+                    .id("commit-create-repository")
+                    .debug_selector(|| "commit-create-repository".to_owned())
+                    .text_color(theme.link)
+                    .underline()
+                    .cursor_pointer()
+                    .child("Create Git Repository...")
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.create_repository(window, cx)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// The link of the empty Commit window: the command of VCS > Create Git Repository....
+    fn create_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.run_command("git.init", window, cx);
+            })
+            .ok();
+    }
+
     fn tab_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let tab = |id: &'static str, label: &'static str, active: bool, cx: &mut Context<Self>| {
-            let target = if id == "commit-tab" {
-                Tab::Commit
-            } else {
-                Tab::Shelf
-            };
+        let tab = |id: &'static str,
+                   label: &'static str,
+                   target: Tab,
+                   active: bool,
+                   cx: &mut Context<Self>| {
             div()
                 .id(id)
                 .debug_selector(move || id.to_string())
@@ -2980,12 +3651,33 @@ impl CommitPanel {
             .items_center()
             .gap(px(SPACE_XS))
             .flex_none()
-            .child(tab("commit-tab", "Commit", self.tab == Tab::Commit, cx))
-            .child(tab("shelf-tab", "Shelf", self.tab == Tab::Shelf, cx))
+            .child(tab(
+                "commit-tab",
+                "Commit",
+                Tab::Commit,
+                self.tab == Tab::Commit,
+                cx,
+            ))
+            .child(tab(
+                "shelf-tab",
+                "Shelf",
+                Tab::Shelf,
+                self.tab == Tab::Shelf,
+                cx,
+            ))
+            .child(tab(
+                "stash-tab",
+                "Stash",
+                Tab::Stash,
+                self.tab == Tab::Stash,
+                cx,
+            ))
     }
 
     fn changelist_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let label = format!("{}  ▾", self.lists.active);
+        let summary = self.summary(cx);
+        let tip = summary.clone();
         div()
             .id("changelist-active")
             .debug_selector(|| "changelist-active".to_owned())
@@ -3005,38 +3697,344 @@ impl CommitPanel {
                 this.show_changelist_menu(window.mouse_position(), cx)
             }))
             .child(label)
-    }
-
-    fn shelf_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let shelf = &self.shelves[index];
-        let selected = self.shelf_selected == Some(index);
-        let name = shelf.name.clone();
-        let files = shelf.files.len();
-        div()
-            .id(("shelf-row", index))
-            .debug_selector(move || format!("shelf-row-{index}"))
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .flex_none()
-            .h(px(ROW_HEIGHT))
-            .mx(px(ROW_MARGIN))
-            .px(px(ROW_PADDING_X))
-            .rounded(px(ROW_RADIUS))
-            .when(selected, |this| this.bg(theme.selection_inactive))
-            .when(!selected, |this| {
-                let hover = theme.selection_hover;
-                this.hover(move |style| style.bg(hover))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| this.select_shelf(index, cx)))
-            .child(div().flex_1().min_w_0().truncate().child(name))
             .child(
                 div()
-                    .text_color(theme.text_secondary)
-                    .child(format!("{files} file(s)")),
+                    .id("commit-summary")
+                    .debug_selector(|| "commit-summary".to_owned())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .ml(px(SPACE_M))
+                    .truncate()
+                    .tooltip(move |_, cx| tooltip(tip.clone(), None, cx))
+                    .child(summary),
             )
     }
 
+    /// The icons above the Shelf tree: Unshelve, Delete, Show Diff, Group By Directory, Expand
+    /// All and Collapse All. Unshelve, Delete and Show Diff act as their menus do.
+    fn shelf_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let grouped = self.shelf_grouped;
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_S))
+            .flex_none()
+            .px(px(ROW_MARGIN))
+            .pt(px(SPACE_S))
+            .child(
+                tree_button(
+                    "shelf-unshelve",
+                    "general/download",
+                    "Unshelve",
+                    Some("Ctrl+Shift+U".into()),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.ask_unshelve(window, cx))),
+            )
+            .child(
+                tree_button("shelf-delete", "general/delete", "Delete", None, theme)
+                    .on_click(cx.listener(|this, _, window, cx| this.delete_shelf(window, cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-show-diff",
+                    "general/diff",
+                    "Show Diff",
+                    Some("Ctrl+D".into()),
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.show_diff(window, cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-group",
+                    "nodes/folder",
+                    "Group By Directory",
+                    None,
+                    theme,
+                )
+                .when(grouped, |this| this.bg(theme.selection_inactive))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.shelf_grouped = !this.shelf_grouped;
+                    cx.notify();
+                })),
+            )
+            .child(
+                tree_button(
+                    "shelf-expand",
+                    "general/expandAll",
+                    "Expand All",
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.expand_all_shelves(cx))),
+            )
+            .child(
+                tree_button(
+                    "shelf-collapse",
+                    "general/collapseAll",
+                    "Collapse All",
+                    None,
+                    theme,
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.collapse_all_shelves(cx))),
+            )
+    }
+
+    /// Opens every shelf and folder of the Shelf tree.
+    fn expand_all_shelves(&mut self, cx: &mut Context<Self>) {
+        self.shelf_collapsed.clear();
+        cx.notify();
+    }
+
+    /// Closes every shelf and folder of the Shelf tree.
+    fn collapse_all_shelves(&mut self, cx: &mut Context<Self>) {
+        self.shelf_collapsed = shelf_rows(&self.shelves, &HashSet::new(), true)
+            .into_iter()
+            .filter(|row| row.node.file.is_none())
+            .map(|row| row.node.key)
+            .collect();
+        cx.notify();
+    }
+
+    /// Opens a closed shelf or folder of the Shelf tree, or closes an open one.
+    fn toggle_shelf_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.shelf_collapsed.remove(key) {
+            self.shelf_collapsed.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// One row of the Shelf tree. A shelf is a heading with its icon, its name and its creation
+    /// time. A folder has its arrow and its icon. A file has its icon, its name in the colour of
+    /// its change and, when the files are not grouped, its folder in grey.
+    fn shelf_tree_row(
+        &self,
+        position: usize,
+        row: &ShelfRow,
+        icons: &FileIcons,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let node = &row.node;
+        let shelf_index = row.shelf;
+        let shelf = &self.shelves[shelf_index];
+        let file = node.file;
+        // A shelf or a file can be selected; a folder is only opened and closed.
+        let selected = node.kind != NodeKind::Folder
+            && self.shelf_selected == Some(shelf_index)
+            && match file {
+                Some(index) => self.shelf_file == Some(index),
+                None => self.shelf_file.is_none(),
+            };
+        let hover = theme.selection_hover;
+        let indent = node.depth as f32 * change_tree::INDENT;
+        let selector = match node.kind {
+            NodeKind::Folder => format!("shelf-folder-{shelf_index}-{}", node.path),
+            NodeKind::File => format!("shelf-file-{shelf_index}-{}", file.unwrap_or_default()),
+            _ => format!("shelf-row-{shelf_index}"),
+        };
+        let arrow_selector = format!("{selector}-arrow");
+        let icon_selector = format!("{selector}-icon");
+        let name_selector = format!("{selector}-name");
+        let date_selector = format!("{selector}-date");
+        let path_selector = format!("{selector}-path");
+
+        let arrow = match node.kind {
+            NodeKind::File => div().size(px(16.)).flex_none().into_any_element(),
+            _ => {
+                let key = node.key.clone();
+                let (label, arrow_icon): (SharedString, &'static str) = if node.open {
+                    ("Collapse".into(), "general/chevronDown")
+                } else {
+                    ("Expand".into(), "general/chevronRight")
+                };
+                div()
+                    .id(("shelf-arrow", position))
+                    .debug_selector(move || arrow_selector.clone())
+                    .size(px(16.))
+                    .flex_none()
+                    .tooltip(move |_, cx| tooltip(label.clone(), None, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The arrow opens or closes the row; the row itself only selects it.
+                        cx.stop_propagation();
+                        this.toggle_shelf_node(&key, cx);
+                    }))
+                    .child(icon(arrow_icon, theme))
+                    .into_any_element()
+            }
+        };
+        let (icon_name, name_color) = match (node.kind, file) {
+            (NodeKind::Folder, _) => (Some(FOLDER_ICON), theme.text),
+            (NodeKind::File, Some(_)) => (
+                Some(icons.icon_for(Path::new(&node.path))),
+                shelf
+                    .kinds
+                    .get(&node.path)
+                    .copied()
+                    .unwrap_or(Kind::Modified)
+                    .color(theme),
+            ),
+            _ => (Some("general/stash"), theme.text),
+        };
+        let date = match node.kind {
+            NodeKind::Group => shelf_created_text(shelf),
+            _ => None,
+        };
+        // Grouped files sit under their folder rows; flat files show their folder in grey.
+        let folder = match node.kind {
+            NodeKind::File if !self.shelf_grouped => node
+                .path
+                .rsplit_once('/')
+                .map(|(folder, _)| folder.to_owned()),
+            _ => None,
+        };
+        let heading = node.kind == NodeKind::Group;
+        let base = div()
+            .id(("shelf-tree-row", position))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(indent + ROW_PADDING_X))
+            .pr(px(ROW_PADDING_X))
+            .rounded(px(ROW_RADIUS))
+            .when(selected, |this| this.bg(theme.selection_inactive))
+            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+            .child(arrow)
+            .children(icon_name.map(|name| {
+                div()
+                    .flex_none()
+                    .ml(px(SPACE_S))
+                    .debug_selector(move || icon_selector.clone())
+                    .child(icon(name, theme))
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .when(icon_name.is_some(), |this| this.ml(px(TREE_ICON_GAP)))
+                    .debug_selector(move || name_selector.clone())
+                    .text_color(name_color)
+                    .when(heading, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(node.label.clone()),
+            )
+            .children(date.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || date_selector.clone())
+                    .child(text)
+            }))
+            .children(folder.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || path_selector.clone())
+                    .child(text)
+            }));
+        let base = match (node.kind, file) {
+            (NodeKind::File, Some(index)) => {
+                let open_diff = cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.select_shelf_file(shelf_index, index, cx);
+                    if event.click_count() >= 2 {
+                        this.open_shelf_diff(index, window, cx);
+                    }
+                });
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_shelf_file_menu(shelf_index, index, event.position, cx)
+                });
+                base.on_click(open_diff)
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+            (NodeKind::Folder, _) => {
+                let key = node.key.clone();
+                base.on_click(cx.listener(move |this, _, _, cx| this.toggle_shelf_node(&key, cx)))
+            }
+            _ => {
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_shelf_menu(shelf_index, event.position, cx)
+                });
+                base.on_click(cx.listener(move |this, _, _, cx| this.select_shelf(shelf_index, cx)))
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+        };
+        div()
+            .id(("shelf-row-wrap", position))
+            .w_full()
+            .px(px(ROW_MARGIN))
+            .child(base)
+            .into_any_element()
+    }
+
+    /// The diff of the selected file of the shelf, under the tree. With no file selected the
+    /// pane says how to select one.
+    fn shelf_preview_pane(
+        &self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut lines: Vec<AnyElement> = Vec::new();
+        match (self.shelf_file, &self.shelf_preview) {
+            (None, _) => lines.push(
+                div()
+                    .debug_selector(|| "shelf-hint".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("Select a file to see its changes")
+                    .into_any_element(),
+            ),
+            // The diff of the file is read in the background, so the pane waits for it.
+            (Some(_), None) => {}
+            (Some(_), Some(preview)) if preview.hunks.is_empty() => lines.push(
+                div()
+                    .debug_selector(|| "shelf-no-changes".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("No changes")
+                    .into_any_element(),
+            ),
+            (Some(_), Some(preview)) => {
+                for hunk in &preview.hunks {
+                    let rows = crate::diff_view::code_hunk_lines(
+                        &preview.base,
+                        &preview.current,
+                        &preview.colours,
+                        hunk,
+                        theme,
+                    );
+                    lines.push(rows.into_any_element());
+                }
+            }
+        }
+        scrollable(
+            "shelf-diff",
+            &self.scroll_shelf_diff,
+            div()
+                .id("shelf-diff")
+                .debug_selector(|| "shelf-diff".to_owned())
+                .flex()
+                .flex_col()
+                .px(px(SPACE_M))
+                .pt(px(SPACE_S))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_shelf_diff)
+                .children(lines),
+            theme,
+            window,
+            cx,
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    /// The Shelf tab: the icons, the tree of the shelves and their files, and the diff of the
+    /// selected file under the tree, which share the height of the tab.
     fn shelf_body(
         &mut self,
         theme: &Theme,
@@ -3044,102 +4042,25 @@ impl CommitPanel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.shelves.is_empty() {
-            return div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .text_color(theme.text_secondary)
-                .child("No shelves")
-                .into_any_element();
+            return shelf_empty(theme).into_any_element();
         }
-        let rows: Vec<AnyElement> = (0..self.shelves.len())
-            .map(|index| self.shelf_row(index, theme, cx).into_any_element())
+        let icons = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.icons().clone())
+            .unwrap_or_default();
+        let rows = shelf_rows(&self.shelves, &self.shelf_collapsed, self.shelf_grouped);
+        let elements: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| self.shelf_tree_row(position, row, &icons, theme, cx))
             .collect();
-        let selected = self
-            .shelf_selected
-            .and_then(|index| self.shelves.get(index));
-        let mut files: Vec<AnyElement> = Vec::new();
-        let mut diff: Vec<AnyElement> = Vec::new();
-        if let Some(shelf) = selected {
-            let names = shelf.files.clone();
-            for (row, entry) in shelf_entries(&names).into_iter().enumerate() {
-                match entry.file {
-                    Some(index) => {
-                        let chosen = self.shelf_file == Some(index);
-                        let name = entry.label.clone();
-                        let indent = ROW_PADDING_X + entry.depth as f32 * SPACE_L;
-                        files.push(
-                            div()
-                                .id(("shelf-file", index))
-                                .debug_selector(move || format!("shelf-file-{index}"))
-                                .flex()
-                                .items_center()
-                                .flex_none()
-                                .h(px(ROW_HEIGHT))
-                                .mx(px(ROW_MARGIN))
-                                .pl(px(indent))
-                                .pr(px(ROW_PADDING_X))
-                                .rounded(px(ROW_RADIUS))
-                                .when(chosen, |this| this.bg(theme.selection_inactive))
-                                .hover({
-                                    let hover = theme.selection_hover;
-                                    move |style| style.bg(hover)
-                                })
-                                .on_click(cx.listener(
-                                    move |this, event: &ClickEvent, window, cx| {
-                                        this.select_shelf_file(index, cx);
-                                        if event.click_count() >= 2 {
-                                            this.open_shelf_diff(index, window, cx);
-                                        }
-                                    },
-                                ))
-                                .child(name)
-                                .into_any_element(),
-                        );
-                    }
-                    None => {
-                        let name = entry.label.clone();
-                        let indent = ROW_PADDING_X + entry.depth as f32 * SPACE_L;
-                        files.push(
-                            div()
-                                .id(("shelf-folder", row))
-                                .debug_selector(move || format!("shelf-folder-{row}"))
-                                .flex()
-                                .items_center()
-                                .flex_none()
-                                .h(px(ROW_HEIGHT))
-                                .mx(px(ROW_MARGIN))
-                                .pl(px(indent))
-                                .pr(px(ROW_PADDING_X))
-                                .text_color(theme.text_secondary)
-                                .child(name)
-                                .into_any_element(),
-                        );
-                    }
-                }
-            }
-            if let Some(preview) = &self.shelf_preview {
-                for hunk in &preview.hunks {
-                    let rows =
-                        crate::diff_view::hunk_lines(&preview.base, &preview.current, hunk, theme);
-                    diff.push(rows.into_any_element());
-                }
-            }
-            if diff.is_empty() {
-                diff.push(
-                    div()
-                        .text_color(theme.text_secondary)
-                        .child("No changes")
-                        .into_any_element(),
-                );
-            }
-        }
+        let preview = self.shelf_preview_pane(theme, window, cx);
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(self.shelf_toolbar(theme, cx))
             .child(
                 scrollable(
                     "shelf-list",
@@ -3148,121 +4069,567 @@ impl CommitPanel {
                         .id("shelf-list")
                         .flex()
                         .flex_col()
-                        .max_h(px(220.))
                         .pt(px(SPACE_S))
                         .overflow_y_scroll()
                         .track_scroll(&self.scroll_shelves)
-                        .children(rows),
+                        .children(elements),
                     theme,
                     window,
                     cx,
                 )
-                .flex_none(),
+                .flex_1()
+                .min_h_0(),
             )
-            .when(selected.is_some(), |this| {
-                this.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .flex_none()
-                        .px(px(ROW_MARGIN))
-                        .h(px(24.))
-                        .text_color(theme.text_secondary)
-                        .child("Files")
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .id("shelf-unshelve")
-                                        .debug_selector(|| "shelf-unshelve".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Unshelve...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.ask_unshelve(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("shelf-rename")
-                                        .debug_selector(|| "shelf-rename".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Rename...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.ask_rename_shelf(window, cx)
-                                        })),
-                                )
-                                .child(
-                                    div()
-                                        .id("shelf-delete")
-                                        .debug_selector(|| "shelf-delete".to_owned())
-                                        .px(px(SPACE_M))
-                                        .rounded(px(CONTROL_RADIUS))
-                                        .hover({
-                                            let hover = theme.hover;
-                                            move |style| style.bg(hover)
-                                        })
-                                        .child("Delete...")
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.delete_shelf(window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    scrollable(
-                        "shelf-files",
-                        &self.scroll_shelf_files,
-                        div()
-                            .id("shelf-files")
-                            .flex()
-                            .flex_col()
-                            .max_h(px(160.))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_shelf_files)
-                            .children(files),
-                        theme,
-                        window,
-                        cx,
-                    )
-                    .flex_none(),
-                )
-                .child(
-                    scrollable(
-                        "shelf-diff",
-                        &self.scroll_shelf_diff,
-                        div()
-                            .id("shelf-diff")
-                            .debug_selector(|| "shelf-diff".to_owned())
-                            .flex()
-                            .flex_col()
-                            .px(px(SPACE_M))
-                            .pt(px(SPACE_S))
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll_shelf_diff)
-                            .children(diff),
-                        theme,
-                        window,
-                        cx,
-                    )
-                    .flex_1()
-                    .min_h_0(),
-                )
-            })
+            .child(div().h(px(1.)).flex_none().bg(theme.popup_border))
+            .child(preview)
             .into_any_element()
     }
+
+    /// The icons above the Stash tree: Apply, Pop, Drop, Clear.
+    fn stash_toolbar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_S))
+            .flex_none()
+            .px(px(ROW_MARGIN))
+            .pt(px(SPACE_S))
+            .child(
+                tree_button("stash-apply", "general/download", "Apply", None, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_selected_stash(false, cx))),
+            )
+            .child(
+                tree_button("stash-pop", "general/arrowUp", "Pop", None, theme)
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_selected_stash(true, cx))),
+            )
+            .child(
+                tree_button("stash-drop", "general/delete", "Drop", None, theme)
+                    .on_click(cx.listener(|this, _, window, cx| this.ask_drop_stash(window, cx))),
+            )
+            .child(
+                tree_button("stash-clear", "general/clear", "Clear", None, theme).on_click(
+                    cx.listener(|this, _, window, cx| this.ask_clear_stashes(window, cx)),
+                ),
+            )
+    }
+
+    /// Opens a closed stash or folder of the Stash tree, or closes an open one.
+    fn toggle_stash_node(&mut self, key: &str, cx: &mut Context<Self>) {
+        if !self.stash_collapsed.remove(key) {
+            self.stash_collapsed.insert(key.to_owned());
+        }
+        cx.notify();
+    }
+
+    /// One row of the Stash tree. A stash is a heading with its message, the branch it was
+    /// made on and the date. A folder has its arrow and its icon. A file has its icon and its
+    /// name in the colour of its change.
+    fn stash_tree_row(
+        &self,
+        position: usize,
+        row: &StashRow,
+        icons: &FileIcons,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let node = &row.node;
+        let stash_index = row.stash;
+        let stash = &self.stashes[stash_index];
+        let file = node.file;
+        let selected = node.kind != NodeKind::Folder
+            && self.stash_selected == Some(stash_index)
+            && match file {
+                Some(index) => self.stash_file == Some(index),
+                None => self.stash_file.is_none(),
+            };
+        let hover = theme.selection_hover;
+        let indent = node.depth as f32 * change_tree::INDENT;
+        let selector = match node.kind {
+            NodeKind::Folder => format!("stash-folder-{stash_index}-{}", node.path),
+            NodeKind::File => format!("stash-file-{stash_index}-{}", file.unwrap_or_default()),
+            _ => format!("stash-row-{stash_index}"),
+        };
+        let arrow_selector = format!("{selector}-arrow");
+        let icon_selector = format!("{selector}-icon");
+        let name_selector = format!("{selector}-name");
+        let branch_selector = format!("{selector}-branch");
+        let date_selector = format!("{selector}-date");
+
+        let arrow = match node.kind {
+            NodeKind::File => div().size(px(16.)).flex_none().into_any_element(),
+            _ => {
+                let key = node.key.clone();
+                let (label, arrow_icon): (SharedString, &'static str) = if node.open {
+                    ("Collapse".into(), "general/chevronDown")
+                } else {
+                    ("Expand".into(), "general/chevronRight")
+                };
+                div()
+                    .id(("stash-arrow", position))
+                    .debug_selector(move || arrow_selector.clone())
+                    .size(px(16.))
+                    .flex_none()
+                    .tooltip(move |_, cx| tooltip(label.clone(), None, cx))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The arrow opens or closes the row; the row itself only selects it.
+                        cx.stop_propagation();
+                        this.toggle_stash_node(&key, cx);
+                    }))
+                    .child(icon(arrow_icon, theme))
+                    .into_any_element()
+            }
+        };
+        let (icon_name, name_color) = match (node.kind, file) {
+            (NodeKind::Folder, _) => (Some(FOLDER_ICON), theme.text),
+            (NodeKind::File, Some(index)) => (
+                Some(icons.icon_for(Path::new(&node.path))),
+                self.stash_files
+                    .get(stash_index)
+                    .and_then(|files| files.get(index))
+                    .map_or(Kind::Modified, |(_, kind)| *kind)
+                    .color(theme),
+            ),
+            _ => (Some("general/stash"), theme.text),
+        };
+        let branch = (node.kind == NodeKind::Group)
+            .then(|| stash.branch.clone())
+            .flatten();
+        let date = (node.kind == NodeKind::Group).then(|| stash.date.clone());
+        let heading = node.kind == NodeKind::Group;
+        let base = div()
+            .id(("stash-tree-row", position))
+            .debug_selector(move || selector.clone())
+            .flex()
+            .items_center()
+            .flex_none()
+            .w_full()
+            .h(px(ROW_HEIGHT))
+            .pl(px(indent + ROW_PADDING_X))
+            .pr(px(ROW_PADDING_X))
+            .rounded(px(ROW_RADIUS))
+            .when(selected, |this| this.bg(theme.selection_inactive))
+            .when(!selected, |this| this.hover(move |style| style.bg(hover)))
+            .child(arrow)
+            .children(icon_name.map(|name| {
+                div()
+                    .flex_none()
+                    .ml(px(SPACE_S))
+                    .debug_selector(move || icon_selector.clone())
+                    .child(icon(name, theme))
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .when(icon_name.is_some(), |this| this.ml(px(TREE_ICON_GAP)))
+                    .debug_selector(move || name_selector.clone())
+                    .text_color(name_color)
+                    .when(heading, |this| this.font_weight(FontWeight::MEDIUM))
+                    .child(node.label.clone()),
+            )
+            .children(branch.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || branch_selector.clone())
+                    .child(text)
+            }))
+            .children(date.map(|text| {
+                div()
+                    .ml(px(SPACE_M))
+                    .flex_none()
+                    .text_color(theme.text_secondary)
+                    .debug_selector(move || date_selector.clone())
+                    .child(text)
+            }));
+        let base = match (node.kind, file) {
+            (NodeKind::File, Some(index)) => {
+                let open_diff = cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    this.select_stash_file(stash_index, index, cx);
+                });
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_stash_file_menu(stash_index, index, event.position, cx)
+                });
+                base.on_click(open_diff)
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+            (NodeKind::Folder, _) => {
+                let key = node.key.clone();
+                base.on_click(cx.listener(move |this, _, _, cx| this.toggle_stash_node(&key, cx)))
+            }
+            _ => {
+                let open_menu = cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    this.show_stash_menu(stash_index, event.position, cx)
+                });
+                base.on_click(cx.listener(move |this, _, _, cx| this.select_stash(stash_index, cx)))
+                    .on_mouse_down(MouseButton::Right, open_menu)
+            }
+        };
+        div()
+            .id(("stash-row-wrap", position))
+            .w_full()
+            .px(px(ROW_MARGIN))
+            .child(base)
+            .into_any_element()
+    }
+
+    /// The diff of the selected file of the stash, under the tree. With no file selected the
+    /// pane says how to select one.
+    fn stash_preview_pane(
+        &self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut lines: Vec<AnyElement> = Vec::new();
+        match (self.stash_file, &self.stash_preview) {
+            (None, _) => lines.push(
+                div()
+                    .debug_selector(|| "stash-hint".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("Select a file to see its changes")
+                    .into_any_element(),
+            ),
+            // The diff of the file is read in the background, so the pane waits for it.
+            (Some(_), None) => {}
+            (Some(_), Some(preview)) if preview.hunks.is_empty() => lines.push(
+                div()
+                    .debug_selector(|| "stash-no-changes".to_owned())
+                    .text_color(theme.text_secondary)
+                    .child("No changes")
+                    .into_any_element(),
+            ),
+            (Some(_), Some(preview)) => {
+                for hunk in &preview.hunks {
+                    let rows = crate::diff_view::code_hunk_lines(
+                        &preview.base,
+                        &preview.current,
+                        &preview.colours,
+                        hunk,
+                        theme,
+                    );
+                    lines.push(rows.into_any_element());
+                }
+            }
+        }
+        scrollable(
+            "stash-diff",
+            &self.scroll_stash_diff,
+            div()
+                .id("stash-diff")
+                .debug_selector(|| "stash-diff".to_owned())
+                .flex()
+                .flex_col()
+                .px(px(SPACE_M))
+                .pt(px(SPACE_S))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll_stash_diff)
+                .children(lines),
+            theme,
+            window,
+            cx,
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
+    }
+
+    /// The Stash tab: the icons, the tree of the stashes and their files, and the diff of the
+    /// selected file under the tree, which share the height of the tab.
+    fn stash_body(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.stashes.is_empty() {
+            return stash_empty(theme).into_any_element();
+        }
+        let icons = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.icons().clone())
+            .unwrap_or_default();
+        let rows = stash_rows(&self.stashes, &self.stash_files, &self.stash_collapsed);
+        let elements: Vec<AnyElement> = rows
+            .iter()
+            .enumerate()
+            .map(|(position, row)| self.stash_tree_row(position, row, &icons, theme, cx))
+            .collect();
+        let preview = self.stash_preview_pane(theme, window, cx);
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(self.stash_toolbar(theme, cx))
+            .child(
+                scrollable(
+                    "stash-list",
+                    &self.scroll_stashes,
+                    div()
+                        .id("stash-list")
+                        .flex()
+                        .flex_col()
+                        .pt(px(SPACE_S))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll_stashes)
+                        .children(elements),
+                    theme,
+                    window,
+                    cx,
+                )
+                .flex_1()
+                .min_h_0(),
+            )
+            .child(div().h(px(1.)).flex_none().bg(theme.popup_border))
+            .child(preview)
+            .into_any_element()
+    }
+
+    /// The menu of a stash: Apply, Pop, Drop and Clear. The row is selected first, as the
+    /// menu acts on the selected stash.
+    fn show_stash_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select_stash(index, cx);
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        for (label, icon, pop) in [
+            ("Apply", "general/download", false),
+            ("Pop", "general/arrowUp", true),
+        ] {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new(label, move |_, cx| {
+                    me.update(cx, |this, cx| this.apply_selected_stash(pop, cx))
+                        .ok();
+                })
+                .icon(icon),
+            );
+        }
+        entries.push(MenuEntry::separator());
+        let me = cx.weak_entity();
+        entries.push(
+            MenuEntry::new("Drop", move |window, cx| {
+                me.update(cx, |this, cx| this.ask_drop_stash(window, cx))
+                    .ok();
+            })
+            .icon("general/delete"),
+        );
+        let me = cx.weak_entity();
+        entries.push(
+            MenuEntry::new("Clear", move |window, cx| {
+                me.update(cx, |this, cx| this.ask_clear_stashes(window, cx))
+                    .ok();
+            })
+            .icon("general/clear"),
+        );
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+    }
+
+    /// The menu of a file of a stash: Apply of the stash the file belongs to.
+    fn show_stash_file_menu(
+        &mut self,
+        stash: usize,
+        file: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_stash_file(stash, file, cx);
+        let me = cx.weak_entity();
+        let entries = vec![
+            MenuEntry::new("Apply", move |_, cx| {
+                me.update(cx, |this, cx| this.apply_selected_stash(false, cx))
+                    .ok();
+            })
+            .icon("general/download"),
+        ];
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+    }
+
+    /// The menu of a shelf: Unshelve, Rename and Delete. The row is selected first, as the menu
+    /// acts on the selected shelf.
+    fn show_shelf_menu(&mut self, index: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.select_shelf(index, cx);
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Unshelve...", move |window, cx| {
+                    me.update(cx, |this, cx| this.ask_unshelve(window, cx)).ok();
+                })
+                .icon("general/download"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(MenuEntry::new("Rename...", move |window, cx| {
+                me.update(cx, |this, cx| this.ask_rename_shelf(window, cx))
+                    .ok();
+            }));
+        }
+        entries.push(MenuEntry::separator());
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Delete", move |window, cx| {
+                    me.update(cx, |this, cx| this.delete_shelf(window, cx)).ok();
+                })
+                .icon("general/delete"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// The menu of a file of a shelf: Show Diff, Unshelve and Delete.
+    fn show_shelf_file_menu(
+        &mut self,
+        shelf: usize,
+        file: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_shelf_file(shelf, file, cx);
+        let me = cx.weak_entity();
+        let mut entries = Vec::new();
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Show Diff", move |window, cx| {
+                    me.update(cx, |this, cx| this.show_diff(window, cx)).ok();
+                })
+                .icon("general/diff")
+                .shortcut("Ctrl+D")
+                .keys("ctrl-d"),
+            );
+        }
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Unshelve...", move |window, cx| {
+                    me.update(cx, |this, cx| this.ask_unshelve(window, cx)).ok();
+                })
+                .icon("general/download"),
+            );
+        }
+        entries.push(MenuEntry::separator());
+        {
+            let me = me.clone();
+            entries.push(
+                MenuEntry::new("Delete", move |window, cx| {
+                    me.update(cx, |this, cx| this.delete_shelf_file(file, window, cx))
+                        .ok();
+                })
+                .icon("general/delete"),
+            );
+        }
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_menu(position, entries, cx)
+            })
+            .ok();
+        cx.notify();
+    }
+
+    /// Takes one file out of the selected shelf after a question. The other files stay in the
+    /// shelf, and the shelf goes away with its last file.
+    fn delete_shelf_file(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(shelf) = self.selected_shelf() else {
+            return;
+        };
+        let Some(path) = shelf.files.get(index).cloned() else {
+            return;
+        };
+        let id = shelf.id.clone();
+        let store = self.shelf_store.clone();
+        let me = cx.weak_entity();
+        let question = format!("Delete {path} from shelf {}?", shelf.name);
+        self.workspace
+            .update(cx, |workspace, cx| {
+                Prompt::ask(
+                    "Delete File",
+                    &question,
+                    move |cx| {
+                        if let Err(error) = store.remove_applied(&id, std::slice::from_ref(&path)) {
+                            eprintln!("file is not deleted from the shelf: {error}");
+                        }
+                        me.update(cx, |this, cx| this.reload_shelves(false, cx))
+                            .ok();
+                    },
+                    workspace,
+                    window,
+                    cx,
+                );
+            })
+            .ok();
+    }
+}
+
+/// The Shelf tab without shelves: the title and a hint, in the middle of the tab.
+fn shelf_empty(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_S))
+        .child(
+            div()
+                .debug_selector(|| "shelf-empty".to_owned())
+                .child("No shelved changes"),
+        )
+        .child(
+            div()
+                .text_color(theme.text_secondary)
+                .child("Shelve changes from the Commit tab"),
+        )
+}
+
+/// The Stash tab with no stash: the words in the middle of the tab.
+fn stash_empty(theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .items_center()
+        .justify_center()
+        .gap(px(SPACE_S))
+        .child(
+            div()
+                .debug_selector(|| "stash-empty".to_owned())
+                .child("No stashed changes"),
+        )
+        .child(
+            div()
+                .text_color(theme.text_secondary)
+                .child("Stash changes from the Commit tab"),
+        )
+}
+
+/// The creation time of a shelf for its heading, such as `Today 15:40`. When the system cannot
+/// give the zone of the time, the heading shows the date alone, in UTC.
+fn shelf_created_text(shelf: &Shelf) -> Option<String> {
+    let seconds = shelf.created_seconds()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs() as i64);
+    Some(match ::platform::zone_minutes_at(seconds) {
+        Some(zone) => created_label(seconds, zone, now),
+        None => ui_kit::time::date_of(seconds),
+    })
 }
 
 /// The question after Inspect Code found errors: look at them, or commit anyway.
@@ -3413,9 +4780,16 @@ impl Render for CommitPanel {
             "Tick at least one file"
         };
         let workspace = self.workspace.clone();
+        let shelving = cx.weak_entity();
         let options =
-            crate::tool_menu::options_menu(workspace.clone(), workspace::COMMIT_TOOL, |_| {
-                Vec::new()
+            crate::tool_menu::options_menu(workspace.clone(), workspace::COMMIT_TOOL, move |_| {
+                let shelving = shelving.clone();
+                vec![
+                    MenuEntry::new("Shelve Changes...", move |_, cx| {
+                        shelving.update(cx, |this, cx| this.shelve(cx)).ok();
+                    })
+                    .icon("general/vcs"),
+                ]
             });
         let hide = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
             workspace
@@ -3431,14 +4805,21 @@ impl Render for CommitPanel {
         let rows = self.tree_elements(&icons, &theme, cx);
         let message_empty = self.message.text.is_empty();
         let message_shown = !self.files_focused;
-        let summary = self.summary(cx);
-        let head = self.tab_row(&theme, cx);
-        let commit_button = self.button("commit-go", "Commit", true, &theme);
+        // Without a repository the header names the window and has no tabs.
+        let missing = self.git.read(cx).repository_missing();
+        let head = if missing {
+            div().text_color(theme.text).child("Commit")
+        } else {
+            self.tab_row(&theme, cx)
+        };
+        // A primary button that cannot act is drawn as a plain one with grey text, not as a
+        // faded accent.
+        let commit_button = self.button("commit-go", "Commit", can_commit, &theme);
         let commit_button = if can_commit {
             commit_button.on_click(cx.listener(|this, _, _, cx| this.commit(false, cx)))
         } else {
             commit_button
-                .opacity(0.4)
+                .text_color(theme.text_secondary)
                 .tooltip(move |_, cx| tooltip(idle_hint, None, cx))
                 .child(
                     div()
@@ -3451,13 +4832,14 @@ impl Render for CommitPanel {
             push_button.on_click(cx.listener(|this, _, _, cx| this.commit(true, cx)))
         } else {
             push_button
-                .opacity(0.4)
+                .text_color(theme.text_secondary)
                 .tooltip(move |_, cx| tooltip(idle_hint, None, cx))
         };
-        let body = if self.tab == Tab::Shelf {
-            self.shelf_body(&theme, window, cx)
-        } else {
-            div()
+        let body = match self.tab {
+            _ if missing => self.no_repository_body(&theme, cx),
+            Tab::Shelf => self.shelf_body(&theme, window, cx),
+            Tab::Stash => self.stash_body(&theme, window, cx),
+            Tab::Commit => div()
                 .flex()
                 .flex_col()
                 .flex_1()
@@ -3535,29 +4917,12 @@ impl Render for CommitPanel {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .gap(px(8.))
-                                        .child(commit_button)
-                                        .child(push_button)
-                                        .child(
-                                            self.button(
-                                                "commit-shelve",
-                                                "Shelve Changes",
-                                                false,
-                                                &theme,
-                                            )
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.shelve(cx)),
-                                            ),
-                                        ),
-                                )
-                                .child(div().text_color(theme.text_secondary).child(summary)),
+                                .gap(px(8.))
+                                .child(commit_button.flex_none())
+                                .child(push_button.flex_none()),
                         ),
                 )
-                .into_any_element()
+                .into_any_element(),
         };
         island(&theme)
             .id(if self.embedded {
@@ -3607,6 +4972,7 @@ impl Render for CommitPanel {
                 this.show_commit_options(this.popup_anchor(window), cx)
             }))
             .on_action(cx.listener(|this, _: &Shelve, _, cx| this.shelve(cx)))
+            .on_action(cx.listener(|this, _: &AddToVcs, _, cx| this.add_selected_to_vcs(cx)))
             .on_action(cx.listener(|this, _: &Unshelve, window, cx| this.ask_unshelve(window, cx)))
             .on_action(cx.listener(|this, _: &ShowDiff, window, cx| this.show_diff(window, cx)))
             .children((!self.embedded).then(|| {

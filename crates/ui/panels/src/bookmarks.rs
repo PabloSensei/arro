@@ -972,7 +972,7 @@ impl Render for BookmarksPanel {
             )
             .child(tool_header(
                 div().font_weight(FontWeight::MEDIUM).child("Bookmarks"),
-                icon_button(
+                header_icon_button(
                     "bookmark-new-group",
                     "general/add",
                     "New Group",

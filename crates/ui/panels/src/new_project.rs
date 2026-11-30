@@ -2,7 +2,7 @@
 //! fields of the chosen one on the right, and the folder the project is written into.
 //! The form itself knows no language and no build tool: a generator answers the fields.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use project_model::scaffold::{self, Field, Generator, Kind, Request, Values};
@@ -22,6 +22,8 @@ pub(crate) enum Step {
     Changed,
     /// The choices of the generator have to be asked again, away from this thread.
     Load,
+    /// The system has to ask for a folder for the Location field.
+    Browse,
     Create(Plan),
 }
 
@@ -143,6 +145,10 @@ pub(crate) struct NewProject {
     loading: bool,
     /// The number of the last load, so an answer for another generator is dropped.
     generation: u64,
+    /// The choice field whose list is open, by the index of the row.
+    choice_open: Option<usize>,
+    /// Whether the block of the advanced settings is open. It is folded at first.
+    advanced_open: bool,
     scroll: ScrollHandle,
 }
 
@@ -162,6 +168,8 @@ impl NewProject {
             notice: None,
             loading: false,
             generation: 0,
+            choice_open: None,
+            advanced_open: false,
             scroll: ScrollHandle::new(),
         };
         wizard.rows = wizard.fields(0);
@@ -190,6 +198,14 @@ impl NewProject {
     /// The folder the project goes into.
     pub fn folder(&self) -> PathBuf {
         PathBuf::from(self.location.text.trim()).join(self.name.text.trim())
+    }
+
+    /// Puts a folder the user picked from the system dialog into the Location field, and
+    /// makes it the field of the keys.
+    pub(crate) fn take_location(&mut self, folder: &Path) {
+        self.location = TextField::from_text(folder.display().to_string());
+        self.active = Active::Location;
+        self.validate();
     }
 
     /// The values of the fields as the load of a generator reads them.
@@ -281,6 +297,12 @@ impl NewProject {
         self.choice_hint(index)
     }
 
+    /// Whether the block of the advanced settings is open, for a test.
+    #[cfg(test)]
+    pub fn advanced_open(&self) -> bool {
+        self.advanced_open
+    }
+
     /// What the server answered, for a test without pixels.
     #[cfg(test)]
     pub fn notice_text(&self) -> Option<String> {
@@ -358,6 +380,8 @@ impl NewProject {
         self.rows = self.fields(index);
         self.active = Active::Name;
         self.notice = None;
+        self.choice_open = None;
+        self.advanced_open = false;
         self.validate();
         Step::Load
     }
@@ -405,7 +429,10 @@ impl NewProject {
                 self.rows
                     .iter()
                     .enumerate()
-                    .filter(|(_, row)| matches!(row.field.kind, Kind::Text | Kind::Many))
+                    .filter(|(_, row)| {
+                        matches!(row.field.kind, Kind::Text | Kind::Many)
+                            && (self.advanced_open || !row.field.advanced)
+                    })
                     .map(|(index, _)| Active::Row(index)),
             )
             .collect();
@@ -431,6 +458,9 @@ impl NewProject {
     pub fn key(&mut self, event: &KeyDownEvent, cx: &mut App) -> Step {
         let mut taken = false;
         let key = event.keystroke.key.as_str();
+        if key == "enter" && event.keystroke.modifiers.shift && self.active == Active::Location {
+            return Step::Browse;
+        }
         if let Active::Row(index) = self.active
             && self.rows[index].field.kind == Kind::Many
             && !self.rows[index].text.text.is_empty()
@@ -563,7 +593,20 @@ impl NewProject {
         if let Some(row) = self.rows.get_mut(row) {
             row.selected = value.to_owned();
         }
+        self.choice_open = None;
         self.validate();
+        Step::Changed
+    }
+
+    /// Opens the list of a choice field, or closes it when it is open already.
+    fn toggle_choice(&mut self, row: usize) -> Step {
+        self.choice_open = (self.choice_open != Some(row)).then_some(row);
+        Step::Changed
+    }
+
+    /// Folds or unfolds the block of the advanced settings.
+    fn toggle_advanced(&mut self) -> Step {
+        self.advanced_open = !self.advanced_open;
         Step::Changed
     }
 
@@ -629,12 +672,7 @@ impl NewProject {
         let visible = self.visible_rows();
         let folder = self.folder();
         let active = self.active;
-        let (accent, over, hover, muted) = (
-            theme.accent,
-            theme.over_accent,
-            theme.hover,
-            theme.text_muted,
-        );
+        let (accent, over, hover) = (theme.accent, theme.over_accent, theme.hover);
         let generators: Vec<AnyElement> = self
             .generators
             .iter()
@@ -687,6 +725,7 @@ impl NewProject {
                     "new-project-name",
                     &self.name,
                     active == Active::Name,
+                    None,
                     &theme,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -706,6 +745,20 @@ impl NewProject {
                     "new-project-location",
                     &self.location,
                     active == Active::Location,
+                    Some(
+                        field_button(
+                            "new-project-location-browse",
+                            "general/folder",
+                            "Browse\u{2026} (Shift+Enter)",
+                            None,
+                            &theme,
+                        )
+                        .debug_selector(|| "new-project-location-browse".to_owned())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.choose_location(window, cx)),
+                        )
+                        .into_any_element(),
+                    ),
                     &theme,
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -746,116 +799,36 @@ impl NewProject {
                     .child("Create Git repository"),
             ));
 
-        for index in visible {
-            let row = &self.rows[index];
-            let kind = row.field.kind.clone();
-            let key = row.field.key.clone();
-            let label = row.field.label.clone();
-            let hint = row.field.hint.clone();
-            let text = row.text.clone();
-            let empty_query = row.text.text.is_empty();
-            let error = self.message_at(Where::Row(index));
-            let active = self.active == Active::Row(index);
-            match kind {
-                Kind::Text => {
-                    content = content.child(form_row(
-                        width,
-                        &label,
-                        text_box(
-                            FieldMouse::new(cx, move |this| {
-                                this.wizard.rows.get_mut(index).map(|row| &mut row.text)
-                            })
-                            .starting(cx, activate(Active::Row(index))),
-                            &format!("new-project-field-{key}"),
-                            &text,
-                            active,
-                            &theme,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.wizard.active = Active::Row(index);
-                                this.run_wizard_step(Step::Changed, window, cx);
-                            },
-                        )),
-                        &theme,
-                    ));
-                }
-                Kind::Choice => {
-                    // The hint of the chosen value stands under the field when the field
-                    // itself has none: the build system says what its wrapper and first
-                    // build do.
-                    let choice_hint = if hint.is_none() {
-                        self.choice_hint(index)
-                    } else {
-                        None
-                    };
-                    content = content.child(form_row(
-                        width,
-                        &label,
-                        self.choice_row(index, &theme, cx),
-                        &theme,
-                    ));
-                    if let Some(hint) = choice_hint {
-                        content = content.child(form_hint(width, &hint, &theme).debug_selector({
-                            let key = key.clone();
-                            move || format!("new-project-hint-{key}")
-                        }));
+        for index in visible.iter().copied() {
+            if self.rows[index].field.advanced {
+                continue;
+            }
+            content = content.children(self.field_block(width, index, &theme, cx));
+        }
+        // The advanced settings are folded at first, as IDEA folds them: the fields of the
+        // generator that name the coordinates of the project wait inside the block.
+        if visible.iter().any(|&index| self.rows[index].field.advanced) {
+            content = content.child(form_aligned(
+                width,
+                collapsible_row(
+                    "new-project-advanced",
+                    "Advanced Settings",
+                    self.advanced_open,
+                    &theme,
+                )
+                .debug_selector(|| "new-project-advanced".to_owned())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let step = this.wizard.toggle_advanced();
+                    this.run_wizard_step(step, window, cx);
+                })),
+            ));
+            if self.advanced_open {
+                for index in visible.iter().copied() {
+                    if self.rows[index].field.advanced {
+                        content = content.children(self.field_block(width, index, &theme, cx));
                     }
                 }
-                // A toggle is a checkbox with its own label, so it takes the field column
-                // without a label of its own.
-                Kind::Toggle => {
-                    content =
-                        content.child(form_aligned(width, self.toggle_row(index, &theme, cx)));
-                }
-                Kind::Many => {
-                    let search = div()
-                        .id(format!("new-project-search-{key}"))
-                        .debug_selector({
-                            let selector = format!("new-project-search-{key}");
-                            move || selector.clone()
-                        })
-                        .when(empty_query && !active, |this| {
-                            this.child(
-                                div()
-                                    .px(px(SPACE_M))
-                                    .h(px(CONTROL_HEIGHT))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(CONTROL_RADIUS))
-                                    .border_2()
-                                    .border_color(theme.border)
-                                    .text_color(muted)
-                                    .child("Search dependencies"),
-                            )
-                        })
-                        .when(!empty_query || active, |this| {
-                            this.child(text_box(
-                                FieldMouse::new(cx, move |this| {
-                                    this.wizard.rows.get_mut(index).map(|row| &mut row.text)
-                                })
-                                .starting(cx, activate(Active::Row(index))),
-                                &format!("new-project-search-{key}-field"),
-                                &text,
-                                active,
-                                &theme,
-                            ))
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.wizard.active = Active::Row(index);
-                            this.run_wizard_step(Step::Changed, window, cx);
-                        }));
-                    content = content
-                        .child(form_row(width, &label, search, &theme))
-                        .child(form_aligned(width, self.chips_row(index, &theme, cx)))
-                        .child(form_aligned(width, self.dependency_list(index, &theme, cx)));
-                }
             }
-            // The hint of the field and the message of a wrong value stand under the field.
-            if let Some(hint) = hint {
-                content = content.child(form_hint(width, &hint, &theme));
-            }
-            content = content.children(message_under(width, error, &theme));
         }
 
         let loading = self.loading;
@@ -889,7 +862,16 @@ impl NewProject {
                 this.run_wizard_step(Step::Load, window, cx);
             }))
         });
-        let mut buttons = DialogButtons::new().primary(create);
+        let cancel = dialog_button(
+            "new-project-cancel",
+            "new-project-cancel".to_owned(),
+            "Cancel",
+            false,
+            true,
+            &theme,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)));
+        let mut buttons = DialogButtons::new().primary(create).other(cancel);
         if let Some(reload) = reload {
             buttons = buttons.extra(reload);
         }
@@ -962,61 +944,245 @@ impl NewProject {
             .into_any_element()
     }
 
+    /// The elements of one field of the generator: its row, its hint and the message under
+    /// it. A choice field draws its list under the row while it is open.
+    fn field_block(
+        &mut self,
+        width: f32,
+        index: usize,
+        theme: &Theme,
+        cx: &mut Context<StartScreen>,
+    ) -> Vec<AnyElement> {
+        let row = &self.rows[index];
+        let kind = row.field.kind.clone();
+        let key = row.field.key.clone();
+        let label = row.field.label.clone();
+        let hint = row.field.hint.clone();
+        let text = row.text.clone();
+        let empty_query = row.text.text.is_empty();
+        let error = self.message_at(Where::Row(index));
+        let active = self.active == Active::Row(index);
+        let mut out: Vec<AnyElement> = Vec::new();
+        match kind {
+            Kind::Text => {
+                out.push(
+                    form_row(
+                        width,
+                        &label,
+                        text_box(
+                            FieldMouse::new(cx, move |this| {
+                                this.wizard.rows.get_mut(index).map(|row| &mut row.text)
+                            })
+                            .starting(cx, activate(Active::Row(index))),
+                            &format!("new-project-field-{key}"),
+                            &text,
+                            active,
+                            None,
+                            theme,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.wizard.active = Active::Row(index);
+                                this.run_wizard_step(Step::Changed, window, cx);
+                            },
+                        )),
+                        theme,
+                    )
+                    .into_any_element(),
+                );
+            }
+            Kind::Choice => {
+                // The hint of the chosen value stands under the field when the field
+                // itself has none: the build system says what its wrapper and first
+                // build do.
+                let choice_hint = if hint.is_none() {
+                    self.choice_hint(index)
+                } else {
+                    None
+                };
+                out.push(
+                    form_row(width, &label, self.choice_row(index, theme, cx), theme)
+                        .into_any_element(),
+                );
+                if let Some(hint) = choice_hint {
+                    let selector = {
+                        let key = key.clone();
+                        move || format!("new-project-hint-{key}")
+                    };
+                    out.push(
+                        form_hint(width, &hint, theme)
+                            .debug_selector(selector)
+                            .into_any_element(),
+                    );
+                }
+            }
+            // A toggle is a checkbox with its own label, so it takes the field column
+            // without a label of its own.
+            Kind::Toggle => {
+                out.push(form_aligned(width, self.toggle_row(index, theme, cx)).into_any_element());
+            }
+            Kind::Many => {
+                let search = div()
+                    .id(format!("new-project-search-{key}"))
+                    .debug_selector({
+                        let selector = format!("new-project-search-{key}");
+                        move || selector.clone()
+                    })
+                    .when(empty_query && !active, |this| {
+                        this.child(
+                            div()
+                                .px(px(SPACE_M))
+                                .h(px(CONTROL_HEIGHT))
+                                .flex()
+                                .items_center()
+                                .rounded(px(CONTROL_RADIUS))
+                                .border_2()
+                                .border_color(theme.border)
+                                .text_color(theme.text_muted)
+                                .child("Search dependencies"),
+                        )
+                    })
+                    .when(!empty_query || active, |this| {
+                        this.child(text_box(
+                            FieldMouse::new(cx, move |this| {
+                                this.wizard.rows.get_mut(index).map(|row| &mut row.text)
+                            })
+                            .starting(cx, activate(Active::Row(index))),
+                            &format!("new-project-search-{key}-field"),
+                            &text,
+                            active,
+                            None,
+                            theme,
+                        ))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.wizard.active = Active::Row(index);
+                        this.run_wizard_step(Step::Changed, window, cx);
+                    }));
+                out.push(form_row(width, &label, search, theme).into_any_element());
+                out.push(form_aligned(width, self.chips_row(index, theme, cx)).into_any_element());
+                out.push(
+                    form_aligned(width, self.dependency_list(index, theme, cx)).into_any_element(),
+                );
+            }
+        }
+        // The hint of the field and the message of a wrong value stand under the field.
+        if let Some(hint) = hint {
+            out.push(form_hint(width, &hint, theme).into_any_element());
+        }
+        out.extend(message_under(width, error, theme).map(IntoElement::into_any_element));
+        out
+    }
+
+    /// The choice field: the value in force and its list under it while the list is open.
+    /// The row of the list names the value and, when the choice has one, the detail of the
+    /// value, such as the folder of a JDK. A link of the field ends the list.
     fn choice_row(&mut self, index: usize, theme: &Theme, cx: &mut Context<StartScreen>) -> Div {
         let row = &self.rows[index];
         let key = row.field.key.clone();
         let selected = row.selected.clone();
-        let choices: Vec<(usize, String, String)> = row
+        let open = self.choice_open == Some(index);
+        let label = row
             .field
             .choices
             .iter()
-            .enumerate()
-            .map(|(at, choice)| (at, choice.value.clone(), choice.label.clone()))
+            .find(|choice| choice.value == selected)
+            .map_or_else(|| selected.clone(), |choice| choice.label.clone());
+        let choices: Vec<(String, String, Option<String>)> = row
+            .field
+            .choices
+            .iter()
+            .map(|choice| {
+                (
+                    choice.value.clone(),
+                    choice.label.clone(),
+                    choice.hint.clone(),
+                )
+            })
             .collect();
-        let (accent, over, pressed, hover, muted) = (
-            theme.accent,
-            theme.over_accent,
-            theme.pressed,
-            theme.hover,
-            theme.text_muted,
-        );
-        let empty = choices.is_empty();
-        let pills: Vec<AnyElement> = choices
-            .into_iter()
-            .map(|(at, value, label)| {
-                let on = value == selected;
+        let link = row.field.link.clone();
+        let field = select_field(format!("new-project-choice-{key}"), label, open, theme)
+            .debug_selector({
+                let selector = format!("new-project-choice-{key}");
+                move || selector.clone()
+            })
+            .flex_1()
+            .on_click(cx.listener(move |this, _, window, cx| {
+                let step = this.wizard.toggle_choice(index);
+                this.run_wizard_step(step, window, cx);
+            }));
+        let menu = open.then(|| {
+            let mut menu = select_menu(theme)
+                .debug_selector({
+                    let selector = format!("new-project-choice-{key}-menu");
+                    move || selector.clone()
+                })
+                .w_full();
+            for (value, label, detail) in choices {
+                let chosen = value == self.rows[index].selected;
                 let selector_key = key.clone();
                 let selector_value = value.clone();
-                div()
-                    .id(format!("new-project-choice-{index}-{at}"))
-                    .debug_selector(move || {
-                        format!("new-project-choice-{selector_key}-{selector_value}")
-                    })
-                    .flex()
-                    .items_center()
-                    .h(px(CONTROL_HEIGHT))
-                    .px(px(SPACE_M))
-                    .rounded(px(CONTROL_RADIUS))
-                    .when(on, |this| this.bg(accent).text_color(over))
-                    .when(!on, |this| {
-                        this.bg(pressed).hover(move |style| style.bg(hover))
-                    })
-                    .child(label)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let step = this.wizard.choose(index, &value);
-                        this.run_wizard_step(step, window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+                let option = match detail {
+                    Some(detail) => select_option_detailed(
+                        format!("new-project-choice-{index}-{value}"),
+                        label,
+                        detail,
+                        chosen,
+                        false,
+                        theme,
+                    ),
+                    None => select_option(
+                        format!("new-project-choice-{index}-{value}"),
+                        label,
+                        chosen,
+                        false,
+                        theme,
+                    ),
+                };
+                menu = menu.child(
+                    option
+                        .debug_selector(move || {
+                            format!("new-project-choice-{selector_key}-{selector_value}")
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let step = this.wizard.choose(index, &value);
+                            this.run_wizard_step(step, window, cx);
+                        })),
+                );
+            }
+            if let Some(link) = link {
+                let hover = theme.hover;
+                menu = menu.child(
+                    div()
+                        .id(format!("new-project-link-{key}"))
+                        .debug_selector({
+                            let selector = format!("new-project-link-{key}");
+                            move || selector.clone()
+                        })
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_S))
+                        .h(px(ROW_HEIGHT))
+                        .px(px(SPACE_S))
+                        .mt(px(SPACE_XS))
+                        .rounded(px(ROW_RADIUS))
+                        .cursor_pointer()
+                        .hover(move |style| style.bg(hover))
+                        .child(icon_sized("general/download", TEXT_SMALL, theme))
+                        .child(link.label.clone())
+                        .on_click(move |_, _, _| {
+                            ::platform::open_url(&link.url);
+                        }),
+                );
+            }
+            menu
+        });
         div()
             .flex()
-            .flex_wrap()
-            .gap(px(SPACE_S))
-            .when(empty, |this| {
-                this.child(div().text_color(muted).child("No values"))
-            })
-            .children(pills)
+            .flex_col()
+            .gap(px(SPACE_XS))
+            .child(field)
+            .children(menu)
     }
 
     fn toggle_row(
@@ -1207,25 +1373,33 @@ fn message_under(width: f32, message: Option<SharedString>, theme: &Theme) -> Op
     })
 }
 
-/// The frame of one line of text, drawn by the one renderer of `ui-kit`.
+/// The frame of one line of text, drawn by the one renderer of `ui-kit`. `action` is the
+/// button inside the field at its right edge, such as the folder of a path field.
 fn text_box(
     mouse: FieldMouse,
     selector: &str,
     field: &TextField,
     active: bool,
+    action: Option<AnyElement>,
     theme: &Theme,
 ) -> Stateful<Div> {
     let debug = selector.to_owned();
-    div()
+    let frame = div()
         .id(selector.to_owned())
         .debug_selector(move || debug.clone())
         .flex()
         .items_center()
         .h(px(CONTROL_HEIGHT))
-        .px(px(SPACE_M))
+        .pl(px(SPACE_M))
+        .pr(px(if action.is_some() { SPACE_XS } else { SPACE_M }))
         .rounded(px(CONTROL_RADIUS))
         .border_2()
-        .border_color(if active { theme.accent } else { theme.border })
+        .border_color(if active {
+            theme.accent
+        } else {
+            theme.control_border
+        })
+        .overflow_hidden()
         .children(text_field_children_named(
             mouse,
             "new-project-input",
@@ -1236,5 +1410,9 @@ fn text_box(
             theme.caret,
             18.,
             active,
-        ))
+        ));
+    match action {
+        Some(action) => frame.child(div().flex_1().min_w(px(0.))).child(action),
+        None => frame,
+    }
 }

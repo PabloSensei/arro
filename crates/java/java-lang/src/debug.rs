@@ -34,6 +34,9 @@ const PORT_LIMIT: Duration = Duration::from_secs(60);
 const ATTACH_LIMIT: Duration = Duration::from_secs(300);
 /// Between two attempts to reach the port of a debuggee in another process.
 const ATTACH_POLL: Duration = Duration::from_millis(100);
+/// How many lines of a method a step over may turn into breakpoints. A larger method
+/// gets the step of the adapter instead.
+const MAX_STEP_OVER_LINES: usize = 400;
 
 /// The requests the debug plugin adds to the language server, kept here so that the
 /// neutral client never learns them.
@@ -719,6 +722,41 @@ impl DebugService for JavaDebugger {
         Some(format!("System.identityHashCode({evaluate_name})"))
     }
 
+    /// The lines of the body of the method of `frame`. A step over of the adapter makes
+    /// the whole VM interpret every bytecode of the call it steps through; running to
+    /// these lines as breakpoints keeps the call compiled and takes its own time.
+    fn step_over_lines(&self, frame: &dap_client::Frame) -> Option<Vec<u32>> {
+        let path = frame.source.as_deref()?;
+        if frame.line == 0 || path.to_string_lossy().starts_with("jdt://") {
+            return None;
+        }
+        let text = fs::read_to_string(path).ok()?;
+        let offset = line_start(&text, frame.line as usize)?;
+        let body = java_syntax::method_body_at(&text, offset)?;
+        let first = line_number(&text, body.start);
+        let last = line_number(&text, body.end);
+        let mut lines = Vec::new();
+        for (index, line) in text.lines().enumerate() {
+            let number = index as u32 + 1;
+            if number <= first || number >= last || number == frame.line {
+                continue;
+            }
+            let code = line.trim();
+            // A line without code moves the breakpoint, possibly past the method.
+            if code.is_empty()
+                || code.starts_with("//")
+                || code.starts_with("/*")
+                || code.starts_with('*')
+                || code == "{"
+                || code == "}"
+            {
+                continue;
+            }
+            lines.push(number);
+        }
+        (!lines.is_empty() && lines.len() <= MAX_STEP_OVER_LINES).then_some(lines)
+    }
+
     fn reload_classes(
         &self,
         debugger: Debugger,
@@ -732,6 +770,55 @@ impl DebugService for JavaDebugger {
         });
         true
     }
+}
+
+/// The byte where `line` starts, from one.
+fn line_start(text: &str, line: usize) -> Option<usize> {
+    if line == 0 {
+        return None;
+    }
+    if line == 1 {
+        return Some(0);
+    }
+    let mut current = 1;
+    for (offset, ch) in text.char_indices() {
+        if ch == '\n' {
+            current += 1;
+            if current == line {
+                return Some(offset + 1);
+            }
+        }
+    }
+    None
+}
+
+/// The line of `offset`, from one.
+fn line_number(text: &str, offset: usize) -> u32 {
+    let offset = offset.min(text.len());
+    text[..offset].bytes().filter(|byte| *byte == b'\n').count() as u32 + 1
+}
+
+/// The types that keep a value in an object, with the shape of the value: the debug plugin
+/// gives the text of such a value in the children of the object, and IDEA shows it in the
+/// row of the variable itself, `{Integer@12} 1`.
+///
+/// The plugin names a type without its package unless the user asked for the full name;
+/// `boxed_shape` accepts either spelling.
+fn boxed_values() -> Vec<(String, dap_client::ValueShape)> {
+    use dap_client::ValueShape;
+    [
+        ("java.lang.Integer", ValueShape::Number),
+        ("java.lang.Long", ValueShape::Number),
+        ("java.lang.Short", ValueShape::Number),
+        ("java.lang.Byte", ValueShape::Number),
+        ("java.lang.Double", ValueShape::Number),
+        ("java.lang.Float", ValueShape::Number),
+        ("java.lang.Boolean", ValueShape::Boolean),
+        ("java.lang.Character", ValueShape::Character),
+    ]
+    .into_iter()
+    .map(|(name, shape)| (name.to_owned(), shape))
+    .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -798,6 +885,7 @@ async fn start_session(
         data_breakpoints,
         exception_filters,
         watch,
+        boxed_values: boxed_values(),
         process_id: Some(process_id),
     })
 }
@@ -838,6 +926,7 @@ async fn attach_session(
         data_breakpoints,
         exception_filters,
         watch,
+        boxed_values: boxed_values(),
         process_id: None,
     })
 }
@@ -925,6 +1014,34 @@ mod tests {
             Some(58828)
         );
         assert_eq!(listening_port("started"), None);
+    }
+
+    #[test]
+    fn the_value_of_a_boxed_type_has_the_shape_of_what_it_holds() {
+        use dap_client::ValueShape;
+        let types = boxed_values();
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Integer"),
+            ValueShape::Number
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "java.lang.Long"),
+            ValueShape::Number
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Boolean"),
+            ValueShape::Boolean
+        );
+        assert_eq!(
+            dap_client::boxed_shape(&types, "Character"),
+            ValueShape::Character
+        );
+        // A string comes as its text already; the other types have no shape of their own.
+        assert_eq!(dap_client::boxed_shape(&types, "String"), ValueShape::Plain);
+        assert_eq!(
+            dap_client::boxed_shape(&types, "OwnerController"),
+            ValueShape::Plain
+        );
     }
 
     #[test]

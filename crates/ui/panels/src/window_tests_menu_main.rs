@@ -92,7 +92,11 @@ pub(crate) fn click_row(cx: &mut TestAppContext, window: WindowHandle<Workspace>
 
 #[ui_kit::gpui::test]
 fn the_main_menu_has_the_idea_sections_and_opens_a_submenu_by_mouse(cx: &mut TestAppContext) {
-    let (_, window) = crate::window_tests::open_sample_window(cx, "main-menu-sections");
+    // A repository: a project outside one has the VCS section in place of Git.
+    let root = crate::window_tests::git_repository("main-menu-sections");
+    let window = crate::window_tests::open_window(cx, root);
+    cx.run_until_parked();
+    draw(cx, window);
     let entries = sections(cx, window);
     let labels: Vec<String> = entries
         .iter()
@@ -231,7 +235,7 @@ fn an_edit_row_duplicates_the_line_as_its_key_does(cx: &mut TestAppContext) {
     let view = editor_of(cx, window, &path);
 
     let entries = sections(cx, window);
-    let row = path_to(&entries, &["Edit", "Duplicate Line"]);
+    let row = path_to(&entries, &["Edit", "Duplicate Line or Selection"]);
     open_section(cx, window, row[0]);
     let row = &row[1..];
     open_parents(cx, window, row);
@@ -372,4 +376,40 @@ fn every_row_runs_and_its_key_matches_the_keymap(cx: &mut TestAppContext) {
         }
         draw(cx, window);
     }
+}
+
+#[ui_kit::gpui::test]
+fn stop_and_the_steps_of_the_run_menu_are_grey_while_nothing_runs(cx: &mut TestAppContext) {
+    let (_, window) = crate::window_tests::open_sample_window(cx, "main-menu-run-idle");
+    let entries = sections(cx, window);
+    let run = entries
+        .iter()
+        .find(|entry| entry.label.as_ref() == "Run")
+        .expect("the menu bar has Run");
+    let enabled = |label: &str| {
+        run.submenu
+            .iter()
+            .find(|entry| entry.label.as_ref() == label)
+            .unwrap_or_else(|| panic!("the Run menu has {label}"))
+            .enabled
+    };
+    for label in [
+        "Stop",
+        "Step Over",
+        "Force Step Over",
+        "Step Into",
+        "Step Out",
+        "Resume",
+        "Evaluate Expression...",
+    ] {
+        assert!(
+            !enabled(label),
+            "{label} waits for a run or a paused session"
+        );
+    }
+    assert!(
+        enabled("Toggle Breakpoint"),
+        "a breakpoint is set at any time"
+    );
+    assert!(enabled("Edit Configurations..."));
 }

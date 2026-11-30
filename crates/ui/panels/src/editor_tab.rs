@@ -10,7 +10,7 @@ use editor_view::{
 use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::{
-    BundleLayout, BundleTab, DOCUMENTATION_TOOL, EditorFactory, EditorStatus, EditorTab,
+    BundleLayout, BundleTab, CodeCrumb, DOCUMENTATION_TOOL, EditorFactory, EditorStatus, EditorTab,
     IndentChoice, PreviewLayout, PreviewTab, Settings, USAGES_TOOL, Workspace,
 };
 
@@ -32,12 +32,18 @@ pub struct PendingSafeDelete(pub Option<(PathBuf, usize)>);
 
 impl Global for PendingSafeDelete {}
 
+/// Find Usages or Move on the first type of a file of the project tree, once the editor of
+/// the file is loaded: the caret goes to the type and the action runs there.
+#[derive(Default)]
+pub(crate) struct PendingFirstType(pub Option<(PathBuf, usize, &'static str)>);
+
+impl Global for PendingFirstType {}
+
 /// The theme's colours with the font size of Settings; the line follows the size. In
 /// Presentation Mode the editor font grows without a change of the settings.
 pub(crate) fn style_of(cx: &App) -> EditorStyle {
     let mut style = EditorStyle::from_theme(cx.global::<Theme>());
     if let Some(settings) = cx.try_global::<Settings>() {
-        let ratio = style.line_height / style.font_size;
         let points = cx
             .try_global::<workspace::EditorAppearance>()
             .and_then(|appearance| appearance.presentation_font)
@@ -50,7 +56,10 @@ pub(crate) fn style_of(cx: &App) -> EditorStyle {
         let spacing = settings
             .line_spacing
             .clamp(workspace::MIN_LINE_SPACING, workspace::MAX_LINE_SPACING);
-        style.line_height = (font_size * ratio * spacing).round();
+        style.line_spacing = spacing;
+        // The height at 100%: the editor takes its height at the scale of its window in the
+        // first frame, where that scale is known. This function has no window.
+        style.line_height = editor_view::line_height_for(font_size, spacing);
     }
     style
 }
@@ -149,12 +158,27 @@ fn status_of(view: &EditorView) -> EditorStatus {
         indent_size,
         indent_editorconfig: from_editorconfig,
         dirty: view.is_dirty(),
+        deleted: view.deleted_on_disk(),
+        // The status bar names the mode only while Insert replaces the character under the caret.
         insert: if view.overwrite() {
             "Overwrite".into()
         } else {
-            "Insert".into()
+            String::new()
         },
         read_only: view.is_read_only(),
+        crumbs: view
+            .enclosing()
+            .into_iter()
+            .map(|item| {
+                let (line, column) = view.position_of(item.name_range.start);
+                CodeCrumb {
+                    label: item.name.clone(),
+                    icon: outline::icon_of(item.kind),
+                    line,
+                    column,
+                }
+            })
+            .collect(),
     }
 }
 
@@ -326,6 +350,18 @@ fn open(
                             let view = view.clone();
                             cx.defer(move |cx| {
                                 view.update(cx, |view, cx| view.safe_delete_at_offset(offset, cx));
+                            });
+                        }
+                        let first = cx.default_global::<PendingFirstType>().0.take();
+                        if let Some((wanted, offset, action)) = first
+                            && wanted == path
+                        {
+                            let view = view.clone();
+                            cx.defer(move |cx| {
+                                view.update(cx, |view, cx| {
+                                    view.go_to(Spot::Offset(offset), cx);
+                                    view.run(action, cx);
+                                });
                             });
                         }
                         crate::http::file_opened(&view, cx);
@@ -1109,6 +1145,19 @@ fn open(
             reports
                 .update(cx, |workspace, cx| {
                     workspace.show_status_message(message, cx)
+                })
+                .ok();
+        }
+        EditorEvent::Deleted => {
+            // The file is gone and the tab closes without a save, in every group that shows it.
+            let path = view.read(cx).path().to_path_buf();
+            handle
+                .update(cx, |_, window, cx| {
+                    reports
+                        .update(cx, |workspace, cx| {
+                            workspace.discard_tabs_under(&path, window, cx)
+                        })
+                        .ok();
                 })
                 .ok();
         }

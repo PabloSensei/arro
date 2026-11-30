@@ -1,0 +1,26 @@
+# The rest of the main menu: Refactor, Build, Run, Git, Window and Help.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+wait:500
+click:menu-bar-5
+shot:refactor
+key:escape
+click:menu-bar-6
+shot:build
+key:escape
+click:menu-bar-7
+shot:run
+key:escape
+click:menu-bar-8
+shot:git
+key:escape
+click:menu-bar-9
+shot:window
+key:escape
+click:menu-bar-10
+shot:help
+key:escape
+quit

@@ -243,6 +243,10 @@ fn the_switches_of_the_window_and_the_editor_apply_at_once_and_are_saved(cx: &mu
     assert!(run(cx, window, TOGGLE_INDENT_GUIDES));
     assert!(!view.read_with(cx, |view, _| view.options().indent_guides));
     assert!(!saved(cx, window).show_indent_guides);
+    // The breadcrumbs are off by default, so the switch turns them on.
+    assert!(run(cx, window, TOGGLE_BREADCRUMBS));
+    assert!(view.read_with(cx, |view, _| view.options().breadcrumbs));
+    assert!(saved(cx, window).show_breadcrumbs);
     assert!(run(cx, window, TOGGLE_BREADCRUMBS));
     assert!(!view.read_with(cx, |view, _| view.options().breadcrumbs));
     assert!(!saved(cx, window).show_breadcrumbs);
@@ -354,7 +358,7 @@ fn the_appearance_menu_names_the_modes_and_follows_their_state(cx: &mut TestAppC
         "✓ Line Numbers",
         "✓ Gutter Icons",
         "✓ Indent Guides",
-        "✓ Breadcrumbs",
+        "Breadcrumbs",
         "✓ Sticky Lines",
     ] {
         assert!(

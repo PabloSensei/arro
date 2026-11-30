@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -22,25 +22,26 @@ use crate::editor::{ENCODINGS, IndentChoice, LINE_ENDS};
 use crate::settings::Settings;
 use crate::split::SplitNode;
 use crate::window::{
-    AI_CLIENTS, AI_TOOL, AboutApp, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction, BringAllToFront,
-    BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp, ChooseDebugConfiguration,
-    ChooseRunConfiguration, CloseTab, Compile, CopyElement, DATABASE_TOOL, DEBUG_TOOL, Debug,
-    Dismiss, DockSide, EditBreakpoint, Evaluate, FILE_NEW_COMMANDS, FocusNextGroup,
-    FocusPreviousGroup, ForceRunToCursor, ForceStepInto, ForceStepOver, FullyExpandTreeNode,
-    GenerateSources, GotoRelated, HTTP_TOOL, HideApp, HideCoverage, HideOtherApps, HideToolWindow,
-    LOG_TOOL, MenuRow, MinimizeWindow, MoveToOtherGroup, NewElementSamePlace, NextProblem,
-    NextProjectWindow, NextTab, OpenFolder, Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab,
-    PreviousProblem, PreviousProjectWindow, ProjectStructure, PushChanges, QuickEvaluate, QuitApp,
-    RUN_TOOL, RebuildProject, ReopenTab, Rerun, RerunTests, ResizeStep, ResizeToolWindowDown,
-    ResizeToolWindowLeft, ResizeToolWindowRight, ResizeToolWindowUp, Resume, Run,
-    RunTestsWithCoverage, RunTestsWithProfiler, RunToCursor, RunWithCoverage, SERVICES_TOOL,
-    STRUCTURE_TOOL, SaveAll, SelectInProject, ShowAllApps, ShowBranches, ShowCommit,
-    ShowExecutionPoint, ShowSearch, ShowSettings, SmartStepInto, SplitDown, SplitRight, StepInto,
-    StepOut, StepOver, Stop, StopBackgroundProcesses, Synchronize, TASKS_TOOL, TERMINAL_TOOL,
-    TabLeft, TabRight, ToggleAi, ToggleBookmarks, ToggleBreakpoint, ToggleCommit, ToggleCoverage,
-    ToggleDatabase, ToggleDebug, ToggleFullScreen, ToggleLog, ToggleProject, ToggleRun,
-    ToggleServices, ToggleStructure, ToggleTemporaryLineBreakpoint, ToggleTerminal, ToggleTheme,
-    ToggleUsages, USAGES_TOOL, UpdateProject, VcsQuickList, ViewBreakpoints, Workspace, ZoomWindow,
+    AI_CLIENTS, AI_TOOL, AboutApp, AddToVcs, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction,
+    BringAllToFront, BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp,
+    ChooseDebugConfiguration, ChooseRunConfiguration, CloseTab, Compile, CopyElement,
+    DATABASE_TOOL, DEBUG_TOOL, Debug, Dismiss, DockSide, EditBreakpoint, Evaluate,
+    FILE_NEW_COMMANDS, FocusNextGroup, FocusPreviousGroup, ForceRunToCursor, ForceStepInto,
+    ForceStepOver, FullyExpandTreeNode, GenerateSources, GotoRelated, HTTP_TOOL, HideApp,
+    HideCoverage, HideOtherApps, HideToolWindow, LOG_TOOL, MenuRow, MinimizeWindow,
+    MoveToOtherGroup, NewElementSamePlace, NextProblem, NextProjectWindow, NextTab, OpenFolder,
+    Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab, PreviousProblem, PreviousProjectWindow,
+    ProjectStructure, PushChanges, QuickEvaluate, QuitApp, RUN_TOOL, RebuildProject, ReopenTab,
+    Rerun, RerunTests, ResizeStep, ResizeToolWindowDown, ResizeToolWindowLeft,
+    ResizeToolWindowRight, ResizeToolWindowUp, Resume, Run, RunTestsWithCoverage,
+    RunTestsWithProfiler, RunToCursor, RunWithCoverage, SERVICES_TOOL, STRUCTURE_TOOL, SaveAll,
+    SelectInProject, ShowAllApps, ShowBranches, ShowCommit, ShowExecutionPoint, ShowSearch,
+    ShowSettings, SmartStepInto, SplitDown, SplitRight, StepInto, StepOut, StepOver, Stop,
+    StopBackgroundProcesses, Synchronize, TASKS_TOOL, TERMINAL_TOOL, TabLeft, TabRight, ToggleAi,
+    ToggleBookmarks, ToggleBreakpoint, ToggleCommit, ToggleCoverage, ToggleDatabase, ToggleDebug,
+    ToggleFullScreen, ToggleLog, ToggleProject, ToggleRun, ToggleServices, ToggleStructure,
+    ToggleTemporaryLineBreakpoint, ToggleTerminal, ToggleTheme, ToggleUsages, USAGES_TOOL,
+    UpdateProject, VcsQuickList, ViewBreakpoints, Workspace, ZoomWindow,
 };
 use crate::window::{
     ENDPOINTS_TOOL, RunWithProfiler, TODO_TOOL, ToggleEndpoints, ToggleHttp, ToggleProblems,
@@ -377,6 +378,17 @@ fn menu_bar_label(label: &SharedString, index: usize, alt: bool) -> Div {
         .children((!after.is_empty()).then(|| div().child(after.to_owned())))
 }
 
+/// The name the status bar gives the folder of the scratch files, as IDEA names it.
+pub(crate) const SCRATCHES: &str = "Scratches and Consoles";
+
+/// One segment of the path in the status bar: its label, the folder it opens a menu for
+/// (`None` for the file), and the icon of a file.
+pub(crate) struct PathCrumb {
+    pub(crate) label: String,
+    pub(crate) folder: Option<PathBuf>,
+    pub(crate) icon: Option<&'static str>,
+}
+
 /// Folders of `path` under `root`, then the file name.
 fn path_parts(root: &Path, path: &Path) -> Vec<String> {
     let relative = path.strip_prefix(root).unwrap_or(path);
@@ -384,6 +396,99 @@ fn path_parts(root: &Path, path: &Path) -> Vec<String> {
     parts
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect()
+}
+
+/// The parts of a path from its disk, with the disk and its slash as one segment: `E:\`
+/// rather than `E:` and `\`. A path on a system without disks starts with `/`.
+fn absolute_parts(path: &Path) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut disk: Option<String> = None;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => {
+                disk = Some(prefix.as_os_str().to_string_lossy().into_owned());
+            }
+            Component::RootDir => {
+                let label = match disk.take() {
+                    Some(disk) => format!("{disk}{}", std::path::MAIN_SEPARATOR),
+                    None => std::path::MAIN_SEPARATOR.to_string(),
+                };
+                parts.push(label);
+            }
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::CurDir | Component::ParentDir => {}
+        }
+    }
+    if parts.is_empty() {
+        parts.extend(path_parts(Path::new(""), path));
+    }
+    parts
+}
+
+/// The crumbs of the path of the active file in the status bar: `Scratches and Consoles`
+/// and the file name for a scratch file, `Scratches and Consoles` and the title of its tab
+/// for a console the IDE keeps in its state folder, the folders of the project under its
+/// name, or the whole path from its disk for a file that belongs to no project.
+pub(crate) fn path_crumbs(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    path: &Path,
+    title: &str,
+    icon: &'static str,
+) -> Vec<PathCrumb> {
+    let scratches = state_dir.join("scratches");
+    let mut crumbs = Vec::new();
+    if !path.starts_with(&scratches) && !path.starts_with(root) && path.starts_with(state_dir) {
+        // A console of a data source or of a shell lives in the state folder, whose path
+        // means nothing to the user.
+        return vec![
+            PathCrumb {
+                label: SCRATCHES.to_owned(),
+                folder: None,
+                icon: None,
+            },
+            PathCrumb {
+                label: title.to_owned(),
+                folder: None,
+                icon: Some(icon),
+            },
+        ];
+    }
+    let scratches = scratches.as_path();
+    let (base, parts) = if path.starts_with(scratches) {
+        crumbs.push(PathCrumb {
+            label: SCRATCHES.to_owned(),
+            folder: Some(scratches.to_path_buf()),
+            icon: None,
+        });
+        (scratches.to_path_buf(), path_parts(scratches, path))
+    } else if path.starts_with(root) {
+        crumbs.push(PathCrumb {
+            label: name.to_owned(),
+            folder: Some(root.to_path_buf()),
+            icon: Some("nodes/module"),
+        });
+        (root.to_path_buf(), path_parts(root, path))
+    } else {
+        // A file of no project starts at its disk, and every crumb joins onto the one
+        // before it, so the first folder is the one the disk names.
+        (PathBuf::new(), absolute_parts(path))
+    };
+    let count = parts.len();
+    let mut folder = base;
+    for (index, part) in parts.into_iter().enumerate() {
+        let is_file = index + 1 == count;
+        if !is_file {
+            folder = folder.join(&part);
+        }
+        crumbs.push(PathCrumb {
+            label: part,
+            folder: (!is_file).then(|| folder.clone()),
+            icon: is_file.then_some(icon),
+        });
+    }
+    crumbs
 }
 
 /// One row of the menu a path crumb of the status bar opens.
@@ -505,15 +610,46 @@ const MENU_ICONS: &[(&str, &str)] = &[
     ("Update Project...", "general/refresh"),
     ("Fetch", "general/download"),
     ("Show History", "general/history"),
+    ("Local History", "general/history"),
     ("Local History...", "general/history"),
     ("Rollback", "general/rollback"),
+    ("Rollback Lines", "general/rollback"),
+    ("Branches...", "general/tag"),
+    ("Open", "general/openInToolWindow"),
+    ("Open In...", "general/openInToolWindow"),
+    ("Open in Terminal", "toolwindows/terminal"),
+    ("Reveal in Explorer", "general/locate"),
+    ("Compare With...", "general/compare"),
+    ("Compare with Clipboard", "general/diff"),
+    ("Copy Path", "general/link"),
+    ("Copy Reference", "general/link"),
     ("Cut", "general/cut"),
     ("Copy", "general/copy"),
     ("Paste", "general/paste"),
+    ("Paste History...", "general/history"),
     ("Delete", "general/delete"),
     ("Delete...", "general/delete"),
+    ("Find Usages", "codeInsight/search"),
     ("Find...", "general/search"),
     ("Replace...", "general/replace"),
+    ("Go to Declaration", "general/arrowRight"),
+    ("Go to Implementation", "general/openInToolWindow"),
+    ("Go to Super Method", "general/arrowUp"),
+    ("Show Diagram", "toolwindows/structure"),
+    ("Generate Sequence Diagram", "general/arrowRight"),
+    ("Analyze Stack Trace...", "general/logs"),
+    ("Run Selection in Terminal", "toolwindows/terminal"),
+    ("Add Inline Watch", "debug/evaluate"),
+    ("Close", "general/close"),
+    ("Close Other Tabs", "general/close"),
+    ("Close All Tabs", "general/close"),
+    ("Pin Tab", "general/pin"),
+    ("Unpin Tab", "general/pin"),
+    ("Split Right", "general/editorAndPreview"),
+    ("Split Down", "general/editorOnly"),
+    ("Move to Other Group", "general/arrowRight"),
+    ("Reload from Disk", "general/refresh"),
+    ("Unsplit", "general/editorOnly"),
     ("Settings...", "general/settings"),
     ("New File", "general/newFile"),
     ("New Directory", "general/newFolder"),
@@ -528,10 +664,13 @@ pub(crate) fn with_menu_icons(entries: &mut [MenuEntry]) {
         if entry.icon.is_none() && entry.submenu.is_empty() {
             let label = entry.label.as_ref();
             let name = label.split(" '").next().unwrap_or(label);
-            entry.icon = MENU_ICONS
-                .iter()
-                .find(|(row, _)| *row == name)
-                .map(|(_, icon)| *icon);
+            if let Some((_, icon)) = MENU_ICONS.iter().find(|(row, _)| *row == name) {
+                entry.icon = Some(icon);
+                entry.colored_icon = matches!(
+                    *icon,
+                    "run/run" | "run/debug" | "run/coverage" | "run/profiler" | "run/stop"
+                );
+            }
         }
         with_menu_icons(&mut entry.submenu);
     }
@@ -582,6 +721,9 @@ impl Workspace {
         let project_open = self.tool_open(PROJECT_TOOL);
         let run_open = self.tool_open(RUN_TOOL);
         let commit_open = self.tool_open(COMMIT_TOOL);
+        let non_modal_commit = cx
+            .try_global::<Settings>()
+            .is_none_or(|settings| settings.git_non_modal_commit);
         let log_open = self.tool_open(LOG_TOOL);
         let structure_open = self.tool_open(STRUCTURE_TOOL);
         let terminal_open = self.tool_open(TERMINAL_TOOL);
@@ -614,17 +756,19 @@ impl Workspace {
                         )
                         .on_click(toggle(PROJECT_TOOL)),
                     )
-                    .child(
-                        button(
-                            "s-commit",
-                            "toolwindows/commit",
-                            "Commit",
-                            Some("workspace::ToggleCommit"),
-                            commit_open,
-                            theme,
+                    .when(non_modal_commit, |this| {
+                        this.child(
+                            button(
+                                "s-commit",
+                                "toolwindows/commit",
+                                "Commit",
+                                Some("workspace::ToggleCommit"),
+                                commit_open,
+                                theme,
+                            )
+                            .on_click(toggle(COMMIT_TOOL)),
                         )
-                        .on_click(toggle(COMMIT_TOOL)),
-                    )
+                    })
                     .child(separator())
                     .child(
                         button(
@@ -1152,9 +1296,7 @@ impl Workspace {
             .gap(px(SPACE_XS))
             .child(search)
             .child(settings);
-        let controls = cx
-            .try_global::<Settings>()
-            .is_none_or(|settings| settings.toolbar_visible);
+        let controls = toolbar_controls_shown(cx);
         let right = div()
             .relative()
             .flex()
@@ -1356,7 +1498,8 @@ impl Workspace {
                 .enumerate()
                 .map(|(index, name)| {
                     let weak = weak.clone();
-                    let temporary = state.is_temporary(index);
+                    // A temporary configuration reads like a stored one, as in IDEA: only its
+                    // faded icon and the Save row below tell them apart.
                     let entry = MenuEntry::new(name.clone(), move |window, cx| {
                         weak.update(cx, |this, cx| {
                             this.select_run(index, window, cx);
@@ -1366,8 +1509,12 @@ impl Workspace {
                         })
                         .ok();
                     })
-                    .icon("run/run");
-                    if temporary { entry.muted() } else { entry }
+                    .icon("run/run")
+                    .colored_icon();
+                    match state.is_temporary(index) {
+                        true => entry.faded_icon(),
+                        false => entry,
+                    }
                 })
                 .collect()
         };
@@ -1375,12 +1522,12 @@ impl Workspace {
             && let Some(name) = state.configs.get(index)
         {
             let save = weak.clone();
-            entries.push(
-                MenuEntry::new(format!("Save '{name}' Configuration"), move |window, cx| {
+            entries.push(MenuEntry::new(
+                format!("Save '{name}' Configuration"),
+                move |window, cx| {
                     save.update(cx, |this, cx| this.save_run(window, cx)).ok();
-                })
-                .icon("general/check"),
-            );
+                },
+            ));
         }
         let build = weak.clone();
         entries.push(MenuEntry::separator());
@@ -1486,7 +1633,7 @@ impl Workspace {
             MenuEntry::new("Copy Path", move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
             })
-            .icon("general/copy"),
+            .icon("general/link"),
             MenuEntry::new("Reveal in Explorer", move |_, cx| {
                 ui_kit::reveal_path(cx, &path)
             }),
@@ -1528,6 +1675,9 @@ impl Workspace {
         };
         if let (Some(keys), Some(shortcut)) = (self.key_of_key(id), self.shortcut_of_key(id)) {
             entry = entry.shortcut(shortcut).keys(keys);
+        }
+        if let Some(icon) = self.command_icons.get(id) {
+            entry = entry.icon(icon);
         }
         entry
     }
@@ -1687,8 +1837,38 @@ impl Workspace {
         crate::native_menu::menus(self.info().name, &sections)
     }
 
-    /// The sections of the main menu, in IDEA's order, with the rows the window can run.
+    /// The sections of the main menu, in IDEA's order, with the rows the window can run. A
+    /// project outside any Git repository has the VCS section in place of Git.
     pub fn main_menu(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        self.menu_sections(cx, self.no_repository)
+    }
+
+    /// The main menu with the Git section whatever the project is: the keymap and Find Action
+    /// list every row of it.
+    pub fn full_main_menu(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+        self.menu_sections(cx, false)
+    }
+
+    /// The VCS section of a project outside any Git repository: the rows of IDEA's VCS menu
+    /// that make sense before there is one. The rows of the repository wait for it.
+    fn vcs_menu(&self, weak: &WeakEntity<Workspace>) -> MenuEntry {
+        let mut rows = vec![self.command_row(weak, "git.init", "Create Git Repository...")];
+        if self.commands().get("git.clone").is_some() {
+            rows.push(self.command_row(weak, "git.clone", "Get from Version Control..."));
+        }
+        rows.push(MenuEntry::separator());
+        rows.push(MenuEntry::submenu(
+            "Local History",
+            vec![
+                self.command_row(weak, "local_history.show", "Show History"),
+                self.command_row(weak, "local_history.show_project", "Show Project History"),
+                self.command_row(weak, "local_history.put_label", "Put Label..."),
+            ],
+        ));
+        MenuEntry::submenu("VCS", rows)
+    }
+
+    fn menu_sections(&self, cx: &mut Context<Self>, without_repository: bool) -> Vec<MenuEntry> {
         let weak = cx.weak_entity();
         let command = |id: &'static str, label: &'static str| self.command_row(&weak, id, label);
 
@@ -1802,17 +1982,24 @@ impl Workspace {
         let file = MenuEntry::submenu(
             "File",
             vec![
-                self.action_row("Open Folder...", OpenFolder),
                 MenuEntry::submenu("New", {
                     let mut new = vec![command("file.new_project", "Project...")];
                     new.extend(self.new_file_entries(&weak));
                     new
                 }),
                 command("file.open", "Open..."),
+                MenuEntry::submenu("Open Recent", recent),
+                {
+                    let weak = weak.clone();
+                    MenuEntry::new("Close Project", move |window, cx| {
+                        weak.update(cx, |this, cx| this.close_project(window, cx))
+                            .ok();
+                    })
+                },
+                MenuEntry::separator(),
+                self.action_row("Open Folder...", OpenFolder),
                 self.action_row("Save All", SaveAll),
                 command(workspace_keys::SAVE_AS, "Save As..."),
-                MenuEntry::separator(),
-                MenuEntry::submenu("Open Recent", recent),
                 MenuEntry::separator(),
                 command(crate::window::TRUST_PROJECT_COMMAND, "Trust Project..."),
                 command("file.forget_trust", "Forget Trust"),
@@ -1831,13 +2018,6 @@ impl Workspace {
                 MenuEntry::separator(),
                 self.action_row("Settings...", ShowSettings),
                 self.action_row("Project Structure...", ProjectStructure),
-                {
-                    let weak = weak.clone();
-                    MenuEntry::new("Close Project", move |window, cx| {
-                        weak.update(cx, |this, cx| this.close_project(window, cx))
-                            .ok();
-                    })
-                },
                 command("app.exit", "Exit"),
                 MenuEntry::separator(),
                 MenuEntry::submenu(
@@ -1854,30 +2034,20 @@ impl Workspace {
             ],
         );
 
-        let edit = MenuEntry::submenu(
-            "Edit",
+        let find = MenuEntry::submenu(
+            "Find",
             vec![
-                command(editor_keys::UNDO, "Undo"),
-                command(editor_keys::REDO, "Redo"),
-                MenuEntry::separator(),
-                command(editor_keys::CUT, "Cut"),
-                command(editor_keys::COPY, "Copy"),
-                command(editor_keys::PASTE, "Paste"),
-                command(editor_keys::PASTE_HISTORY, "Paste History..."),
-                command(editor_keys::DELETE, "Delete"),
-                MenuEntry::separator(),
                 command(editor_keys::FIND, "Find..."),
+                command(editor_keys::REPLACE, "Replace..."),
                 command(editor_keys::FIND_NEXT, "Find Next"),
                 command(editor_keys::FIND_PREVIOUS, "Find Previous"),
-                command(editor_keys::REPLACE, "Replace..."),
+                MenuEntry::separator(),
                 command(workspace_keys::FIND_IN_FILES, "Find in Files..."),
                 command(workspace_keys::REPLACE_IN_FILES, "Replace in Files..."),
+                MenuEntry::separator(),
                 command("workspace.search_structurally", "Search Structurally..."),
                 command("workspace.replace_structurally", "Replace Structurally..."),
                 MenuEntry::separator(),
-                command(editor_keys::SELECT_ALL, "Select All"),
-                command(editor_keys::EXTEND_SELECTION, "Extend Selection"),
-                command(editor_keys::SHRINK_SELECTION, "Shrink Selection"),
                 command(
                     editor_keys::SELECT_NEXT_OCCURRENCE,
                     "Add Selection for Next Occurrence",
@@ -1886,26 +2056,35 @@ impl Workspace {
                     editor_keys::SELECT_ALL_OCCURRENCES,
                     "Select All Occurrences",
                 ),
+            ],
+        );
+
+        let edit = MenuEntry::submenu(
+            "Edit",
+            vec![
+                command(editor_keys::UNDO, "Undo"),
+                command(editor_keys::REDO, "Redo"),
+                MenuEntry::separator(),
+                command(editor_keys::CUT, "Cut"),
+                command(editor_keys::COPY, "Copy"),
+                command(editor_keys::COPY_REFERENCE, "Copy Reference"),
+                command(editor_keys::PASTE, "Paste"),
+                command(editor_keys::PASTE_HISTORY, "Paste History..."),
+                command(editor_keys::DELETE, "Delete"),
+                MenuEntry::separator(),
+                find,
+                MenuEntry::separator(),
+                command(editor_keys::SELECT_ALL, "Select All"),
+                command(editor_keys::EXTEND_SELECTION, "Extend Selection"),
+                command(editor_keys::SHRINK_SELECTION, "Shrink Selection"),
                 command(editor_keys::COLUMN_MODE, "Column Selection Mode"),
                 MenuEntry::separator(),
-                command(editor_keys::DUPLICATE, "Duplicate Line"),
-                command(editor_keys::DELETE_LINE, "Delete Line"),
-                command(editor_keys::MOVE_LINE_UP, "Move Line Up"),
-                command(editor_keys::MOVE_LINE_DOWN, "Move Line Down"),
                 command(editor_keys::JOIN_LINES, "Join Lines"),
-                command(editor_keys::TOGGLE_COMMENT, "Comment Line"),
-                command(editor_keys::BLOCK_COMMENT, "Comment Block"),
-                command(editor_keys::COMPLETE_STATEMENT, "Complete Statement"),
-                MenuEntry::separator(),
-                command(editor_keys::REFORMAT, "Reformat Code"),
-                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
-                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
-                command(editor_keys::TOGGLE_CASE, "Toggle Case"),
+                command(editor_keys::DUPLICATE, "Duplicate Line or Selection"),
+                command(editor_keys::DELETE_LINE, "Delete Line"),
                 command(editor_keys::INDENT_SELECTION, "Indent Selection"),
-                command(editor_keys::UNINDENT, "Unindent Selection"),
-                MenuEntry::separator(),
-                command(editor_keys::SORT_LINES, "Sort Lines"),
-                command(editor_keys::REVERSE_LINES, "Reverse Lines"),
+                command(editor_keys::UNINDENT, "Unindent Line or Selection"),
+                command(editor_keys::TOGGLE_CASE, "Toggle Case"),
                 MenuEntry::submenu(
                     "Convert Indents",
                     vec![
@@ -1913,6 +2092,9 @@ impl Workspace {
                         command(editor_keys::CONVERT_INDENTS_TO_TABS, "To Tabs"),
                     ],
                 ),
+                command(editor_keys::SORT_LINES, "Sort Lines"),
+                command(editor_keys::REVERSE_LINES, "Reverse Lines"),
+                MenuEntry::separator(),
                 command("editor.toggle_read_only", "Toggle Read-Only Attribute"),
             ],
         );
@@ -2011,9 +2193,6 @@ impl Workspace {
                 command(editor_keys::GOTO_TYPE_DECLARATION, "Type Declaration"),
                 command(editor_keys::CALL_HIERARCHY, "Call Hierarchy"),
                 command(editor_keys::QUICK_DEFINITION, "Quick Definition"),
-                command(editor_keys::COPY_REFERENCE, "Copy Reference"),
-                command(editor_keys::OVERRIDE_METHODS, "Override Methods..."),
-                command(editor_keys::IMPLEMENT_METHODS, "Implement Methods..."),
                 command(editor_keys::METHOD_HIERARCHY, "Method Hierarchy"),
             ],
         );
@@ -2021,6 +2200,10 @@ impl Workspace {
         let code = MenuEntry::submenu(
             "Code",
             vec![
+                // As in IDEA, the Code menu starts with the members a class takes over.
+                command(editor_keys::OVERRIDE_METHODS, "Override Methods..."),
+                command(editor_keys::IMPLEMENT_METHODS, "Implement Methods..."),
+                MenuEntry::separator(),
                 command(editor_keys::SHOW_ACTIONS, "Show Context Actions"),
                 command(editor_keys::GENERATE, "Generate..."),
                 command(editor_keys::INSERT_TEMPLATE, "Insert Live Template..."),
@@ -2029,21 +2212,6 @@ impl Workspace {
                     "Code Completion",
                     vec![command(editor_keys::COMPLETE, "Basic")],
                 ),
-                MenuEntry::separator(),
-                command(editor_keys::TOGGLE_COMMENT, "Comment Line"),
-                command(editor_keys::BLOCK_COMMENT, "Comment Block"),
-                command(editor_keys::REFORMAT, "Reformat Code"),
-                command(workspace_keys::SHOW_REFORMAT_DIALOG, "Reformat File..."),
-                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
-                command(editor_keys::SORT_MEMBERS, "Sort Members"),
-                command(editor_keys::ADD_FINAL_MODIFIERS, "Add final Modifiers"),
-                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
-                MenuEntry::separator(),
-                command(workspace_keys::INSPECT_CODE, "Inspect Code..."),
-                command(workspace_keys::RUN_INSPECTION, "Run Inspection by Name..."),
-                command(workspace_keys::CODE_CLEANUP, "Code Cleanup..."),
-                MenuEntry::separator(),
-                command("workspace.analyze_stack_trace", "Analyze Stack Trace..."),
                 MenuEntry::separator(),
                 MenuEntry::submenu(
                     "Folding",
@@ -2054,6 +2222,30 @@ impl Workspace {
                         command(editor_keys::UNFOLD_ALL, "Unfold All"),
                     ],
                 ),
+                MenuEntry::separator(),
+                command(editor_keys::MOVE_STATEMENT_DOWN, "Move Statement Down"),
+                command(editor_keys::MOVE_STATEMENT_UP, "Move Statement Up"),
+                command(editor_keys::MOVE_LINE_DOWN, "Move Line Down"),
+                command(editor_keys::MOVE_LINE_UP, "Move Line Up"),
+                MenuEntry::separator(),
+                command(editor_keys::TOGGLE_COMMENT, "Comment with Line Comment"),
+                command(editor_keys::BLOCK_COMMENT, "Comment with Block Comment"),
+                MenuEntry::separator(),
+                command(editor_keys::REFORMAT, "Reformat Code"),
+                command(workspace_keys::SHOW_REFORMAT_DIALOG, "Reformat File..."),
+                command(editor_keys::AUTO_INDENT, "Auto-Indent Lines"),
+                command(editor_keys::OPTIMIZE_IMPORTS, "Optimize Imports"),
+                command(editor_keys::SORT_MEMBERS, "Sort Members"),
+                command(editor_keys::ADD_FINAL_MODIFIERS, "Add final Modifiers"),
+                command(
+                    editor_keys::COMPLETE_STATEMENT,
+                    "Complete Current Statement",
+                ),
+                MenuEntry::separator(),
+                command(workspace_keys::INSPECT_CODE, "Inspect Code..."),
+                command(workspace_keys::RUN_INSPECTION, "Run Inspection by Name..."),
+                command(workspace_keys::CODE_CLEANUP, "Code Cleanup..."),
+                command("workspace.analyze_stack_trace", "Analyze Stack Trace..."),
             ],
         );
 
@@ -2130,15 +2322,21 @@ impl Workspace {
         let build = MenuEntry::submenu("Build", build_rows);
 
         let run_state = self.run_state(cx);
-        let profile_label = match run_state.selected {
-            Some(_) => format!("Profile '{}'", run_state.label()),
-            None => "Profile".to_owned(),
+        let named = |verb: &str| match run_state.selected {
+            Some(_) => format!("{verb} '{}'", run_state.label()),
+            None => verb.to_owned(),
         };
+        let profile_label = named("Profile");
+        // Stop and the steps of the debugger wait for something to stop or a paused
+        // session, as IDEA greys them out otherwise.
+        let debug_state = self.debug_state(cx);
+        let can_stop = run_state.running || debug_state.active;
+        let paused = debug_state.active && debug_state.stopped;
         let run = MenuEntry::submenu(
             "Run",
             vec![
-                self.action_row("Run", Run),
-                self.action_row("Debug", Debug),
+                self.action_row_named(named("Run"), Run),
+                self.action_row_named(named("Debug"), Debug),
                 self.action_row("Run with Coverage", RunWithCoverage),
                 self.action_row_named(profile_label, RunWithProfiler),
                 self.action_row("Run Tests with Coverage", RunTestsWithCoverage),
@@ -2149,15 +2347,17 @@ impl Workspace {
                 self.action_row("Rerun Tests", RerunTests),
                 command("window.rerun_failed_tests", "Rerun Failed Tests"),
                 MenuEntry::separator(),
-                self.action_row("Stop", Stop),
+                self.action_row("Stop", Stop).enabled(can_stop),
                 self.action_row("Stop Background Processes", StopBackgroundProcesses),
                 MenuEntry::separator(),
-                self.action_row("Step Over", StepOver),
-                self.action_row("Force Step Over", ForceStepOver),
-                self.action_row("Step Into", StepInto),
-                self.action_row("Step Out", StepOut),
-                self.action_row("Resume", Resume),
-                self.action_row("Evaluate Expression...", Evaluate),
+                self.action_row("Step Over", StepOver).enabled(paused),
+                self.action_row("Force Step Over", ForceStepOver)
+                    .enabled(paused),
+                self.action_row("Step Into", StepInto).enabled(paused),
+                self.action_row("Step Out", StepOut).enabled(paused),
+                self.action_row("Resume", Resume).enabled(paused),
+                self.action_row("Evaluate Expression...", Evaluate)
+                    .enabled(paused),
                 self.action_row("Toggle Breakpoint", ToggleBreakpoint),
                 self.action_row("Toggle Temporary Breakpoint", ToggleTemporaryLineBreakpoint),
                 self.action_row("View Breakpoints...", ViewBreakpoints),
@@ -2184,6 +2384,7 @@ impl Workspace {
                 command("git.fetch", "Fetch"),
                 self.action_row("Branches...", ShowBranches),
                 MenuEntry::separator(),
+                self.action_row("Add to VCS", AddToVcs),
                 command("git.stash", "Stash Changes..."),
                 command("git.unstash", "Unstash Changes..."),
                 command("git.conflicts", "Conflicts..."),
@@ -2251,6 +2452,11 @@ impl Workspace {
                 command(workspace_keys::PREVIOUS_CHANGE, "Show Previous Change"),
             ],
         );
+        let git = if without_repository {
+            self.vcs_menu(&weak)
+        } else {
+            git
+        };
 
         let editor_tabs = MenuEntry::submenu(
             "Editor Tabs",
@@ -2464,6 +2670,10 @@ impl Workspace {
                 this.menu_bar_hovered(index, *entered, window, cx)
             }))
             .child(measure)
+            .child(script_spot(
+                cx.has_global::<ScriptSpots>(),
+                format!("menu-bar-{index}"),
+            ))
             .child(label)
     }
 
@@ -2658,7 +2868,12 @@ impl Workspace {
             }
             match key {
                 "left" => self.menu_bar_step(open, -1, window, cx),
-                "right" => self.menu_bar_step(open, 1, window, cx),
+                "right" => {
+                    if self.menu_row_opens_submenu() {
+                        return false;
+                    }
+                    self.menu_bar_step(open, 1, window, cx)
+                }
                 _ => return false,
             }
             return true;
@@ -2690,6 +2905,16 @@ impl Workspace {
 
     fn menu_at_top(&self) -> bool {
         matches!(&self.overlay, Some(Overlay::Menu { state, .. }) if state.open_path().is_empty())
+    }
+
+    /// The highlighted row of an open section opens a submenu of its own, so the Right
+    /// arrow opens it rather than moving to the next section of the bar.
+    fn menu_row_opens_submenu(&self) -> bool {
+        matches!(
+            &self.overlay,
+            Some(Overlay::Menu { entries, state, .. })
+                if state.current(entries).is_some_and(MenuEntry::has_submenu)
+        )
     }
 
     fn menu_bar_move(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -3507,8 +3732,19 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleEndpoints, window, cx| {
                 this.toggle_tool(ENDPOINTS_TOOL, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &AddToVcs, window, cx| {
+                // Ctrl+Alt+A outside the tree of changes adds the current file to Git.
+                this.run_command("git.add_to_vcs", window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleCommit, window, cx| {
-                this.toggle_tool(COMMIT_TOOL, window, cx)
+                // With the non-modal commit interface off the Commit window does not exist,
+                // and Alt+0 leaves the window as it is.
+                if cx
+                    .try_global::<Settings>()
+                    .is_none_or(|settings| settings.git_non_modal_commit)
+                {
+                    this.toggle_tool(COMMIT_TOOL, window, cx)
+                }
             }))
             .on_action(cx.listener(|this, _: &ToggleLog, window, cx| {
                 let moved = this.activate_tool(LOG_TOOL, cx);
@@ -4014,12 +4250,15 @@ impl Render for TabBarView {
                 .iter()
                 .enumerate()
                 .map(|(index, item)| {
+                    let status = (item.editor.status)(cx);
                     (
                         index,
-                        (item.editor.status)(cx).dirty,
+                        status.dirty,
+                        status.deleted,
                         item.pinned,
                         item.title.clone(),
                         item.icon,
+                        item.path.clone(),
                     )
                 })
                 .collect::<Vec<_>>();
@@ -4030,71 +4269,75 @@ impl Render for TabBarView {
             self.shown_dirty = tabs.iter().map(|tab| tab.1).collect();
         }
         let pane = self.pane;
-        let items = tabs.into_iter().map(|(index, dirty, pinned, title, icon)| {
-            let id = tab_id(pane, index);
-            let style = TabStyle {
-                id: ("tab", id).into(),
-                close_id: ("tab-close", id).into(),
-                group: format!("tab-{id}").into(),
-                label: title.clone(),
-                icon,
-                selected: index == active,
-                dirty,
-                pinned,
-            };
-            // The dot of a pinned tab unpins it, the cross of another one closes it.
-            let close = cx.listener(move |this, _: &ClickEvent, window, cx| {
-                cx.stop_propagation();
-                this.defer_change(window, cx, move |workspace, window, cx| {
-                    if pinned {
-                        workspace.toggle_pin(pane, index, window, cx);
-                    } else {
-                        workspace.close_tab(pane, index, window, cx);
-                    }
+        let items = tabs
+            .into_iter()
+            .map(|(index, dirty, deleted, pinned, title, icon, path)| {
+                let id = tab_id(pane, index);
+                let style = TabStyle {
+                    id: ("tab", id).into(),
+                    close_id: ("tab-close", id).into(),
+                    group: format!("tab-{id}").into(),
+                    label: title.clone(),
+                    tooltip: path.display().to_string().into(),
+                    icon,
+                    selected: index == active,
+                    dirty,
+                    deleted,
+                    pinned,
+                };
+                // The dot of a pinned tab unpins it, the cross of another one closes it.
+                let close = cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.defer_change(window, cx, move |workspace, window, cx| {
+                        if pinned {
+                            workspace.toggle_pin(pane, index, window, cx);
+                        } else {
+                            workspace.close_tab(pane, index, window, cx);
+                        }
+                    });
                 });
-            });
-            let dragged = DraggedTab { pane, index, title };
-            let select_workspace = self.workspace.clone();
-            let menu_workspace = self.workspace.clone();
-            tab(style, close, &theme)
-                .debug_selector(move || format!("tab-{pane}-{index}"))
-                .on_click(cx.listener(move |_, _, window, cx| {
-                    select_workspace
-                        .update(cx, |workspace, cx| {
-                            workspace.select_tab(pane, index, window, cx)
-                        })
-                        .ok();
-                }))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, window, cx| {
-                        this.defer_change(window, cx, move |workspace, window, cx| {
-                            workspace.close_tab(pane, index, window, cx)
-                        });
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |_, event: &MouseDownEvent, _, cx| {
-                        menu_workspace
+                let dragged = DraggedTab { pane, index, title };
+                let select_workspace = self.workspace.clone();
+                let menu_workspace = self.workspace.clone();
+                tab(style, close, &theme)
+                    .debug_selector(move || format!("tab-{pane}-{index}"))
+                    .on_click(cx.listener(move |_, _, window, cx| {
+                        select_workspace
                             .update(cx, |workspace, cx| {
-                                workspace.show_tab_menu(pane, index, event.position, cx)
+                                workspace.select_tab(pane, index, window, cx)
                             })
                             .ok();
-                    }),
-                )
-                .on_drag(dragged, |dragged, _, _, cx| {
-                    let title = dragged.title.clone();
-                    cx.new(|_| TabDragPreview(title))
-                })
-                .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(selection))
-                .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
-                    let from = (dragged.pane, dragged.index);
-                    this.defer_change(window, cx, move |workspace, window, cx| {
-                        workspace.move_tab(from, (pane, index), window, cx)
-                    });
-                }))
-        });
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, window, cx| {
+                            this.defer_change(window, cx, move |workspace, window, cx| {
+                                workspace.close_tab(pane, index, window, cx)
+                            });
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |_, event: &MouseDownEvent, _, cx| {
+                            menu_workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.show_tab_menu(pane, index, event.position, cx)
+                                })
+                                .ok();
+                        }),
+                    )
+                    .on_drag(dragged, |dragged, _, _, cx| {
+                        let title = dragged.title.clone();
+                        cx.new(|_| TabDragPreview(title))
+                    })
+                    .drag_over::<DraggedTab>(move |style, _, _, _| style.bg(selection))
+                    .on_drop(cx.listener(move |this, dragged: &DraggedTab, window, cx| {
+                        let from = (dragged.pane, dragged.index);
+                        this.defer_change(window, cx, move |workspace, window, cx| {
+                            workspace.move_tab(from, (pane, index), window, cx)
+                        });
+                    }))
+            });
         let strip = div()
             .id(("tabs", pane))
             .debug_selector(move || format!("tabs-{pane}"))
@@ -4134,6 +4377,19 @@ impl Render for TabBarView {
     }
 }
 
+/// Whether the toolbar of the title bar shows its controls: the project, the branch, the run
+/// widget and the tools. The status bar leaves the branch out while the title bar shows it.
+fn toolbar_controls_shown(cx: &App) -> bool {
+    cx.try_global::<Settings>()
+        .is_none_or(|settings| settings.toolbar_visible)
+}
+
+/// Whether a line of the language status says that the server is ready, which the status bar
+/// leaves out.
+fn language_is_ready(text: &str) -> bool {
+    text.ends_with("ready")
+}
+
 /// The status bar of the window. It shows the active tab, the branch and the state of the
 /// editor, and follows them without redrawing the window.
 pub(crate) struct StatusBarView {
@@ -4171,6 +4427,7 @@ impl Render for StatusBarView {
         let (
             name,
             root,
+            state_dir,
             active,
             language_status,
             language_details,
@@ -4193,9 +4450,10 @@ impl Render for StatusBarView {
             (
                 workspace.name.clone(),
                 workspace.root.clone(),
+                workspace.state_dir().to_path_buf(),
                 workspace
                     .active_tab()
-                    .map(|tab| (tab.path.clone(), tab.icon)),
+                    .map(|tab| (tab.path.clone(), tab.title.to_string(), tab.icon)),
                 workspace.language_status.clone(),
                 workspace.language_details.is_some(),
                 workspace.language_action,
@@ -4218,6 +4476,10 @@ impl Render for StatusBarView {
         {
             self.shown_caret = status.as_ref().map(|status| status.caret.clone());
         }
+        let code_crumbs = status
+            .as_ref()
+            .map(|status| status.crumbs.clone())
+            .unwrap_or_default();
         let mut path = div()
             .flex()
             .items_center()
@@ -4225,45 +4487,48 @@ impl Render for StatusBarView {
             .flex_1()
             .min_w_0()
             .overflow_hidden();
-        let root_menu = root.clone();
-        path = path.child(
-            crumb(0usize, Some("nodes/module"), name, &theme).on_click(cx.listener(
-                move |this, event: &ClickEvent, _window, cx| {
-                    let folder = root_menu.clone();
-                    let position = event.position();
-                    this.workspace
+        let crumbs = match &active {
+            Some((file, title, icon)) => path_crumbs(&root, &state_dir, &name, file, title, icon),
+            // A window without a file names the project alone.
+            None => vec![PathCrumb {
+                label: name.to_string(),
+                folder: Some(root.clone()),
+                icon: Some("nodes/module"),
+            }],
+        };
+        for (index, item) in crumbs.into_iter().enumerate() {
+            let mut element = crumb(index, item.icon, item.label, &theme);
+            if let Some(folder) = item.folder {
+                element = element.cursor_pointer().on_click(cx.listener(
+                    move |this, event: &ClickEvent, _window, cx| {
+                        let folder = folder.clone();
+                        let position = event.position();
+                        this.workspace
+                            .update(cx, |workspace, cx| {
+                                workspace.show_folder_menu(folder, position, cx)
+                            })
+                            .ok();
+                    },
+                ));
+            }
+            path = path.child(crumb_separator(&theme)).child(element);
+        }
+        // The declarations around the caret close the path, each with the icon of its kind.
+        // A click puts the caret on the declaration.
+        for (index, code) in code_crumbs.into_iter().enumerate() {
+            let workspace = self.workspace.clone();
+            let (line, column) = (code.line, code.column);
+            let element = crumb(("st-crumb", index), Some(code.icon), code.label, &theme)
+                .debug_selector(move || format!("st-crumb-{index}"))
+                .cursor_pointer()
+                .on_click(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+                    workspace
                         .update(cx, |workspace, cx| {
-                            workspace.show_folder_menu(folder, position, cx)
+                            workspace.go_to_caret(line, column, window, cx)
                         })
                         .ok();
-                },
-            )),
-        );
-        if let Some((file, icon)) = &active {
-            let parts = path_parts(&root, file);
-            let count = parts.len();
-            let mut folder = root.clone();
-            for (index, part) in parts.into_iter().enumerate() {
-                let leading = (index + 1 == count).then_some(*icon);
-                let is_file = index + 1 == count;
-                let mut element = crumb(index + 1, leading, part.clone(), &theme);
-                if !is_file {
-                    folder = folder.join(&part);
-                    let child = folder.clone();
-                    element = element.cursor_pointer().on_click(cx.listener(
-                        move |this, event: &ClickEvent, _window, cx| {
-                            let folder = child.clone();
-                            let position = event.position();
-                            this.workspace
-                                .update(cx, |workspace, cx| {
-                                    workspace.show_folder_menu(folder, position, cx)
-                                })
-                                .ok();
-                        },
-                    ));
-                }
-                path = path.child(crumb_separator(&theme)).child(element);
-            }
+                });
+            path = path.child(crumb_separator(&theme)).child(element);
         }
         let zoom = zoom_notice.map(|text| {
             status_widget("st-zoom", text, &theme).debug_selector(|| "st-zoom".to_owned())
@@ -4340,44 +4605,49 @@ impl Render for StatusBarView {
         let syncing = status_syncing.map(|text| {
             status_widget("st-sync", text, &theme).debug_selector(|| "st-sync".to_owned())
         });
-        let language = language_status.map(|text| {
-            // A server that is still starting or importing cannot answer: its line is
-            // shown in the warning colour, so the user sees why Ctrl+B waits.
-            let ready = text.ends_with("ready");
-            let widget = status_widget("st-language", text, &theme)
-                .debug_selector(|| "st-language".to_owned())
-                .when(!ready, |widget| widget.text_color(theme.warning_mark));
-            if let Some(action) = language_action {
-                let workspace = self.workspace.clone();
-                widget
-                    .cursor_pointer()
-                    .tooltip(|_, cx| tooltip("Click for details.", None, cx))
-                    .tooltip_show_delay(ui_kit::tooltip_show_delay())
-                    .on_click(cx.listener(move |_, _, window, cx| {
-                        let shown = workspace
-                            .update(cx, |workspace, cx| {
-                                workspace.run_command(action, window, cx)
-                            })
-                            .unwrap_or(false);
-                        if !shown {
+        // A ready server shows nothing. A server that is still starting or importing cannot
+        // answer: its line, or the error, is shown in the warning colour, so the user sees why
+        // Ctrl+B waits.
+        let language = language_status
+            .filter(|text| !language_is_ready(text))
+            .map(|text| {
+                let widget = status_widget("st-language", text, &theme)
+                    .debug_selector(|| "st-language".to_owned())
+                    .text_color(theme.warning_mark);
+                if let Some(action) = language_action {
+                    let workspace = self.workspace.clone();
+                    widget
+                        .cursor_pointer()
+                        .tooltip(|_, cx| tooltip("Click for details.", None, cx))
+                        .tooltip_show_delay(ui_kit::tooltip_show_delay())
+                        .on_click(cx.listener(move |_, _, window, cx| {
+                            let shown = workspace
+                                .update(cx, |workspace, cx| {
+                                    workspace.run_command(action, window, cx)
+                                })
+                                .unwrap_or(false);
+                            if !shown {
+                                workspace
+                                    .update(cx, |workspace, cx| workspace.show_language_help(cx))
+                                    .ok();
+                            }
+                        }))
+                } else if language_details {
+                    let workspace = self.workspace.clone();
+                    widget
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
                             workspace
                                 .update(cx, |workspace, cx| workspace.show_language_help(cx))
                                 .ok();
-                        }
-                    }))
-            } else if language_details {
-                let workspace = self.workspace.clone();
-                widget
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        workspace
-                            .update(cx, |workspace, cx| workspace.show_language_help(cx))
-                            .ok();
-                    }))
-            } else {
-                widget
-            }
-        });
+                        }))
+                } else {
+                    widget
+                }
+            });
+        // The title bar shows the branch while its controls are shown, so the status bar
+        // leaves it out then.
+        let branch = (!toolbar_controls_shown(cx)).then_some(branch).flatten();
         let branch = branch.map(|branch| {
             let workspace = self.workspace.clone();
             let anchor = branch_anchor.clone();
@@ -4482,10 +4752,11 @@ impl Render for StatusBarView {
                 .child(eol)
                 .child(encoding)
                 .child(indent)
-                .child(
+                // The mode is named only while it replaces the character under the caret.
+                .children((!status.insert.is_empty()).then(|| {
                     status_widget("st-insert", status.insert, &theme)
-                        .debug_selector(|| "st-insert".to_owned()),
-                )
+                        .debug_selector(|| "st-insert".to_owned())
+                }))
                 .children(read_only.then(|| {
                     status_widget("st-readonly", "Read-only", &theme)
                         .debug_selector(|| "st-readonly".to_owned())

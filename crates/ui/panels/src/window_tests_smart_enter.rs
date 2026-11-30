@@ -184,29 +184,6 @@ fn right_click_text(
     draw(cx, window);
 }
 
-/// Clicks the row of the open menu whose label is `label`.
-fn click_menu_row(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &str) {
-    let index = window
-        .read_with(cx, |workspace, _| {
-            workspace
-                .menu_entries()
-                .and_then(|entries| entries.iter().position(|entry| entry.label == label))
-        })
-        .unwrap()
-        .unwrap_or_else(|| panic!("the menu has no row {label}"));
-    // The test platform looks its selectors up by a static name.
-    let selector: &'static str = Box::leak(format!("menu-{index}").into_boxed_str());
-    let mut visual = VisualTestContext::from_window(window.into(), cx);
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("no element {selector} on screen"))
-        .center();
-    visual.simulate_click(bounds, Modifiers::default());
-    drop(visual);
-    cx.run_until_parked();
-    draw(cx, window);
-}
-
 fn clipboard(cx: &TestAppContext) -> Option<String> {
     cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
 }
@@ -359,8 +336,14 @@ fn the_editor_menu_offers_folding_and_copy_reference(cx: &mut TestAppContext) {
 
     let reference = entries
         .iter()
-        .find(|entry| entry.label == "Copy Reference")
-        .expect("the menu has Copy Reference");
+        .find(|entry| entry.label == "Copy / Paste Special")
+        .and_then(|special| {
+            special
+                .submenu
+                .iter()
+                .find(|entry| entry.label == "Copy Reference")
+        })
+        .expect("the menu has Copy Reference under Copy / Paste Special");
     assert!(reference.on_click.is_some(), "Copy Reference is enabled");
     assert_eq!(
         reference.shortcut.as_deref(),
@@ -368,15 +351,25 @@ fn the_editor_menu_offers_folding_and_copy_reference(cx: &mut TestAppContext) {
         "the row names its key"
     );
 
-    for label in ["Analyze Stack Trace...", "Column Selection Mode"] {
-        assert!(
-            entries.iter().any(|entry| entry.label == label),
-            "the menu has {label}"
-        );
-    }
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry.label == "Column Selection Mode"),
+        "the menu has Column Selection Mode"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|entry| entry.label == "Analyze Stack Trace..."),
+        "Analyze Stack Trace lives in the Code menu of the window, not in the editor menu"
+    );
 
     // Copy Reference puts the reference of the place under the caret on the clipboard.
-    click_menu_row(cx, window, "Copy Reference");
+    crate::window_tests_menus::click_menu_path(
+        cx,
+        window,
+        &["Copy / Paste Special", "Copy Reference"],
+    );
     cx.run_until_parked();
     assert_eq!(clipboard(cx).as_deref(), Some("pkg.Class#method"));
     assert_eq!(buffer_of(cx, &view), TEXT, "the menu changes no text");

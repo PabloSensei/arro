@@ -43,17 +43,69 @@ pub struct Frame {
     pub column: u32,
 }
 
-/// A group of variables of one frame.
+/// A group of variables of one frame. `hint` is the `presentationHint` the adapter gave
+/// the group, such as `locals` or `arguments`; it is empty when the adapter gave none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scope {
     pub name: String,
     pub reference: i64,
     pub expensive: bool,
+    pub hint: String,
+}
+
+/// How the adapter presents a variable: its `kind` (`property`, `method`, `data`, ...) and
+/// its `attributes` (`static`, `constant`, ...). Both are empty when the adapter sent none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VariableHint {
+    pub kind: String,
+    pub attributes: Vec<String>,
+}
+
+impl VariableHint {
+    /// Whether the adapter marks the variable as static.
+    pub fn is_static(&self) -> bool {
+        self.attributes
+            .iter()
+            .any(|attribute| attribute == "static")
+    }
+}
+
+/// How a language shows a value it keeps in an object, such as a number in its box: the
+/// text of the value follows the identity of the object in the row of the variable, and
+/// the colour is the one of the kind of the value.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ValueShape {
+    /// The language has no shape for the type: the text stays as the adapter gives it.
+    #[default]
+    Plain,
+    /// A number: `{Box@12} 1`.
+    Number,
+    /// A character: `{Mark@12} 'a'`.
+    Character,
+    /// A truth value: `{Flag@12} true`.
+    Boolean,
+}
+
+/// The shape of a value of `type_name`, among the shapes the language gave for its boxed
+/// types. A type matches by its full name or by its name after the last dot, as an
+/// adapter names a type one way or the other.
+pub fn boxed_shape(types: &[(String, ValueShape)], type_name: &str) -> ValueShape {
+    let wanted = type_name.trim();
+    let simple = |name: &str| name.rsplit('.').next().unwrap_or_default().to_owned();
+    let wanted_simple = simple(wanted);
+    if wanted_simple.is_empty() {
+        return ValueShape::Plain;
+    }
+    types
+        .iter()
+        .find(|(name, _)| name == wanted || simple(name) == wanted_simple)
+        .map_or(ValueShape::Plain, |(_, shape)| *shape)
 }
 
 /// One variable or watch result. `reference` is the handle its children are asked with,
 /// zero when it has none. `evaluate_name` is the expression that names the value in the
-/// frame, when the adapter sends one.
+/// frame, when the adapter sends one. `shape` is how the language shows the value of the
+/// type, `Plain` when it has no shape of its own.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Variable {
     pub name: String,
@@ -61,6 +113,10 @@ pub struct Variable {
     pub type_name: String,
     pub reference: i64,
     pub evaluate_name: Option<String>,
+    /// The `presentationHint` of the variable, empty when the adapter sent none.
+    pub hint: VariableHint,
+    /// The shape of the value of `type_name`, `Plain` when the language showed none.
+    pub shape: ValueShape,
 }
 
 /// One watch expression and its last value.
@@ -343,6 +399,18 @@ pub enum Command {
     Continue,
     Pause,
     Next,
+    /// Steps over the current line by running to the first of the given lines the
+    /// program reaches, as the language names them, for the frames of the step and its
+    /// callers. The lines are breakpoints of the session only: they never reach the
+    /// window, and a stop of the stepping thread at its own depth reads as a step. A stop
+    /// of another thread on one of them, or a stop of the stepping thread in a deeper
+    /// frame, is no end of the step: that thread goes on and the window sees nothing,
+    /// unless a breakpoint of the user stands on that line, and then the stop is the
+    /// window's. An adapter whose own step runs the whole program interpreted is much
+    /// slower there.
+    StepOver {
+        groups: Vec<(PathBuf, Vec<u32>)>,
+    },
     StepIn,
     /// Steps into a call without the filters of the adapter: library code too.
     ForceStepIn,
@@ -767,5 +835,19 @@ mod tests {
         );
         assert_eq!(children_expression(&renderer(None), "items"), None);
         assert_eq!(children_expression(&renderer(Some("  ")), "items"), None);
+    }
+
+    #[test]
+    fn a_boxed_type_matches_by_its_full_or_its_simple_name() {
+        let types = vec![
+            ("pkg.Counter".to_owned(), ValueShape::Number),
+            ("pkg.Flag".to_owned(), ValueShape::Boolean),
+        ];
+        assert_eq!(boxed_shape(&types, "pkg.Counter"), ValueShape::Number);
+        assert_eq!(boxed_shape(&types, "Counter"), ValueShape::Number);
+        assert_eq!(boxed_shape(&types, "Flag"), ValueShape::Boolean);
+        assert_eq!(boxed_shape(&types, ""), ValueShape::Plain);
+        assert_eq!(boxed_shape(&types, "Other"), ValueShape::Plain);
+        assert_eq!(boxed_shape(&[], "Counter"), ValueShape::Plain);
     }
 }

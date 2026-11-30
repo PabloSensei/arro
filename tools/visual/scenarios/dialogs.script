@@ -1,0 +1,19 @@
+# Dialogs: Project Structure and the New popup of the project tree.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+wait:400
+key:ctrl-alt-shift-s
+wait:600
+shot:project-structure
+key:escape
+show:project
+reveal:src/main/java/demo
+wait:300
+key:alt-insert
+wait:400
+shot:new-popup
+key:escape
+quit

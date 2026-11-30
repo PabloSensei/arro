@@ -1,0 +1,23 @@
+# The sections of the main menu, each open on its own.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+wait:500
+click:menu-bar-0
+shot:file
+key:escape
+click:menu-bar-1
+shot:edit
+key:escape
+click:menu-bar-2
+shot:view
+key:escape
+click:menu-bar-3
+shot:navigate
+key:escape
+click:menu-bar-4
+shot:code
+key:escape
+quit

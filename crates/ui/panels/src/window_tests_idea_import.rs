@@ -120,6 +120,7 @@ fn the_settings_window_names_the_project_style_and_can_turn_it_off(cx: &mut Test
 
     press(cx, window, "ctrl-alt-s");
     draw(cx, window);
+    crate::window_tests_t0517_popups::reveal_settings_row(cx, window, "settings-page-code-style");
     click(cx, window, "settings-page-code-style");
     draw(cx, window);
     let view = settings_view(cx, window).expect("the Settings window is open");

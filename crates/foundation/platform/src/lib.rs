@@ -1,5 +1,6 @@
 //! Everything that talks to the operating system, behind safe types.
 
+mod capture;
 mod clipboard;
 mod containment;
 #[cfg(windows)]
@@ -80,7 +81,9 @@ mod waiter;
 #[cfg(unix)]
 #[path = "waiter_unix.rs"]
 mod waiter;
+mod zone;
 
+pub use capture::{WindowPicture, capture_own_window, resize_own_window};
 pub use clipboard::copy_secret;
 pub use containment::inside_root;
 pub use crash::{install as install_crash_handler, module_of};
@@ -107,6 +110,7 @@ pub use shell::{NO_BROWSER_ENV, open_url, recorded_urls};
 pub use spelling::{spelling_check, spelling_source, spelling_suggest, spelling_supported};
 pub use trash::move_to_trash;
 pub use waiter::ProcessWaiter;
+pub use zone::zone_minutes_at;
 
 /// Tests that use DbgHelp or the shell run one at a time: `MiniDumpWriteDump` of this
 /// process hangs when a thread is inside `SHFileOperationW`, so a dump and the Recycle

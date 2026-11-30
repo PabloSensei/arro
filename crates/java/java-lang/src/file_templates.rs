@@ -1,6 +1,8 @@
 //! The templates of new Java files. The text uses the variables of the neutral
 //! `templates` crate; the user changes it on the Settings page.
 
+use std::path::Path;
+
 use templates::FileTemplateDefinition;
 
 use crate::package_of;
@@ -24,6 +26,22 @@ pub fn default_file_text(kind: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+
+/// The text a new Java scratch file starts with, as IDEA writes it: a class with a
+/// `main` whose body waits on the empty line the caret goes to. A format of another
+/// language has no scratch template.
+pub fn scratch_text(path: &Path) -> Option<String> {
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("java"))
+    {
+        return None;
+    }
+    Some(SCRATCH.to_owned())
+}
+
+const SCRATCH: &str =
+    "class Scratch {\n    public static void main(String[] args) {\n        \n    }\n}\n";
 
 /// Every kind of new file the project tree offers, with its text and its package rule.
 pub fn file_templates() -> Vec<FileTemplateDefinition> {

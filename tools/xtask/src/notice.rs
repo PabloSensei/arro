@@ -278,6 +278,16 @@ pub(crate) fn render(conpty: bool) -> String {
          not affiliated with JetBrains. No JetBrains or IntelliJ IDEA logos are part of\n\
          this distribution.\n\n",
     );
+    text.push_str("Spelling\n--------\n\n");
+    text.push_str(
+        "The technical words of the spelling check include the JetBrains and JavaFX\n\
+         dictionaries of JetBrains intellij-community,\n\
+         https://github.com/JetBrains/intellij-community (jetbrains.dic of the\n\
+         spellchecker module, javafx.dic of the JavaFX plugin), merged into\n\
+         crates/editor/spelling/src/idea-words.txt with duplicates removed.\n\
+         Copyright 2000-2026 JetBrains s.r.o. and contributors.\n\
+         Licensed under the Apache License, Version 2.0.\n\n",
+    );
     text.push_str("Fonts\n-----\n\n");
     text.push_str(
         "Inter 4.1 and JetBrains Mono 2.304 are embedded in arro.exe under the SIL Open\n\

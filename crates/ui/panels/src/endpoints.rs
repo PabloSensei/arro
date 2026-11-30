@@ -667,12 +667,19 @@ impl Render for EndpointsPanel {
         };
         let options = crate::tool_menu::options_menu(workspace, ENDPOINTS_TOOL, |_| Vec::new());
         let header = tool_header(
-            div().font_weight(FontWeight::MEDIUM).child("Endpoints"),
             div()
-                .text_color(theme.text_secondary)
-                .text_size(px(TEXT_SMALL))
-                .child(count.clone())
-                .children(count_probe(&count)),
+                .flex()
+                .items_center()
+                .gap(px(SPACE_S))
+                .child(div().font_weight(FontWeight::MEDIUM).child("Endpoints"))
+                .child(
+                    div()
+                        .text_color(theme.text_secondary)
+                        .text_size(px(TEXT_SMALL))
+                        .child(count.clone())
+                        .children(count_probe(&count)),
+                ),
+            div(),
             GROUP,
             "endpoints",
             options,

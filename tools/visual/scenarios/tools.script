@@ -1,0 +1,14 @@
+# Tool windows of the bottom: Problems and TODO.
+window-size:1600x1000
+wait:1500
+hide-tools
+close-notification
+open:src/main/java/demo/App.java
+show:problems
+wait:400
+shot:problems
+hide-tools
+show:todo
+wait:400
+shot:todo
+quit

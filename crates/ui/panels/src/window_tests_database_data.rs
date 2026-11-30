@@ -130,7 +130,7 @@ pub(crate) fn count(rows: i64) -> ScriptedReply {
     }
 }
 
-fn update() -> ScriptedReply {
+pub(crate) fn update() -> ScriptedReply {
     ScriptedReply {
         result: ResultSet {
             update_count: Some(1),

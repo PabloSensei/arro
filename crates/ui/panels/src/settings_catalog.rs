@@ -193,6 +193,13 @@ impl SettingsPage {
         }
     }
 
+    /// Whether this page is a group of the tree: it has pages under it, and an arrow opens them.
+    pub fn is_group(self) -> bool {
+        SettingsPage::ALL
+            .iter()
+            .any(|page| page.parent() == Some(self))
+    }
+
     /// The group row above this page in the tree, when it has one.
     pub fn parent(self) -> Option<SettingsPage> {
         match self {
@@ -297,6 +304,7 @@ pub enum SettingField {
     GitUpdateSubmodules,
     GitWarnCrlf,
     GitAnalyzeBeforeCommit,
+    GitNonModalCommit,
     TerminalShell,
     TerminalStartDirectory,
     TerminalEnvironment,
@@ -851,6 +859,14 @@ pub const SETTINGS: &[Setting] = &[
         kind: SettingKind::Toggle,
         field: SettingField::GitAnalyzeBeforeCommit,
         keywords: "analyze inspection commit version control",
+    },
+    Setting {
+        id: "git_non_modal_commit",
+        title: "Use non-modal commit interface",
+        page: SettingsPage::Git,
+        kind: SettingKind::Toggle,
+        field: SettingField::GitNonModalCommit,
+        keywords: "commit interface non-modal window local changes shelf stash version control",
     },
     Setting {
         id: "terminal_shell",
@@ -1445,16 +1461,30 @@ pub fn shown_pages(kept: &[SettingsPage]) -> Vec<SettingsPage> {
         .collect()
 }
 
-/// The pages with a setting that matches `query`, in the order of the tree. A page that is only
-/// the group of a matching page is left out, so a search opens the page that holds the match.
+/// The groups above `page` in the tree, the nearest first. The tree opens them to list the page.
+pub fn groups_above(page: SettingsPage) -> Vec<SettingsPage> {
+    let mut groups = Vec::new();
+    let mut at = page.parent();
+    while let Some(group) = at {
+        groups.push(group);
+        at = group.parent();
+    }
+    groups
+}
+
+/// The pages with a setting that matches `query`, or whose own name matches it, in the order
+/// of the tree. A page that is only the group of a matching page is left out, so a search
+/// opens the page that holds the match. A page of its own content, as Inspections, has no
+/// settings in the catalog and is found by its name.
 pub fn matching_pages(query: &str) -> Vec<SettingsPage> {
     SettingsPage::ALL
         .iter()
         .copied()
         .filter(|page| {
-            SETTINGS
-                .iter()
-                .any(|setting| setting.page == *page && setting.matches(query))
+            words_in(page.title(), query)
+                || SETTINGS
+                    .iter()
+                    .any(|setting| setting.page == *page && setting.matches(query))
         })
         .collect()
 }
@@ -1524,6 +1554,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         SettingField::GitUpdateSubmodules => Some(settings.git_update_submodules),
         SettingField::GitWarnCrlf => Some(settings.git_warn_crlf),
         SettingField::GitAnalyzeBeforeCommit => Some(settings.git_analyze_before_commit),
+        SettingField::GitNonModalCommit => Some(settings.git_non_modal_commit),
         SettingField::DebugShowValuesInline => Some(settings.debug_show_values_inline),
         SettingField::TerminalConfirmMultilinePaste => {
             Some(settings.terminal_confirm_multiline_paste)
@@ -1724,6 +1755,9 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
         Some(SettingField::GitWarnCrlf) => settings.git_warn_crlf = !settings.git_warn_crlf,
         Some(SettingField::GitAnalyzeBeforeCommit) => {
             settings.git_analyze_before_commit = !settings.git_analyze_before_commit;
+        }
+        Some(SettingField::GitNonModalCommit) => {
+            settings.git_non_modal_commit = !settings.git_non_modal_commit;
         }
         Some(SettingField::DebugShowValuesInline) => {
             settings.debug_show_values_inline = !settings.debug_show_values_inline;
@@ -2283,6 +2317,15 @@ pub fn mcp_config(
 #[cfg(test)]
 mod tests {
     use super::{SettingKind, find, search, toggle, value};
+
+    #[test]
+    fn a_page_of_its_own_content_is_found_by_its_name() {
+        let pages = super::matching_pages("inspections");
+        assert!(
+            pages.contains(&super::SettingsPage::EditorInspections),
+            "{pages:?}"
+        );
+    }
     use workspace::Settings;
 
     #[test]

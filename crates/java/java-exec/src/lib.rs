@@ -13,6 +13,7 @@ mod pathing;
 mod profile;
 mod provider;
 mod quarkus;
+mod test_failure;
 mod test_sources;
 mod testing;
 

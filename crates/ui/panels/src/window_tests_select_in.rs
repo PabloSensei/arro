@@ -12,8 +12,8 @@ use crate::git::ActiveGit;
 use crate::project::ActiveProjectPanel;
 use crate::select_in::reveal_row_name;
 use crate::window_tests::{
-    click, draw, editor_of, git_repository, open_path, open_sample_window, open_window, press,
-    scratch, wait_for_project_tree, wait_for_signal,
+    click_header_button, draw, editor_of, git_repository, open_path, open_sample_window,
+    open_window, press, scratch, wait_for_project_tree, wait_for_signal,
 };
 
 fn has_selector(
@@ -106,7 +106,7 @@ fn digit_one_selects_the_open_file_in_the_project_tree(cx: &mut TestAppContext) 
     let window = project_window(cx, root);
     let panel = cx.read(|cx| cx.global::<ActiveProjectPanel>().0.clone());
     open_path(cx, window, &deep);
-    click(cx, window, "project-collapse-all");
+    click_header_button(cx, window, "project-header", "project-collapse-all");
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.tree().index_of(&deep)),
         None,

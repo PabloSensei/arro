@@ -19,9 +19,11 @@ mod testing;
 pub use command::CommandProvider;
 pub use compound::CompoundProvider;
 pub use config::{
-    AttachPlan, BeforeLaunchStep, COMPOUND_PROVIDER, ConfigField, ConfigFieldKind, ConfigTemplate,
-    LaunchPoint, RunConfig, RunConfigProvider, RunPlan, configs_file, format_environment,
-    join_arguments, load_configs, merge_configs, parse_environment, save_configs, split_arguments,
+    AttachPlan, BeforeLaunchStep, COMPOUND_PROVIDER, ConfigField, ConfigFieldKind, ConfigStore,
+    ConfigTemplate, LaunchPoint, MAX_TEMPORARY_CONFIGS, RunConfig, RunConfigProvider, RunPlan,
+    configs_file, format_environment, format_temporary_configs, join_arguments, load_config_store,
+    load_configs, merge_configs, parse_environment, parse_temporary_configs, save_configs,
+    split_arguments,
 };
 pub use console::{Console, ConsoleEvent, ConsoleEvents, Step, Stream};
 pub use coverage::{CoverageOwner, CoveragePlan, TestCoverageRun};
@@ -40,7 +42,7 @@ pub use profile::{ProfileOwner, ProfilePlan};
 pub use services::{ServiceGroup, ServiceRun, ServiceState};
 pub use tasks::{BuildTaskProvider, PROVIDER_ID as BUILD_TASK_PROVIDER};
 pub use testing::{
-    FindTests, STOPPED_BY_USER, TestCounts, TestDebug, TestEvent, TestKind, TestListen, TestNode,
-    TestOutcome, TestProfileRun, TestProvider, TestRequest, TestRun, TestSite, TestState, TestTree,
-    TreeNode,
+    DebugStartError, FindTests, STOPPED_BY_USER, StartFailure, TestCounts, TestDebug, TestEvent,
+    TestKind, TestListen, TestNode, TestOutcome, TestProfileRun, TestProvider, TestRequest,
+    TestRun, TestSite, TestState, TestTree, TreeNode,
 };

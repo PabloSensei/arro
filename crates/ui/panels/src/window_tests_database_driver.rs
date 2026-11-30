@@ -258,3 +258,29 @@ fn a_downloaded_driver_takes_the_connection_to_the_helper(cx: &mut TestAppContex
         .expect("the helper answered the test with an error");
     assert!(error.contains("the stand-in helper stops here"), "{error}");
 }
+
+#[ui_kit::gpui::test]
+fn a_statement_waits_for_the_driver_and_goes_on_after_the_download(cx: &mut TestAppContext) {
+    let (window, panel, support, _downloads) = source_shown(cx, "database-driver-waits");
+    let id = SourceId::new(SOURCE);
+    panel.update(cx, |panel, cx| {
+        panel.password_for_test(id.clone(), "pet");
+        panel.run_statement_for_test(id.clone(), "select 1".into(), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        panel.read_with(cx, |panel, _| panel.waits_for_connection_for_test(&id)),
+        "the statement waits while the driver is missing"
+    );
+
+    click(cx, window, "database-download-driver");
+    let calls = support.calls();
+    wait_for_signal(cx, "the helper of the source", |_| {
+        !calls.lock().expect("the calls of the stand-in").is_empty()
+    });
+    // The download took the waiting statement to the helper; the stand-in helper fails, and
+    // nothing waits any more.
+    wait_for_signal(cx, "the answer of the helper", |cx| {
+        !panel.read_with(cx, |panel, _| panel.waits_for_connection_for_test(&id))
+    });
+}

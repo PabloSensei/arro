@@ -232,6 +232,7 @@ fn the_header_names_commit_once_and_lists_the_two_tabs(cx: &mut TestAppContext) 
     assert!(has_selector(cx, window, "commit-header"));
     assert!(has_selector(cx, window, "commit-tab"));
     assert!(has_selector(cx, window, "shelf-tab"));
+    assert!(has_selector(cx, window, "stash-tab"));
     assert!(
         !has_selector(cx, window, "commit-title"),
         "the header draws the tabs alone, so the Commit title does not repeat the Commit tab"

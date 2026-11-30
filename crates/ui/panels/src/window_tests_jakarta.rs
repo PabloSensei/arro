@@ -23,8 +23,8 @@ use workspace::{ENDPOINTS_TOOL, Workspace};
 use crate::beans::ActiveBeans;
 use crate::endpoints::ActiveEndpoints;
 use crate::window_tests::{
-    active_path, buffer_of, click_gutter, draw, editor_of, open_path, open_window, press, scratch,
-    wait_for_signal,
+    active_path, buffer_of, click_icon_column, draw, editor_of, open_path, open_window, press,
+    scratch, wait_for_signal,
 };
 
 const SOURCE: SourceId = SourceId::new("jakarta-language");
@@ -334,7 +334,7 @@ fn a_quarkus_bean_gets_a_badge_and_an_injection_jumps_to_it(cx: &mut TestAppCont
             .any(|(line, hint)| *line == point_line && hint == POINT_HINT)
     });
     draw(cx, window);
-    click_gutter(cx, window, 0, point_line as usize);
+    click_icon_column(cx, window, 0, point_line as usize);
     assert_eq!(active_path(cx, window), Some(service.clone()));
     let view = editor_of(cx, window, &service);
     assert_eq!(

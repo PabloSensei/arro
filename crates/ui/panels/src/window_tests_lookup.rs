@@ -180,6 +180,7 @@ impl Provider<DocumentSpot, CompletionList> for LookupLanguage {
         let _ = reply.send(self.answer(CompletionList {
             entries,
             complete: true,
+            expression_type: None,
         }));
     }
 }

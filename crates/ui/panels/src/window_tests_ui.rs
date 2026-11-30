@@ -525,15 +525,24 @@ fn search_everywhere_and_the_goto_windows_reach_the_index(cx: &mut TestAppContex
     });
     assert_eq!(active_path(cx, window), Some(sample.clone()));
 
-    // Ctrl+F12 is the structure of the open file; its first row is the class.
+    // Ctrl+F12 is the structure of the open file. The caret is in the method `feed`, so the
+    // structure selects that method, and Enter goes to it.
     press(cx, window, "ctrl-f12");
     draw(cx, window);
     assert!(
         bounds_of(cx, window, "palette").size.height > px(0.),
         "Ctrl+F12 opens the file structure"
     );
+    let selected = crate::window_tests_file_structure_signatures::palette(cx, window).read_with(
+        cx,
+        |popup, _| {
+            let rows = popup.rows_text();
+            rows[popup.selected_row()].0.clone()
+        },
+    );
+    assert_eq!(selected, "feed", "the declaration of the caret is selected");
     press(cx, window, "enter");
-    assert_eq!(view.read_with(cx, |view, _| view.caret()), (0, 6));
+    assert_eq!(view.read_with(cx, |view, _| view.caret()), (5, 11));
 
     // Alt+7 is the Structure tool window.
     press(cx, window, "alt-7");
@@ -585,7 +594,13 @@ fn recent_files_locations_and_breadcrumbs_work(cx: &mut TestAppContext) {
     press(cx, window, "enter");
     assert_eq!(active_path(cx, window), Some(notes.clone()));
 
-    // The breadcrumbs of the editor name the declarations around the caret.
+    // The breadcrumbs of the editor name the declarations around the caret. They are off by
+    // default, so the window turns them on first.
+    window
+        .update(cx, |workspace, window, cx| {
+            workspace.run_command(workspace::TOGGLE_BREADCRUMBS, window, cx)
+        })
+        .unwrap();
     open_path(cx, window, &sample);
     wait_for_outline(cx, window, &sample);
     view.update(cx, |view, cx| view.restore_caret(2, 0, cx));
@@ -1290,25 +1305,21 @@ fn the_start_screen_opens_creates_and_clones(cx: &mut TestAppContext) {
     cx.simulate_path_prompt_response(|_| Some(vec![root.clone()]));
     cx.run_until_parked();
 
-    // New Project writes the files of the template into the chosen folder.
+    // New Project opens in a window of its own and writes the files of the template into
+    // the folder its form names.
     let parent = scratch("start-new-parent");
     let name = "made";
     let folder = parent.join(name);
-    screen
+    click(cx, screen, "start-new");
+    let dialog = crate::window_tests_start_welcome::dialog_window(cx, "new");
+    dialog
         .update(cx, |screen, _, cx| {
             screen.set_fields_for_test(name, &parent.display().to_string(), "");
             cx.notify();
         })
         .unwrap();
-    click(cx, screen, "start-new");
-    draw(cx, screen);
-    assert_eq!(
-        screen
-            .read_with(cx, |screen, _| screen.mode_name())
-            .unwrap(),
-        "new"
-    );
-    click(cx, screen, "start-create");
+    draw(cx, dialog);
+    click(cx, dialog, "start-create");
     wait_for(cx, "the new project", |_| folder.is_dir());
     assert_eq!(
         fs::read_to_string(folder.join("made.txt")).unwrap(),
@@ -1318,7 +1329,9 @@ fn the_start_screen_opens_creates_and_clones(cx: &mut TestAppContext) {
     // Get from VCS clones a local bare repository into the chosen folder.
     let (bare, _) = bare_repository("start-clone-ui");
     let clone_parent = scratch("start-clone-parent");
-    screen
+    click(cx, screen, "start-clone");
+    let clone = crate::window_tests_start_welcome::dialog_window(cx, "clone");
+    clone
         .update(cx, |screen, _, cx| {
             screen.set_fields_for_test(
                 "",
@@ -1328,15 +1341,8 @@ fn the_start_screen_opens_creates_and_clones(cx: &mut TestAppContext) {
             cx.notify();
         })
         .unwrap();
-    click(cx, screen, "start-clone");
-    draw(cx, screen);
-    assert_eq!(
-        screen
-            .read_with(cx, |screen, _| screen.mode_name())
-            .unwrap(),
-        "clone"
-    );
+    draw(cx, clone);
     let cloned = clone_parent.join(bare.file_name().unwrap());
-    click(cx, screen, "start-do-clone");
+    click(cx, clone, "start-do-clone");
     wait_for(cx, "the clone", |_| cloned.join("main.txt").is_file());
 }

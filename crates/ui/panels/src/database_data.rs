@@ -422,6 +422,42 @@ impl DatabaseDataView {
     }
 
     #[cfg(test)]
+    pub(crate) fn status_for_test(&self) -> Option<String> {
+        self.status.clone()
+    }
+
+    /// Leaves a transaction open with no request in flight: the state of a transaction whose
+    /// answer never came.
+    #[cfg(test)]
+    pub(crate) fn stall_submit_for_test(&mut self) {
+        self.in_flight = None;
+        self.submit = Some(Submit {
+            steps: Vec::new(),
+            next: 0,
+            closing: false,
+            failed: false,
+            console_manual: false,
+        });
+    }
+
+    /// Hands the view an answer of `request`, as if the request had just been sent.
+    #[cfg(test)]
+    pub(crate) fn event_for_test(
+        &mut self,
+        request: DataRequest,
+        event: DataEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.serial = self.serial.wrapping_add(1).max(1);
+        let ticket = DataTicket {
+            serial: self.serial,
+            request,
+        };
+        self.in_flight = Some(ticket);
+        self.event(ticket, event, cx);
+    }
+
+    #[cfg(test)]
     pub(crate) fn row_error_for_test(&self, row: usize) -> Option<String> {
         self.model
             .row(row)
@@ -540,7 +576,12 @@ impl DatabaseDataView {
         };
         self.in_flight = Some(ticket);
         let Some(panel) = self.panel.upgrade() else {
+            // Nothing answers a command of a closed window: the transaction ends with it, and
+            // the line says so instead of staying silent.
             self.in_flight = None;
+            self.submit = None;
+            self.status = Some("The Database window is closed.".to_owned());
+            cx.notify();
             return;
         };
         let reader = cx.entity();
@@ -572,6 +613,25 @@ impl DatabaseDataView {
                 update_count,
                 cancelled,
             } => {
+                // A stopped statement or transaction command leaves the transaction without an
+                // answer it can go on with: it takes the way of an error, which rolls back or
+                // restores the console, and not the way of a page that was stopped.
+                if cancelled
+                    && matches!(
+                        ticket.request,
+                        DataRequest::Statement(_)
+                            | DataRequest::AutoCommit
+                            | DataRequest::Commit
+                            | DataRequest::Rollback
+                    )
+                {
+                    self.event(
+                        ticket,
+                        DataEvent::Error("The statement was cancelled.".to_owned()),
+                        cx,
+                    );
+                    return;
+                }
                 self.in_flight = None;
                 if cancelled {
                     self.status = Some("The statement was cancelled.".to_owned());
@@ -694,10 +754,19 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
-        if let Some(submit) = &mut self.submit {
-            // The transaction is already running; a close that waits for it now closes
-            // the tab once it commits.
-            submit.closing |= closing;
+        // A cell that is still being edited takes the click as the end of its edit, so the
+        // save would miss the text. The text is accepted first, as Enter accepts it.
+        if self.editing.is_some() {
+            self.accept_edit(cx);
+            if self.editing.is_some() {
+                self.status =
+                    Some("The cell being edited is not saved; nothing was submitted.".to_owned());
+                cx.notify();
+                return;
+            }
+        }
+        if self.submit.is_some() {
+            self.submit_running(closing, cx);
             return;
         }
         let plan: Plan = self.model.plan(self.dialect, &self.table_ref());
@@ -722,6 +791,23 @@ impl DatabaseDataView {
             return;
         }
         self.start_submit(closing, console_manual, cx);
+    }
+
+    /// A click while the transaction of this tab is open. A close that waits for it closes the
+    /// tab once it commits. When an answer is awaited, the click says so; when none is, the
+    /// answer was lost, and the transaction is rolled back so that the next click starts again.
+    fn submit_running(&mut self, closing: bool, cx: &mut Context<Self>) {
+        if let Some(submit) = &mut self.submit {
+            submit.closing |= closing;
+        }
+        if self.in_flight.is_some() {
+            self.status = Some("A transaction is running; wait for its answer.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.error =
+            Some("The transaction lost its answer and was rolled back; submit again.".to_owned());
+        self.send_command(DataRequest::Rollback, DataCommand::Rollback, cx);
     }
 
     /// What the console of the source holds before the table writes: whether it has a
@@ -825,6 +911,8 @@ impl DatabaseDataView {
         {
             self.model.set_error(row, Some(message.clone()));
         }
+        // The line of "Saving…" would stay over the error otherwise.
+        self.status = None;
         self.error = Some(message);
         self.send_command(DataRequest::Rollback, DataCommand::Rollback, cx);
     }
@@ -1551,6 +1639,7 @@ impl DatabaseDataView {
     }
 
     fn toolbar(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let scripted = cx.has_global::<ScriptSpots>();
         let mut bar = div()
             .flex()
             .items_center()
@@ -1574,7 +1663,7 @@ impl DatabaseDataView {
         bar = bar.child(
             icon_button(
                 "database-data-first",
-                "general/arrowLeft",
+                "general/firstPage",
                 "First Page",
                 None,
                 theme,
@@ -1751,6 +1840,7 @@ impl DatabaseDataView {
         bar = bar.child(
             small_button("database-data-submit", "Submit", theme)
                 .debug_selector(|| "database-data-submit".to_owned())
+                .child(script_spot(scripted, "database-data-submit"))
                 .on_click(cx.listener(|this, _, _, cx| this.submit(false, cx))),
         );
         bar = bar.child(

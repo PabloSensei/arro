@@ -114,9 +114,36 @@ impl Kind {
             Self::Added => theme.success,
             Self::Deleted => theme.text_muted,
             Self::Conflicted => theme.error,
-            Self::Untracked => theme.accent,
+            Self::Untracked => untracked_color(theme),
         }
     }
+}
+
+/// Whether `path` is one of the ignored paths or lies in an ignored folder.
+fn covered_by(ignored: &HashSet<PathBuf>, path: &Path) -> bool {
+    path.ancestors().any(|dir| ignored.contains(dir))
+}
+
+/// The colour of an ignored name, the `FILESTATUS_IGNORED` of the New UI colour schemes of
+/// IntelliJ IDEA: `D69A6B` in the dark scheme and `8C4F00` in the light one.
+fn ignored_hex(dark: bool) -> u32 {
+    if dark { 0xD69A6B } else { 0x8C4F00 }
+}
+
+/// The colour of an ignored name in the tree, see `ignored_hex`.
+pub(crate) fn ignored_color(theme: &Theme) -> Hsla {
+    ui_kit::gpui::rgb(ignored_hex(theme.dark)).into()
+}
+
+/// The colour of an unversioned name, the `FILESTATUS_UNKNOWN` of the New UI colour schemes
+/// of IntelliJ IDEA: a red-brown, unlike the blue of the accent.
+fn untracked_hex(dark: bool) -> u32 {
+    if dark { 0xC77D55 } else { 0xB26B00 }
+}
+
+/// The colour of an unversioned name in the trees, see `untracked_hex`.
+pub(crate) fn untracked_color(theme: &Theme) -> Hsla {
+    ui_kit::gpui::rgb(untracked_hex(theme.dark)).into()
 }
 
 /// One root of the project: the repository itself, or a submodule with its own.
@@ -134,12 +161,26 @@ pub struct GitState {
     repo: Option<Arc<Repository>>,
     /// The project and its checked-out submodules, the project first.
     roots: Vec<GitRoot>,
+    /// The status as the windows show it: the status of the disk and the open files whose
+    /// unsaved text differs from the last commit.
     status: Status,
+    /// The status as git read it from the disk.
+    disk_status: Status,
+    /// The files, relative to the root, whose open editor holds text that differs from the
+    /// last commit, saved or not: an edit shows in the changes before the file is saved.
+    edited: HashSet<String>,
     kinds: HashMap<PathBuf, Kind>,
     folders: HashSet<PathBuf>,
+    /// The files and folders that git ignores, absolute: a folder covers the files in it.
+    ignored: HashSet<PathBuf>,
     /// The commit the parent records for a submodule and the one its working tree has.
     pointers: HashMap<String, (Option<String>, Option<String>)>,
     workspace: WeakEntity<Workspace>,
+    /// The folder of the project: the repository is looked for here, and `git init` runs here.
+    project: PathBuf,
+    /// Whether the look for the repository of the project has finished, so that no
+    /// repository means a project outside any and not one still being looked for.
+    looked: bool,
     refreshing: bool,
     /// What is going on that the user waits for, shown by the commit window.
     busy: Option<&'static str>,
@@ -215,6 +256,8 @@ struct Refreshed {
     autostash: bool,
     merge_message: String,
     binary_conflicts: HashSet<String>,
+    /// The files and folders that git ignores, absolute: a folder covers the files in it.
+    ignored: HashSet<PathBuf>,
     /// The path of the file the active editor shows, for the branch of its root.
     active: Option<PathBuf>,
 }
@@ -225,10 +268,15 @@ impl GitState {
             repo: None,
             roots: Vec::new(),
             status: Status::default(),
+            disk_status: Status::default(),
+            edited: HashSet::new(),
             kinds: HashMap::new(),
             folders: HashSet::new(),
+            ignored: HashSet::new(),
             pointers: HashMap::new(),
             workspace,
+            project: root,
+            looked: false,
             refreshing: false,
             busy: None,
             last_error: None,
@@ -254,32 +302,104 @@ impl GitState {
             pending_marks: HashMap::new(),
             marks_task: None,
         });
+        git.update(cx, |this, cx| this.look_for_repository(cx));
+        git
+    }
+
+    /// Looks for the repository that holds the project, off the UI thread. The state takes
+    /// the repository it finds, or none.
+    fn look_for_repository(&mut self, cx: &mut Context<Self>) {
+        let root = self.project.clone();
         let configured = cx.try_global::<Settings>().cloned().unwrap_or_default();
         let found = cx.background_executor().spawn(async move {
             let git = configured_git(&configured)?;
             Repository::open(git, &root).ok().map(Arc::new)
         });
-        let weak = git.downgrade();
-        cx.spawn(async move |cx| {
+        cx.spawn(async move |this, cx| {
             let repo = found.await;
-            weak.update(cx, |this, cx| {
-                this.roots = repo
-                    .as_ref()
-                    .map(|repo| {
-                        vec![GitRoot {
-                            prefix: String::new(),
-                            repo: repo.clone(),
-                            status: Status::default(),
-                        }]
-                    })
-                    .unwrap_or_default();
-                this.repo = repo;
-                this.refresh(cx);
+            this.update(cx, |this, cx| this.adopt_repository(repo, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Takes the repository that a look or an `init` found, or none, and reads its status.
+    fn adopt_repository(&mut self, repo: Option<Arc<Repository>>, cx: &mut Context<Self>) {
+        self.looked = true;
+        self.roots = repo
+            .as_ref()
+            .map(|repo| {
+                vec![GitRoot {
+                    prefix: String::new(),
+                    repo: repo.clone(),
+                    status: Status::default(),
+                }]
+            })
+            .unwrap_or_default();
+        self.repo = repo;
+        let missing = self.repository_missing();
+        // The workspace rebuilds the platform menus, and on macOS that reads this state at
+        // once, so the workspace hears of it after this update has ended.
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.set_no_repository(missing, cx))
+                .ok();
+        });
+        cx.notify();
+        self.refresh(cx);
+    }
+
+    /// Whether the project is known to be outside any repository: the look for one has
+    /// finished and found none. Until it has, the project is taken for one with a repository.
+    pub fn repository_missing(&self) -> bool {
+        self.looked && self.repo.is_none()
+    }
+
+    /// VCS > Create Git Repository...: `git init` in the root of the project, off the UI
+    /// thread, then the repository is looked for as the window does when it opens.
+    pub fn create_repository(&mut self, cx: &mut Context<Self>) {
+        if self.repo.is_some() {
+            return;
+        }
+        if self.busy.is_some() {
+            self.report(
+                "Git",
+                format!("Still busy: {}", self.busy.unwrap_or("")),
+                cx,
+            );
+            return;
+        }
+        let root = self.project.clone();
+        let configured = cx.try_global::<Settings>().cloned().unwrap_or_default();
+        self.busy = Some("Create Git Repository");
+        self.last_error = None;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let git = configured_git(&configured)
+                .ok_or_else(|| std::io::Error::other("git is not found"))?;
+            Repository::init(git.clone(), &root)?;
+            Repository::open(git, &root).map(Arc::new)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                this.busy = None;
+                match result {
+                    Ok(repo) => this.adopt_repository(Some(repo), cx),
+                    Err(error) => this.report_command(
+                        "Create Git Repository",
+                        error.to_string(),
+                        command_id(&error),
+                        cx,
+                    ),
+                }
+                this.revision = this.revision.wrapping_add(1);
+                cx.notify();
             })
             .ok();
         })
         .detach();
-        git
     }
 
     pub fn repo(&self) -> Option<Arc<Repository>> {
@@ -457,6 +577,11 @@ impl GitState {
             Some(kind) => Some(*kind),
             None => self.folders.contains(path).then_some(Kind::Modified),
         }
+    }
+
+    /// Whether git leaves the file or folder out, itself or through a folder above it.
+    pub fn is_ignored(&self, path: &Path) -> bool {
+        covered_by(&self.ignored, path)
     }
 
     /// Absolute path of a file of the status.
@@ -673,6 +798,14 @@ impl GitState {
                     .collect(),
                 Err(_) => HashSet::new(),
             };
+            // Read apart from the status, which lists every file of an untracked folder: the
+            // ignored folders come as one path each, so the tree can colour them as a whole.
+            let ignored: HashSet<PathBuf> = repo
+                .ignored_paths()
+                .unwrap_or_default()
+                .iter()
+                .map(|path| repo.root().join(path.trim_end_matches('/')))
+                .collect();
             Refreshed {
                 status,
                 roots: read,
@@ -683,6 +816,7 @@ impl GitState {
                 autostash,
                 merge_message,
                 binary_conflicts,
+                ignored,
                 active,
             }
         });
@@ -727,15 +861,20 @@ impl GitState {
             autostash,
             merge_message,
             binary_conflicts,
+            ignored,
             active,
         } = refreshed;
         let theme = *cx.global::<Theme>();
         self.binary_conflicts = binary_conflicts;
+        if self.ignored != ignored {
+            self.ignored = ignored;
+            cx.notify();
+        }
         self.roots = roots;
         self.pointers = pointers;
         match status {
             Ok(status) => {
-                if status != self.status
+                if status != self.disk_status
                     || operation != self.operation
                     || autostash != self.autostash
                 {
@@ -751,6 +890,22 @@ impl GitState {
                 }
             }
             Err(message) => self.last_error = Some(message),
+        }
+        // The open editors whose text differs from the last commit, read again with the
+        // status: an editor closed since then is no longer counted.
+        if let Some(repo) = &self.repo {
+            let root = repo.root().to_path_buf();
+            let edited: HashSet<String> = editors
+                .iter()
+                .filter(|(path, _)| path.starts_with(&root) && !self.is_ignored(path))
+                .filter(|(path, _)| hunks.get(path).is_some_and(|hunks| !hunks.is_empty()))
+                .map(|(path, _)| relative_of(&root, path))
+                .collect();
+            if edited != self.edited {
+                self.edited = edited;
+                self.show_status();
+                cx.notify();
+            }
         }
         for (path, view) in editors {
             if let Some((lines, messages)) = blames.get(&path) {
@@ -771,6 +926,51 @@ impl GitState {
     }
 
     fn set_status(&mut self, status: Status) {
+        self.disk_status = status;
+        self.show_status();
+    }
+
+    /// Takes in what an open editor holds of `path`: `differs` when its text is not the text
+    /// of the last commit. True when the changes the windows show moved.
+    fn set_edited(&mut self, path: &Path, differs: bool) -> bool {
+        let Some(repo) = &self.repo else {
+            return false;
+        };
+        if !path.starts_with(repo.root()) {
+            return false;
+        }
+        let relative = relative_of(repo.root(), path);
+        // A file git leaves out is no change of the project, whatever its text.
+        let differs = differs && !covered_by(&self.ignored, path);
+        let moved = if differs {
+            self.edited.insert(relative)
+        } else {
+            self.edited.remove(&relative)
+        };
+        if moved {
+            self.show_status();
+        }
+        moved
+    }
+
+    /// The status of the disk with the files edited in the editors and not changed on disk:
+    /// IDEA lists a file as modified as soon as its text differs, before it is saved.
+    fn show_status(&mut self) {
+        let mut status = self.disk_status.clone();
+        let mut edited: Vec<&String> = self
+            .edited
+            .iter()
+            .filter(|path| !status.files.iter().any(|file| &file.path == *path))
+            .collect();
+        edited.sort();
+        for path in edited {
+            status.files.push(FileStatus {
+                path: path.clone(),
+                original: None,
+                index: Change::Unmodified,
+                worktree: Change::Modified,
+            });
+        }
         let root = self
             .repo
             .as_ref()
@@ -1249,6 +1449,37 @@ impl GitState {
         );
     }
 
+    /// `git add` of files or folders Git does not track yet, without a commit. Paths are
+    /// absolute; a file of the project becomes an ordinary change of the index.
+    pub fn add_to_vcs(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(repo) = self.repo.clone() else {
+            return;
+        };
+        let relative: Vec<String> = paths
+            .iter()
+            .filter(|path| path.starts_with(repo.root()))
+            .map(|path| relative_of(repo.root(), path))
+            .collect();
+        if relative.is_empty() {
+            return;
+        }
+        let shown = if relative.len() == 1 {
+            relative[0].clone()
+        } else {
+            format!("{} files", relative.len())
+        };
+        let saved = relative.clone();
+        self.run(
+            "Add to VCS",
+            move |repo| repo.add_paths(&saved),
+            move |this, (), cx| {
+                this.reload_everything_from_disk(cx);
+                this.tell("Add to VCS", format!("Added {shown}"), cx)
+            },
+            cx,
+        );
+    }
+
     /// The stashes as a menu at `position`: Apply and Pop each one, Drop asks first.
     pub fn show_stashes(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(repo) = self.repo.clone() else {
@@ -1361,6 +1592,16 @@ impl GitState {
             "Drop stash",
             move |repo| repo.stash_drop(index),
             move |this, (), cx| this.tell("Unstash", format!("Dropped stash@{{{index}}}"), cx),
+            cx,
+        );
+    }
+
+    /// Drops every stash of the repository, after the question of the window.
+    pub fn clear_stashes(&mut self, cx: &mut Context<Self>) {
+        self.run(
+            "Clear Stashes",
+            |repo| repo.stash_clear(),
+            |this, (), cx| this.tell("Unstash", "Cleared every stash", cx),
             cx,
         );
     }
@@ -2346,7 +2587,7 @@ impl GitState {
                     .update(cx, |this, cx| this.show_commit_window(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("toolwindows/commit"),
         );
         let update = me.clone();
         entries.push(
@@ -2355,7 +2596,7 @@ impl GitState {
                     .update(cx, |this, cx| this.update_project(position, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/refresh"),
         );
         let push = me.clone();
         entries.push(
@@ -2363,14 +2604,14 @@ impl GitState {
                 push.update(cx, |this, cx| this.show_push_window(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/upload"),
         );
         let pull = me.clone();
         entries.push(
             MenuEntry::new("Pull", move |_, cx| {
                 pull.update(cx, |this, cx| this.pull(cx)).ok();
             })
-            .icon("general/vcs"),
+            .icon("general/download"),
         );
         entries.push(MenuEntry::separator());
         let branches = me.clone();
@@ -2398,7 +2639,7 @@ impl GitState {
                     })
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/history"),
         );
         let rollback = me.clone();
         entries.push(
@@ -2407,7 +2648,7 @@ impl GitState {
                     .update(cx, |this, cx| this.show_commit_window(window, cx))
                     .ok();
             })
-            .icon("general/delete"),
+            .icon("general/rollback"),
         );
         let stash = me;
         entries.push(
@@ -2416,7 +2657,7 @@ impl GitState {
                     .update(cx, |this, cx| this.ask_stash_message(window, cx))
                     .ok();
             })
-            .icon("general/vcs"),
+            .icon("general/stash"),
         );
         self.workspace
             .update(cx, |workspace, cx| {
@@ -2562,6 +2803,9 @@ impl GitState {
                     }
                     let marks = marks_of(&hunks, &theme);
                     view.update(cx, |view, cx| view.set_gutter_marks(marks, cx));
+                    if this.set_edited(&path, !hunks.is_empty()) {
+                        cx.notify();
+                    }
                 }
                 if !this.pending_marks.is_empty() {
                     this.schedule_marks(cx);
@@ -3046,11 +3290,31 @@ impl GitState {
     }
 
     pub fn show_commit_window(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let non_modal = cx
+            .try_global::<Settings>()
+            .is_none_or(|settings| settings.git_non_modal_commit);
+        if non_modal {
+            self.workspace
+                .update(cx, |workspace, cx| {
+                    workspace.show_tool(COMMIT_TOOL, window, cx)
+                })
+                .ok();
+            return;
+        }
+        // Without the Commit window Ctrl+K opens Local Changes of the Git window.
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.show_tool(COMMIT_TOOL, window, cx)
+                workspace.show_tool(workspace::LOG_TOOL, window, cx)
             })
             .ok();
+        if let Some(panel) = cx
+            .try_global::<crate::git_log::ActiveGitLog>()
+            .map(|panel| panel.0.clone())
+        {
+            panel.update(cx, |panel, cx| {
+                panel.show_local_changes(cx);
+            });
+        }
     }
 
     /// The active editor that shows text, for the actions that act on its column.
@@ -3358,6 +3622,31 @@ pub fn bind_actions(git: Entity<GitState>, window: AnyWindowHandle, cx: &mut App
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_folder_that_git_ignores_covers_the_files_in_it() {
+        let ignored = std::collections::HashSet::from([std::path::PathBuf::from("/project/notes")]);
+        assert!(super::covered_by(
+            &ignored,
+            std::path::Path::new("/project/notes/part/App.txt")
+        ));
+        assert!(!super::covered_by(
+            &ignored,
+            std::path::Path::new("/project/src/App.txt")
+        ));
+    }
+
+    #[test]
+    fn ignored_names_take_the_colour_of_the_new_ui_schemes() {
+        assert_eq!(super::ignored_hex(true), 0xD69A6B);
+        assert_eq!(super::ignored_hex(false), 0x8C4F00);
+    }
+
+    #[test]
+    fn unversioned_names_take_the_red_brown_of_the_new_ui_schemes() {
+        assert_eq!(super::untracked_hex(true), 0xC77D55);
+        assert_eq!(super::untracked_hex(false), 0xB26B00);
+    }
+
     #[cfg(windows)]
     use std::path::Path;
 

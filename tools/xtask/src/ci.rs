@@ -4,7 +4,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use crate::{
-    Result, budgets, cargo, dialogs, fields, icon_sets, layers, scrollbars, spacing, tooltips,
+    Result, budgets, cargo, dialogs, duplicate_icons, fields, icon_sets, layers, scrollbars,
+    spacing, tooltips,
 };
 
 const FMT: &[&str] = &["fmt", "--all", "--check"];
@@ -59,7 +60,9 @@ pub fn run(root: &Path) -> Result {
     println!("==> check-fields");
     fields::run(root)?;
     println!("==> check-icon-sets");
-    icon_sets::run(root)
+    icon_sets::run(root)?;
+    println!("==> check-duplicate-icons");
+    duplicate_icons::run(root)
 }
 
 /// The checks that make sense on a Unix machine: no Windows formatting of line endings,

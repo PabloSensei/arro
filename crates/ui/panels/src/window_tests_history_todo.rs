@@ -11,8 +11,8 @@ use ui_kit::gpui::{TestAppContext, WindowHandle};
 use workspace::{Settings, TODO_TOOL, Workspace};
 
 use crate::window_tests::{
-    click, draw, editor_of, open_path, open_window, press, sample_project, scratch, type_text,
-    wait_for_signal,
+    click, click_header_button, draw, editor_of, open_path, open_window, press, sample_project,
+    scratch, type_text, wait_for_signal,
 };
 use crate::window_tests_lang::{FakeLanguage, open_window_with, project};
 
@@ -270,7 +270,12 @@ fn window_tests_todo_filters_by_pattern_and_current_file(cx: &mut TestAppContext
 
     // All -> TODO -> FIXME -> HACK.
     for _ in 0..3 {
-        click(cx, window, "item-button-todo-filter-template");
+        click_header_button(
+            cx,
+            window,
+            "todo-header",
+            "item-button-todo-filter-template",
+        );
         draw(cx, window);
     }
     let items = todo.read_with(cx, |panel, _| panel.items().to_vec());
@@ -281,7 +286,12 @@ fn window_tests_todo_filters_by_pattern_and_current_file(cx: &mut TestAppContext
     );
 
     // Back to All, then the scope of the open file.
-    click(cx, window, "item-button-todo-filter-template");
+    click_header_button(
+        cx,
+        window,
+        "todo-header",
+        "item-button-todo-filter-template",
+    );
     draw(cx, window);
     open_path(cx, window, &first);
     click(cx, window, "item-tab-todo-scope-current-file");

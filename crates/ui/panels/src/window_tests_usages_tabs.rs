@@ -19,7 +19,9 @@ use workspace::{FileIcons, Launch, Layout, Settings, USAGES_TOOL, Workspace};
 
 use crate::index::SearchSetup;
 use crate::usages::{ActiveShowUsages, ActiveUsages, PendingFindUsages};
-use crate::window_tests::{click, draw, editor_of, open_path, press, project_setup, scratch};
+use crate::window_tests::{
+    click, click_header_button, draw, editor_of, open_path, press, project_setup, scratch,
+};
 use crate::window_tests_lang::{project, span_in, uri_of};
 use crate::window_tests_ui::wait_for;
 use crate::{AgentOptions, LanguageServer, connect, install};
@@ -667,7 +669,7 @@ fn readers_and_writers_of_a_field_in_a_closed_file_are_known(cx: &mut TestAppCon
         },
     );
     draw(cx, window);
-    click(cx, window, "item-button-usage-group-type");
+    click_header_button(cx, window, "usages-header", "item-button-usage-group-type");
     draw(cx, window);
     let groups = hub(cx).read_with(cx, |hub, cx| hub.group_labels(cx));
     assert!(groups.iter().any(|label| label == "Read"), "{groups:?}");

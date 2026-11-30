@@ -236,6 +236,9 @@ pub struct SettingsView {
     /// The page in force was chosen by the user (a row, the arrows or the setting the
     /// window came for), not by the search: the search keeps it while it holds a match.
     page_chosen: bool,
+    /// The groups of the tree that are open. A group lists its pages only while it is open,
+    /// or while a search holds a match in it; the groups above the page in force are open.
+    open_groups: Vec<SettingsPage>,
     /// The row the window came for, drawn as chosen while the window is open.
     highlight: Option<&'static str>,
     /// The checks of the language, read when the window opens.
@@ -368,7 +371,7 @@ impl SettingsView {
         let environment = cx
             .try_global::<ProjectEnvironmentGlobal>()
             .and_then(|global| global.0.clone());
-        let keymap_page = KeymapPage::new(weak.clone(), &workspace.main_menu(cx));
+        let keymap_page = KeymapPage::new(weak.clone(), &workspace.full_main_menu(cx));
         let repository = settings
             .build_tools
             .first
@@ -394,6 +397,7 @@ impl SettingsView {
             file_types_page: FileTypesPage::default(),
             page,
             page_chosen: target.is_some() || inspection_highlight_set,
+            open_groups: settings_catalog::groups_above(page),
             highlight: target,
             inspections,
             inspection_settings: inspection_settings.clone(),
@@ -1162,6 +1166,18 @@ impl SettingsView {
         closed
     }
 
+    /// Whether the tree of pages holds the keys: the selected page then keeps the full
+    /// selection colour, as IDEA draws it.
+    fn pages_focused(&self, window: &Window) -> bool {
+        self.focus.is_focused(window) && !self.search_editing && self.editing.is_none()
+    }
+
+    /// [`Self::pages_focused`] for a test of the fill of the selected page.
+    #[cfg(test)]
+    pub(crate) fn pages_focused_for_test(&self, window: &Window) -> bool {
+        self.pages_focused(window)
+    }
+
     /// The search field over the tree of pages.
     fn search_field(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
         let empty = self.search.text.is_empty();
@@ -1237,12 +1253,46 @@ impl SettingsView {
 
     /// Moves the window to a page. The MCP rows read the client files the first time the
     /// page is reached, whether a click, the search field or the arrows brought it here.
+    /// Whether the tree lists the pages of `group`: a search lists the groups that hold a match,
+    /// and otherwise a group lists its pages while it is open.
+    fn group_open(&self, group: SettingsPage) -> bool {
+        !self.search.text.trim().is_empty() || self.open_groups.contains(&group)
+    }
+
+    /// Whether the tree lists `page`: every group above it is open.
+    fn page_listed(&self, page: SettingsPage) -> bool {
+        settings_catalog::groups_above(page)
+            .into_iter()
+            .all(|group| self.group_open(group))
+    }
+
+    /// Opens a group of the tree, so that its pages are listed.
+    fn open_group(&mut self, group: SettingsPage) {
+        if !self.open_groups.contains(&group) {
+            self.open_groups.push(group);
+        }
+    }
+
+    /// Opens or closes a group with its arrow.
+    fn toggle_group(&mut self, group: SettingsPage, cx: &mut Context<Self>) {
+        if let Some(at) = self.open_groups.iter().position(|open| *open == group) {
+            self.open_groups.remove(at);
+        } else {
+            self.open_groups.push(group);
+        }
+        cx.notify();
+    }
+
     fn set_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         self.page_chosen = true;
         if self.page == page {
             return;
         }
         self.page = page;
+        // The page is listed in the tree: the groups above it open.
+        for group in settings_catalog::groups_above(page) {
+            self.open_group(group);
+        }
         self.highlight = None;
         if page == SettingsPage::Mcp && self.mcp_clients_loaded == 0 {
             self.load_mcp_clients(cx);
@@ -1278,13 +1328,20 @@ impl SettingsView {
     /// Opens the page a row of the tree opens, within the tree the query keeps.
     fn open_tree_row(&mut self, row: SettingsPage, cx: &mut Context<Self>) {
         let kept = settings_catalog::pages_matching(&self.search.text);
+        if row.is_group() {
+            self.open_group(row);
+        }
         self.set_page(settings_catalog::opened_by(row, &kept), cx);
     }
 
-    /// Up and Down in the search walk the pages of the tree the query keeps, in its order.
+    /// Up and Down in the search walk the pages of the tree the query keeps, in its order, and
+    /// only the pages that the tree lists: the pages of a closed group are not on screen.
     fn step_page(&mut self, step: isize, cx: &mut Context<Self>) {
         let kept = settings_catalog::pages_matching(&self.search.text);
-        let pages = settings_catalog::shown_pages(&kept);
+        let pages: Vec<SettingsPage> = settings_catalog::shown_pages(&kept)
+            .into_iter()
+            .filter(|page| self.page_listed(*page))
+            .collect();
         let Some(last) = pages.len().checked_sub(1) else {
             return;
         };
@@ -2103,7 +2160,8 @@ fn pages_width_for(window: &Window) -> f32 {
             std::slice::from_ref(&run),
             None,
         );
-        let width = f32::from(line.width()) + page.depth() as f32 * SPACE_L;
+        // Every row keeps the place of the arrow of a group before its name.
+        let width = f32::from(line.width()) + page.depth() as f32 * SPACE_L + ICON + SPACE_S;
         widest = widest.max(width);
     }
     (widest + 2. * ROW_PADDING_X + SPACE_M).clamp(MIN_PAGES_WIDTH, MAX_PAGES_WIDTH)
@@ -2399,21 +2457,21 @@ impl SettingsView {
             }));
         // The import sits under the note of the theme files. At the end of the list, under the
         // cards, it lay below the visible part of the page, across the edge of the dialog.
-        rows.insert(2, div().pt(px(SPACE_S)).child(import));
+        // A row of its own, so the button keeps the width of its label, as a button does.
+        rows.insert(2, div().pt(px(SPACE_S)).flex().child(import.flex_none()));
         rows
     }
 
     /// The sample text under the fields of the Editor Font page: the code in the
     /// typeface, the size and the line height of the draft, so a step shows at once.
-    fn font_sample(&self, theme: &Theme) -> Div {
-        let style = editor_view::EditorStyle::from_theme(theme);
-        let ratio = style.line_height / style.font_size;
+    fn font_sample(&self, theme: &Theme, scale: f32) -> Div {
         let size = self.draft.font_size.round().max(6.);
         let spacing = self
             .draft
             .line_spacing
             .clamp(workspace::MIN_LINE_SPACING, workspace::MAX_LINE_SPACING);
-        let line_height = (size * ratio * spacing).round();
+        // The rows of the sample are the rows of the editor at the scale of this window.
+        let line_height = editor_view::line_height_at(size, spacing, scale);
         let family = if self.draft.editor_font_family.trim().is_empty() {
             SharedString::from(MONO_FONT)
         } else {
@@ -3064,6 +3122,7 @@ impl SettingsView {
             {
                 let choice = tool_choice(settings, spec.name);
                 let name = spec.name;
+                let description = spec.description.lines().next().unwrap_or_default();
                 let enabled = div()
                     .id(SharedString::from(format!(
                         "settings-mcp-tool-{name}-enabled"
@@ -3117,12 +3176,24 @@ impl SettingsView {
                                 .flex_col()
                                 .flex_1()
                                 .min_w_0()
-                                .child(name)
+                                .overflow_hidden()
+                                .child(div().truncate().child(name))
                                 .child(
+                                    // One line, as a table of IDEA keeps it: a description
+                                    // that wraps would run into the next row. The whole
+                                    // text is in the tooltip.
                                     div()
+                                        .id(SharedString::from(format!(
+                                            "settings-mcp-tool-{name}-description"
+                                        )))
+                                        .debug_selector(move || {
+                                            format!("settings-mcp-tool-{name}-description")
+                                        })
+                                        .truncate()
                                         .text_size(px(TEXT_SMALL))
                                         .text_color(theme.text_secondary)
-                                        .child(spec.description.lines().next().unwrap_or_default()),
+                                        .tooltip(move |_, cx| tooltip(description, None, cx))
+                                        .child(description),
                                 ),
                         )
                         .child(div().w(px(80.)).child(enabled))
@@ -3396,6 +3467,32 @@ pub(crate) fn first_size(window_width: f32, window_height: f32) -> (f32, f32) {
     (width, height)
 }
 
+/// The fill and the frame of a row of the page tree.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct PageRowLook {
+    /// The fill of the selected row; `None` for a row that is not selected.
+    pub background: Option<Hsla>,
+    /// The frame around the row. The tree draws none: the keyboard focus shows on the
+    /// field that has it, as IDEA does.
+    pub border: Option<Hsla>,
+}
+
+/// A selected page is filled with the selection colour and has no frame. The fill is the
+/// inactive selection while the keyboard focus is in a field of the window.
+pub(crate) fn page_row_look(chosen: bool, focused: bool, theme: &Theme) -> PageRowLook {
+    let background = chosen.then(|| {
+        if focused {
+            theme.selection
+        } else {
+            theme.selection_inactive
+        }
+    });
+    PageRowLook {
+        background,
+        border: None,
+    }
+}
+
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
@@ -3411,14 +3508,22 @@ impl Render for SettingsView {
             height: Some(height),
         };
 
-        let navigation = settings_catalog::pages_matching(&query);
+        // The rows of the tree: the pages the query keeps, and of those the ones whose groups are
+        // open. A search opens every group that holds a match.
+        let navigation: Vec<SettingsPage> = settings_catalog::pages_matching(&query)
+            .into_iter()
+            .filter(|page| self.page_listed(*page))
+            .collect();
         let nothing_found = !query.is_empty() && navigation.is_empty();
+        // The tree has the keys while no field of the window holds them.
+        let pages_focused = self.pages_focused(window);
         let pages: Vec<_> = navigation
             .iter()
             .enumerate()
             .map(|(index, page)| {
                 let page = *page;
                 let chosen = page == self.page;
+                let look = page_row_look(chosen, pages_focused, &theme);
                 div()
                     .id(("settings-page", index))
                     .debug_selector(move || {
@@ -3436,16 +3541,8 @@ impl Render for SettingsView {
                     .pl(px(ROW_PADDING_X + page.depth() as f32 * SPACE_L))
                     .pr(px(ROW_PADDING_X))
                     .rounded(px(CONTROL_RADIUS))
-                    .border_1()
                     .overflow_hidden()
-                    .border_color(if chosen {
-                        theme.tab_selected_border
-                    } else {
-                        theme.popup_bg
-                    })
-                    .when(chosen, |this| this.bg(theme.tab_selected))
-                    .tooltip(move |_, cx| tooltip(page.title(), None, cx))
-                    .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
+                    .when_some(look.background, |this, color| this.bg(color))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_tree_row(page, cx);
                         this.editing = None;
@@ -3454,6 +3551,36 @@ impl Render for SettingsView {
                         this.choice_open = None;
                         cx.notify();
                     }))
+                    .child(
+                        // A group has an arrow that opens and closes its pages. A page keeps the
+                        // place of the arrow, so that the names of one level stand in one column.
+                        div()
+                            .id(("settings-page-arrow", index))
+                            .debug_selector(move || {
+                                format!(
+                                    "settings-page-arrow-{}",
+                                    page.title().to_lowercase().replace(' ', "-")
+                                )
+                            })
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(ICON))
+                            .mr(px(SPACE_S))
+                            .when(page.is_group(), |this| {
+                                let arrow = if self.group_open(page) {
+                                    "general/chevronDown"
+                                } else {
+                                    "general/chevronRight"
+                                };
+                                this.on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_group(page, cx);
+                                }))
+                                .child(icon(arrow, &theme))
+                            }),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -3768,7 +3895,7 @@ impl Render for SettingsView {
                 }
                 if self.page == SettingsPage::EditorFont {
                     content.push(heading("Sample", &theme));
-                    content.push(self.font_sample(&theme));
+                    content.push(self.font_sample(&theme, window.scale_factor()));
                 }
             }
         }
@@ -3854,7 +3981,9 @@ impl Render for SettingsView {
                         .mt(px(0.)),
                     )
                 })
-                .children(content),
+                // A row keeps its height: in a page taller than the window, the rows would
+                // shrink to their least height and run into each other instead of scrolling.
+                .children(content.into_iter().map(|row| row.flex_none())),
             &theme,
             window,
             cx,

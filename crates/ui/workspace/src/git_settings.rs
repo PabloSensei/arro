@@ -17,6 +17,9 @@ pub struct GitProjectSettings {
     /// The branches the popup lists before the others, by their full names.
     #[serde(default)]
     pub favourite_branches: Vec<String>,
+    /// The hash column of the Git Log rows, which Show Columns turns on.
+    #[serde(default)]
+    pub log_hash: bool,
 }
 
 impl GitProjectSettings {
@@ -27,6 +30,7 @@ impl GitProjectSettings {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            log_hash: false,
         }
     }
 }
@@ -74,6 +78,7 @@ mod tests {
         let root = test_support::scratch("git-settings-round-trip");
         let settings = GitProjectSettings {
             favourite_branches: vec!["feature/a".to_owned(), "main".to_owned()],
+            log_hash: true,
         };
 
         save_git_settings(&root, &settings).unwrap();

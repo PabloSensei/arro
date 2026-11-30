@@ -39,9 +39,11 @@ use crate::semantic::{
     signature_segments,
 };
 use crate::state::{Conflict, EditorState, LoadError, SaveResult, Saved};
-use crate::style::EditorStyle;
+use crate::style::{EditorStyle, line_height_for};
 
 const BLINK: Duration = Duration::from_millis(530);
+/// How long a file that could not be read for being gone waits before it counts as deleted.
+const DELETED_RECHECK: Duration = Duration::from_millis(400);
 /// The keys whose frame has not measured them yet are kept at most, so a view that is
 /// painted as a pane of another one and never renders itself cannot grow with typing.
 const PENDING_FRAMES: usize = 64;
@@ -655,6 +657,10 @@ pub enum EditorEvent {
     /// A clean buffer took text from disk that differs from what it showed. The bytes
     /// are the text before the change, for the Local History of the window.
     ExternalChange(Vec<u8>),
+    /// The file is gone from disk and the window closes the tab without a save. The view
+    /// sends it for a clean buffer, and for a dirty one when its Close button is pressed; a
+    /// dirty buffer that stays keeps its text and shows the deleted bar.
+    Deleted,
     /// Go to definition asks the workspace to show this file. The caret position
     /// waits in the editor until the file is shown.
     Navigate(PathBuf),
@@ -1126,6 +1132,9 @@ pub struct EditorView {
     pub(crate) crumb_menu: Option<CrumbMenu>,
     pub(crate) focus_handle: FocusHandle,
     pub(crate) scroll_top: f32,
+    /// The height of a row in the last frame, zero before the first frame. The scroll is in
+    /// pixels, so a change of the height keeps the row on top by this ratio.
+    pub(crate) laid_line_height: f32,
     pub(crate) scroll_left: f32,
     /// The room that centres the text of Distraction Free Mode, in pixels.
     pub(crate) center_inset: f32,
@@ -1210,7 +1219,14 @@ pub struct EditorView {
     /// The text and the format of the last save of this view that reached the disk.
     last_saved: Option<(String, FileFormat)>,
     pending_caret: Option<(usize, usize)>,
+    /// A file from a template: a save takes the spaces of its empty lines away.
+    trim_blank_lines: bool,
     failed: Option<SharedString>,
+    /// The text came from the file on disk, so a file gone from disk is a deleted file. A
+    /// view of other text, such as a library class, is not.
+    disk_backed: bool,
+    /// The file is gone from disk while this view keeps its text.
+    deleted_on_disk: bool,
     document: DocumentId,
     pub(crate) syntax: SyntaxService,
     keymap: Rc<Keymap>,
@@ -1445,6 +1461,7 @@ impl EditorView {
                 cx.defer_in(window, |this, _, cx| this.loaded(Ok(state), cx));
             }
             None => {
+                view.disk_backed = true;
                 let load = view.path.clone();
                 let style_language = code_style_language(&load, language.as_ref(), cx);
                 let task = cx.background_spawn(async move {
@@ -1764,6 +1781,7 @@ impl EditorView {
             crumb_menu: None,
             focus_handle: cx.focus_handle(),
             scroll_top: 0.,
+            laid_line_height: 0.,
             scroll_left: 0.,
             center_inset: 0.,
             gutter_width: GUTTER_WIDTH,
@@ -1808,7 +1826,10 @@ impl EditorView {
             save_again: false,
             last_saved: None,
             pending_caret: None,
+            trim_blank_lines: false,
             failed: None,
+            disk_backed: false,
+            deleted_on_disk: false,
             document: DocumentId(NEXT_DOCUMENT.fetch_add(1, Ordering::Relaxed)),
             syntax: cx.default_global::<SyntaxThread>().0.clone(),
             keymap: cx.global::<Keys>().0.clone(),
@@ -1948,6 +1969,7 @@ impl EditorView {
             Spot::Line { line, column } => state.offset_at(line, column),
         };
         state.select_range(offset..offset);
+        self.reveal_rendered_doc(offset..offset, cx);
         self.autoscroll = true;
         self.reveal_center = true;
         self.caret_on = true;
@@ -2268,6 +2290,33 @@ impl EditorView {
         )
     }
 
+    /// The bounds of the icon of the run mark of `line` in the last frame, for a test that
+    /// checks the icon stands right of the number. `None` when the line has no mark in sight.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn run_icon_bounds(&self, line: usize) -> Option<Bounds<Pixels>> {
+        self.layout
+            .as_ref()?
+            .run_icon_bounds(line, self.gutter_width)
+    }
+
+    /// The bounds of the mark over the number of `line` in the last frame, for a test that
+    /// checks the mark stands centred on the number. `None` when no mark takes the number.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn number_mark_bounds(&self, line: usize) -> Option<Bounds<Pixels>> {
+        self.layout.as_ref()?.number_mark_bounds(
+            line,
+            px(self.style.line_height),
+            self.gutter_width,
+        )
+    }
+
+    /// Whether a mark covers the number of `line` in the last frame, for a test that checks
+    /// the number is hidden under its mark.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn number_hidden(&self, line: usize) -> bool {
+        self.number_mark_bounds(line).is_some()
+    }
+
     /// The height of the panel of sticky lines as the last frame painted it.
     pub fn sticky_panel_height(&self) -> f32 {
         self.layout
@@ -2298,6 +2347,32 @@ impl EditorView {
         self.layout
             .as_ref()
             .map_or(&[], |layout| layout.inlays.as_slice())
+    }
+
+    /// The fold markers of the last frame: the display row of each, and whether its block
+    /// is collapsed. A test reads them; nothing else does.
+    pub fn fold_markers(&self) -> Vec<(usize, bool)> {
+        self.layout
+            .as_ref()
+            .map_or_else(Vec::new, |layout| layout.fold_markers())
+    }
+
+    /// The columns of the indent guides of the last frame, by display row. A test reads
+    /// them; nothing else does.
+    pub fn indent_guide_columns(&self) -> Vec<(usize, Vec<usize>)> {
+        let columns = self.indent_columns();
+        self.layout
+            .as_ref()
+            .map_or_else(Vec::new, |layout| layout.indent_guides(columns))
+    }
+
+    /// The indent guide of the caret block, which the last frame draws in its own colour: its
+    /// column and the display rows it runs through. A test reads it; nothing else does.
+    pub fn active_indent_guide(&self) -> Option<(usize, Vec<usize>)> {
+        let columns = self.indent_columns();
+        self.layout
+            .as_ref()
+            .and_then(|layout| layout.active_indent_guide(columns))
     }
 
     /// The values of the stopped frame, by buffer line. A test reads them; the paint
@@ -2411,6 +2486,19 @@ impl EditorView {
                         .collect();
                     (parts.left, matched)
                 })
+                .collect(),
+        )
+    }
+
+    /// Whether each row of an open completion list is a member of the type of the
+    /// expression, which the list draws bold. A test reads it; the paint uses the same
+    /// flag.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn completion_bold(&self) -> Option<Vec<bool>> {
+        let completion = self.lsp.as_ref()?.completion.as_ref()?;
+        Some(
+            (0..completion.shown.len())
+                .map(|row| completion.label(row).bold)
                 .collect(),
         )
     }
@@ -2703,6 +2791,7 @@ impl EditorView {
                 self.state = Some(state);
                 if let Some(state) = &mut self.state {
                     state.set_save_options(self.options.save);
+                    state.set_trim_blank_lines(self.trim_blank_lines);
                     state.apply_indent_defaults(
                         self.options.use_tabs,
                         self.options.indent_size,
@@ -2805,6 +2894,13 @@ impl EditorView {
     pub fn caret(&self) -> (usize, usize) {
         let waiting = self.pending_caret.unwrap_or((0, 0));
         self.state.as_ref().map_or(waiting, EditorState::caret)
+    }
+
+    /// The line and the column, from zero, of a buffer offset; zero while the file is read.
+    pub fn position_of(&self, offset: usize) -> (usize, usize) {
+        self.state
+            .as_ref()
+            .map_or((0, 0), |state| state.position_of(offset))
     }
 
     /// The text of a line from zero, without its line break.
@@ -2995,6 +3091,10 @@ impl EditorView {
         match &mut self.state {
             Some(state) => {
                 state.set_caret(line, column);
+                let head = state.selections().primary().head;
+                // A place inside a rendered comment brings its text back, so the caret
+                // stands on a line the window shows.
+                self.reveal_rendered_doc(head..head, cx);
                 self.autoscroll = true;
                 self.caret_on = true;
                 // The status line shows the caret and redraws only on this event.
@@ -3002,6 +3102,16 @@ impl EditorView {
                 cx.notify();
             }
             None => self.pending_caret = Some((line, column)),
+        }
+    }
+
+    /// A file made from a template keeps the indentation of the line the caret waits on,
+    /// so the user starts on the indent. A save leaves no line of spaces behind for the
+    /// lines the user never typed into.
+    pub fn trim_blank_lines_on_save(&mut self) {
+        self.trim_blank_lines = true;
+        if let Some(state) = &mut self.state {
+            state.set_trim_blank_lines(true);
         }
     }
 
@@ -3150,6 +3260,7 @@ impl EditorView {
             .unwrap_or(self.options.show_whitespace);
         if let Some(state) = &mut self.state {
             state.set_save_options(self.options.save);
+            state.set_trim_blank_lines(self.trim_blank_lines);
             if indent_changed {
                 state.apply_indent_defaults(
                     self.options.use_tabs,
@@ -3231,9 +3342,11 @@ impl EditorView {
 
     fn apply_zoom(&mut self) {
         let base = self.base_style.clone();
+        let font_size = (base.font_size * self.zoom).round().max(6.);
         self.style = EditorStyle {
-            font_size: (base.font_size * self.zoom).round().max(6.),
-            line_height: (base.line_height * self.zoom).round().max(10.),
+            font_size,
+            // The paint takes the height of the window's scale; this is the height at 100%.
+            line_height: line_height_for(font_size, base.line_spacing),
             ..base
         };
     }
@@ -3535,14 +3648,91 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Whether the file of this view is gone from disk while the view keeps its text.
+    pub fn deleted_on_disk(&self) -> bool {
+        self.deleted_on_disk
+    }
+
+    /// The file is gone from disk. The buffer keeps its text. A clean buffer asks the window
+    /// to close its tab; a dirty one stays with the deleted bar until a save writes the file
+    /// again or its Close button is pressed. A view of other text ignores the read.
+    fn file_deleted(&mut self, cx: &mut Context<Self>) {
+        if !self.disk_backed || self.state.is_none() {
+            return;
+        }
+        self.deleted_on_disk = true;
+        cx.notify();
+        if !self.is_dirty() {
+            cx.emit(EditorEvent::Deleted);
+        }
+    }
+
+    /// The bar above the text of a file that is gone from disk: Save writes the text to the
+    /// file again, Close closes the tab without a save.
+    fn deleted_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.deleted_on_disk {
+            return None;
+        }
+        let theme = *cx.global::<Theme>();
+        let save = button_frame("editor-deleted-save", "Save", None, &theme)
+            .on_click(cx.listener(|this, _, _, cx| this.save(cx)));
+        let close = button_frame("editor-deleted-close", "Close", None, &theme)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(EditorEvent::Deleted)));
+        Some(
+            div()
+                .id("editor-deleted-bar")
+                .debug_selector(|| "editor-deleted-bar".to_owned())
+                .flex()
+                .items_center()
+                .flex_none()
+                .h(px(CONTROL_HEIGHT))
+                .px(px(SPACE_S))
+                .gap(px(SPACE_S))
+                .child(
+                    div()
+                        .text_color(theme.error)
+                        .child("The file was deleted on disk"),
+                )
+                .child(save)
+                .child(close)
+                .into_any_element(),
+        )
+    }
+
     fn read_disk(&mut self, forced: bool, cx: &mut Context<Self>) {
         let path = self.path.clone();
+        let again = self.path.clone();
         let task = cx.background_spawn(async move { read_file(&path) });
         cx.spawn(async move |this, cx| {
-            let Ok(decoded) = task.await else {
-                return;
+            let decoded = match task.await {
+                Ok(decoded) => decoded,
+                // A file that is gone is a change the window acts on. Any other read error
+                // keeps the tab as it is.
+                Err(error) => {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        // A save that writes a new file and renames it over the old one
+                        // leaves no file for a moment: only a file still gone a little
+                        // later is deleted.
+                        cx.background_executor().timer(DELETED_RECHECK).await;
+                        let gone = cx.background_spawn(async move { !again.exists() }).await;
+                        this.update(cx, |this, cx| {
+                            if gone {
+                                this.file_deleted(cx);
+                            } else {
+                                this.read_disk(forced, cx);
+                            }
+                        })
+                        .ok();
+                    }
+                    return;
+                }
             };
             this.update(cx, |this, cx| {
+                // A file that is back on disk is not deleted any more.
+                if this.deleted_on_disk {
+                    this.deleted_on_disk = false;
+                    cx.notify();
+                }
                 // The buffer as it was, before the disk text comes in; a change of the
                 // disk that leaves the same text, as our own save does, is not an
                 // external change and needs no snapshot.
@@ -3602,6 +3792,8 @@ impl EditorView {
         }
         match &saved.result {
             SaveResult::Saved => {
+                // The file exists again when a save wrote it.
+                self.deleted_on_disk = false;
                 self.saved_on_disk();
                 cx.emit(EditorEvent::Saved);
             }
@@ -3856,6 +4048,8 @@ impl EditorView {
         self.outline_generation += 1;
         if self.outline != items {
             self.outline = items;
+            // The status bar names the declarations around the caret, so it redraws with them.
+            cx.emit(EditorEvent::Moved);
             cx.notify();
         }
     }
@@ -5040,18 +5234,12 @@ impl EditorView {
             .is_some_and(|layout| gutter > 0. && position.x < layout.bounds.left() + px(gutter))
     }
 
-    /// Whether the left column of the gutter shows a mark of the line: a debug mark, a
-    /// run mark or a bookmark. The badge of a place or a handler gives way to it, so its
-    /// own click waits for a line without one.
-    pub(crate) fn debug_mark_on_line(&self, line: u32) -> bool {
-        self.function_breakpoints.contains(&line)
-            || self.field_watchpoints.contains(&line)
-            || self.breakpoints.contains(&line)
-            || self.run_marks.iter().any(|mark| mark.line == line)
-            || self
-                .state
-                .as_ref()
-                .is_some_and(|state| state.bookmark_at_line(line as usize).is_some())
+    /// Whether the point is inside this editor. Mouse moves reach the editor from the whole
+    /// window, so a point outside it may still be left of the gutter line.
+    fn in_editor(&self, position: Point<Pixels>) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| layout.bounds.contains(&position))
     }
 
     /// Whether a right click at `position` belongs to the gutter or to the blame column,
@@ -5144,8 +5332,10 @@ impl EditorView {
     /// The hint of a badge of the gutter under the pointer: its text and where it stands.
     fn place_hint_at(&self, position: Point<Pixels>) -> Option<(String, Point<Pixels>)> {
         let layout = self.layout.as_ref()?;
-        let left = layout.bounds.left();
-        if !self.in_gutter(position) || position.x < left || position.x >= left + px(self.fold_x())
+        let icon_left = layout.bounds.left() + px(crate::element::icon_x(self.gutter_width));
+        if !self.in_gutter(position)
+            || position.x < icon_left
+            || position.x >= icon_left + px(crate::element::GUTTER_ICON)
         {
             return None;
         }
@@ -5160,7 +5350,8 @@ impl EditorView {
             .place_marks
             .iter()
             .find(|mark| mark.line as usize == shown.buffer_line)?;
-        if self.debug_mark_on_line(shown.buffer_line as u32) {
+        // The icon of a run or of a bookmark takes the icon column from the badge.
+        if shown.run.is_some() || shown.bookmark {
             return None;
         }
         Some((mark.hint.to_string(), point(position.x, shown.y)))
@@ -5416,61 +5607,59 @@ impl EditorView {
             .state
             .as_ref()
             .map(|state| state.store().offset_to_line(line.start_offset));
-        // A mark of the left column owns only its own icon; the number beside it still
-        // places a breakpoint, as it does on a line without a mark.
-        let over_mark_icon =
-            event.position.x - layout.bounds.left() < px(crate::element::GUTTER_MARK);
+        // The icon column holds one icon of the line: the icon of its run mark, else the icon of
+        // its bookmark, else the badge of a place, an action or a handler. A click on the icon
+        // does what the icon says; a click elsewhere in the gutter places a breakpoint.
+        let over_icon = {
+            let x = event.position.x - layout.bounds.left();
+            let icon_left = crate::element::icon_x(self.gutter_width);
+            x >= px(icon_left) && x < px(icon_left + crate::element::GUTTER_ICON)
+        };
         if self.options.gutter_icons
             && let Some(buffer_line) = run_line
             && !line.continuation
+            && over_icon
         {
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .place_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::PlaceMark(buffer_line as u32));
-                return;
-            }
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .action_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::ActionMark(buffer_line as u32));
-                return;
-            }
-            if over_mark_icon
-                && !self.debug_mark_on_line(buffer_line as u32)
-                && self
-                    .endpoint_marks
-                    .iter()
-                    .any(|mark| mark.line as usize == buffer_line)
-            {
-                cx.emit(EditorEvent::EndpointMark(buffer_line as u32));
-                return;
-            }
-        }
-        if self.options.gutter_icons
-            && let Some(buffer_line) = run_line
-            && !line.continuation
-            && over_mark_icon
-            && self
+            if self
                 .run_marks
                 .iter()
                 .any(|mark| mark.line as usize == buffer_line)
-        {
-            let event = if event.modifiers.alt {
-                EditorEvent::DebugRunMark(buffer_line as u32)
-            } else {
-                EditorEvent::RunMark(buffer_line as u32)
-            };
-            cx.emit(event);
-            return;
+            {
+                let event = if event.modifiers.alt {
+                    EditorEvent::DebugRunMark(buffer_line as u32)
+                } else {
+                    EditorEvent::RunMark(buffer_line as u32)
+                };
+                cx.emit(event);
+                return;
+            }
+            // The icon of a bookmark keeps the column from the badges.
+            if !layout.rows[shown].bookmark {
+                if self
+                    .place_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::PlaceMark(buffer_line as u32));
+                    return;
+                }
+                if self
+                    .action_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::ActionMark(buffer_line as u32));
+                    return;
+                }
+                if self
+                    .endpoint_marks
+                    .iter()
+                    .any(|mark| mark.line as usize == buffer_line)
+                {
+                    cx.emit(EditorEvent::EndpointMark(buffer_line as u32));
+                    return;
+                }
+            }
         }
         if self.options.gutter_icons
             && let Some(buffer_line) = run_line
@@ -5712,7 +5901,7 @@ impl EditorView {
             cx.emit(EditorEvent::ChangeMarkHover(change_mark));
         }
 
-        let hovered = self.in_gutter(event.position);
+        let hovered = self.in_gutter(event.position) && self.in_editor(event.position);
         if hovered != self.gutter_hovered {
             self.gutter_hovered = hovered;
             cx.notify();
@@ -6478,6 +6667,8 @@ impl EditorView {
             && let Some(height) = self.completion_height()
             && let Some((position, anchor)) = self.popup_position(completion.start, height)
         {
+            let row_height = self.style.line_height.max(CODE_LINE_HEIGHT);
+            let visible = completion.window().len();
             let rows =
                 completion.window().map(|row| {
                     let parts = completion.label(row);
@@ -6538,13 +6729,30 @@ impl EditorView {
                         .children(parts.right.map(|right| {
                             div().flex_none().text_color(theme.text_muted).child(right)
                         }))
-                        .children(parts.owner.map(|owner| {
-                            div()
-                                .flex_none()
-                                .text_color(theme.text_secondary)
-                                .child(owner)
-                        }))
                 });
+            // A list longer than the box holds a thumb at its right edge, as the lists of
+            // the window do: the wheel moves the rows under the selection.
+            let bar = (completion.shown.len() > visible)
+                .then(|| {
+                    let track = visible as f32 * row_height - 2. * SCROLLBAR_INSET;
+                    let content = completion.shown.len() as f32 * row_height;
+                    let viewport = visible as f32 * row_height;
+                    let offset = completion.scroll_row() as f32 * row_height;
+                    ui_kit::thumb(track, viewport, content, offset, SCROLLBAR_MIN_LENGTH).map(
+                        |thumb| {
+                            div()
+                                .debug_selector(|| "completion-scrollbar".to_owned())
+                                .absolute()
+                                .right(px(SCROLLBAR_INSET))
+                                .top(px(SPACE_XS + SCROLLBAR_INSET + thumb.start))
+                                .w(px(SCROLLBAR_THICKNESS))
+                                .h(px(thumb.length))
+                                .rounded(px(SCROLLBAR_RADIUS))
+                                .bg(theme.scrollbar_thumb)
+                        },
+                    )
+                })
+                .flatten();
             let documentation = lsp
                 .completion_doc
                 .as_ref()
@@ -6578,35 +6786,29 @@ impl EditorView {
                                     .flex()
                                     .flex_wrap()
                                     .items_center()
-                                    .gap(px(2.))
                                     .overflow_hidden()
                                     .when(code, |this| this.text_color(theme.text))
                                     .pl(px(row.indent as f32 * SPACE_S))
                                     .children(runs)
                             });
-                    div()
+                    surface(&theme)
+                        .id("completion-doc")
                         .debug_selector(|| "completion-doc".to_owned())
-                        .flex()
-                        .flex_col()
-                        .mx_2()
-                        .mt_1()
-                        .pt_1()
-                        .border_t_1()
-                        .border_color(theme.border)
+                        .w(px(crate::popups::COMPLETION_DOC_WIDTH))
+                        .p_2()
                         .text_size(px(self.style.font_size))
                         .font_family(self.style.font_family.clone())
                         .text_color(theme.text_muted)
                         .children(rows)
+                        .into_any_element()
                 });
-            let row_height = self.style.line_height.max(CODE_LINE_HEIGHT);
             let list = surface(&theme)
                 .id("completion-list")
                 // A click on a row belongs to the list: the text under the popup must
                 // not take it and close the list, as a click in the editor does.
                 .occlude()
                 .debug_selector(|| "completion-popup".to_owned())
-                .min_w(px(280.))
-                .max_w(px(640.))
+                .w(px(crate::popups::COMPLETION_WIDTH))
                 .py_1()
                 .font_family(self.style.font_family.clone())
                 .text_size(px(self.style.font_size))
@@ -6625,7 +6827,15 @@ impl EditorView {
                     }
                 }))
                 .children(rows)
-                .children(documentation);
+                .children(bar);
+            let top = match anchor {
+                Anchor::BottomLeft => position.y - px(height),
+                _ => position.y,
+            };
+            let list_bounds = Bounds::new(
+                point(position.x, top),
+                size(px(crate::popups::COMPLETION_WIDTH), px(height)),
+            );
             popups.push(
                 deferred(
                     anchored()
@@ -6637,6 +6847,25 @@ impl EditorView {
                 .with_priority(1)
                 .into_any_element(),
             );
+            // The documentation stands beside the list, as IDEA shows it, and never
+            // covers the rows.
+            if let Some(documentation) = documentation
+                && let Some(layout) = &self.layout
+            {
+                let (doc_position, doc_anchor) =
+                    crate::popups::completion_doc_position(list_bounds, layout.bounds);
+                popups.push(
+                    deferred(
+                        anchored()
+                            .anchor(doc_anchor)
+                            .position(doc_position)
+                            .snap_to_window_with_margin(px(SPACE_M))
+                            .child(documentation),
+                    )
+                    .with_priority(1)
+                    .into_any_element(),
+                );
+            }
         }
         if let Some(list) = &lsp.navigation_list
             && let Some((position, anchor)) = self.popup_position(
@@ -7471,6 +7700,7 @@ impl Render for EditorView {
                 let crumbs = self.render_crumbs(cx);
                 let widget = self.render_problem_widget(cx);
                 let file_bar = self.file_bar(window, cx);
+                let deleted = self.deleted_bar(cx);
                 let text = match bundle {
                     Some(bundle) => bundle,
                     None => {
@@ -7492,6 +7722,7 @@ impl Render for EditorView {
                     .children(bar)
                     .children(toolbar)
                     .children(bundle_toolbar)
+                    .children(deleted)
                     .children(file_bar)
                     .child(text)
                     .children(crumbs)

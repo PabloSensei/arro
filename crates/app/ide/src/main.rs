@@ -829,6 +829,7 @@ fn main() -> ExitCode {
                 requests,
                 languages,
                 scratch,
+                java_lang::scratch_text,
                 search,
                 project,
                 Some(server),

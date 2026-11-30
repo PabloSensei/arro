@@ -303,9 +303,31 @@ impl Support for DatabaseSupport {
     }
 
     fn drivers(&self) -> Vec<Driver> {
-        self.model()
+        let mut found = self
+            .model()
             .map(|model| java_project::drivers(&model))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // A driver that an earlier download left in the data folder serves every project. The
+        // drivers of the project win: a product that the project carries takes no downloaded
+        // jar, so one product gives one driver to the helper.
+        if let Some(data_dir) = self.data_dir.as_deref() {
+            for (kind, jar) in database_drivers::installed(data_dir) {
+                if found.iter().any(|driver| driver.kind == kind) {
+                    continue;
+                }
+                let label = jar
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                found.push(Driver {
+                    kind,
+                    label,
+                    jars: vec![jar],
+                    module: None,
+                });
+            }
+        }
+        found
     }
 
     fn suggestions(&self) -> Vec<Suggestion> {
@@ -395,6 +417,32 @@ mod tests {
         for vendor in vendors {
             assert!(vendor.url_template.starts_with("jdbc:"));
             assert!(vendor.url_template.contains(":"));
+        }
+    }
+
+    /// A driver downloaded into the data folder of the IDE is offered by every project: the
+    /// project needs no model of its own to find it.
+    #[test]
+    fn a_downloaded_driver_serves_every_project() {
+        let shared = test_support::TempDir::new("database-shared-driver");
+        let folder = shared.path().join("drivers/com.h2database/h2/2.2.224");
+        fs::create_dir_all(&folder).expect("the folder of the driver");
+        let jar = folder.join("h2-2.2.224.jar");
+        fs::write(&jar, b"a driver file").expect("the jar of the driver");
+
+        for project in ["first", "second"] {
+            let root = test_support::TempDir::new(&format!("database-project-{project}"));
+            let support =
+                DatabaseSupport::new(root.path().to_path_buf(), None, root.path().join("cache"))
+                    .with_data_dir(shared.path().to_path_buf());
+
+            let drivers = support.drivers();
+            let found: Vec<&Driver> = drivers
+                .iter()
+                .filter(|driver| driver.kind == DriverKind::H2)
+                .collect();
+            assert_eq!(found.len(), 1, "{project}: {drivers:?}");
+            assert_eq!(found[0].jars, vec![jar.clone()], "{project}");
         }
     }
 

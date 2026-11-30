@@ -138,6 +138,16 @@ fn entry(
     })
 }
 
+/// The paths of the ignored records of `git status --porcelain=v2 -z --ignored`: the `!`
+/// records, as git writes them. A folder that is ignored as a whole ends with `/`.
+pub fn parse_ignored(output: &[u8]) -> Vec<String> {
+    output
+        .split(|byte| *byte == 0)
+        .filter_map(|record| record.strip_prefix(b"! "))
+        .map(|path| String::from_utf8_lossy(path).into_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +205,13 @@ mod tests {
         let status = parse_status(b"# branch.oid (initial)\0# branch.head (detached)\0");
 
         assert_eq!((status.head, status.branch), (None, None));
+    }
+
+    #[test]
+    fn an_ignored_folder_is_one_record_with_its_slash() {
+        let paths = parse_ignored(b"! app.log\0! notes/\0? src/B.txt\0! bin/\0");
+
+        assert_eq!(paths, ["app.log", "notes/", "bin/"]);
     }
 
     #[test]

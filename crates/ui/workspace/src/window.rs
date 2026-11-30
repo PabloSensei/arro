@@ -66,6 +66,16 @@ pub const FILE_NEW_COMMANDS: [&str; 5] = [
     NEW_PACKAGE_COMMAND,
 ];
 
+/// The title and the icon a tab of a file takes, when the application names it by
+/// something other than the name of the file, such as a console named after its source.
+pub type TabTitleBuilder = dyn Fn(&Path, &App) -> Option<(&'static str, SharedString)>;
+
+/// The name of a tab of a file, set by the application. The path of the tab stays the
+/// path of the file, so the tooltip and the status bar still name it in full.
+pub struct TabTitles(pub Rc<TabTitleBuilder>);
+
+impl Global for TabTitles {}
+
 /// A long task the status bar shows while it runs: what it does and, when it can stop,
 /// the callback of its Cancel button.
 #[derive(Clone)]
@@ -107,6 +117,7 @@ actions!(
         UpdateProject,
         RevertChange,
         ShowBranches,
+        AddToVcs,
         ShowSearch,
         Dismiss,
         NextTab,
@@ -316,6 +327,7 @@ window_keys![
     ("ctrl-f5", RerunInspection, Some("InspectionResults"), None, Some("cmd-f5")),
     ("ctrl-alt-shift-s", ProjectStructure, None, Some("ShowProjectStructureSettings"), None),
     ("ctrl-shift-`", ShowBranches, None, None, Some("cmd-shift-`")),
+    ("ctrl-alt-a", AddToVcs, None, None, Some("cmd-alt-a")),
     ("ctrl-alt-shift-left", ResizeToolWindowLeft, Some("ToolWindow"), Some("ResizeToolWindowLeft"), None),
     ("ctrl-alt-shift-right", ResizeToolWindowRight, Some("ToolWindow"), Some("ResizeToolWindowRight"), None),
     ("ctrl-alt-shift-up", ResizeToolWindowUp, Some("ToolWindow"), Some("ResizeToolWindowUp"), None),
@@ -673,6 +685,8 @@ pub struct Workspace {
     pub(crate) root: PathBuf,
     pub(crate) name: SharedString,
     pub(crate) branch: Option<SharedString>,
+    /// The project is known to be outside any Git repository, see [`Workspace::set_no_repository`].
+    pub(crate) no_repository: bool,
     pub(crate) focus_handle: FocusHandle,
     /// The signal that editor events go through to the status bar and the tabs.
     pub(crate) chrome_signal: Entity<EditorChromeSignal>,
@@ -838,6 +852,9 @@ pub struct Workspace {
     key_between: std::rc::Rc<std::cell::Cell<bool>>,
     commands: CommandRegistry,
     handlers: HashMap<&'static str, CommandFn>,
+    /// The icon of a row of a menu that runs a command: File > New shows the icon of the
+    /// kind of file the command makes.
+    pub(crate) command_icons: HashMap<&'static str, &'static str>,
     /// The commands whose menu row is grey while they do not apply.
     command_checks: HashMap<&'static str, CommandCheck>,
     tab_listener: Option<TabListener>,
@@ -1134,6 +1151,7 @@ impl Workspace {
         let mut workspace = Self {
             name,
             branch: None,
+            no_repository: false,
             focus_handle,
             chrome_signal,
             status_view,
@@ -1231,6 +1249,7 @@ impl Workspace {
             key_between,
             commands: CommandRegistry::new(),
             handlers: HashMap::new(),
+            command_icons: HashMap::new(),
             command_checks: HashMap::new(),
             tab_listener: None,
             recent_source: None,
@@ -1882,6 +1901,23 @@ impl Workspace {
         self.branch.as_deref()
     }
 
+    /// Whether the project is outside any Git repository. Whoever looks for the repository
+    /// sets it: the VCS section of the main menu and the Commit window show what a project
+    /// without one can do. A project is taken for one with a repository until it is known
+    /// otherwise.
+    pub fn set_no_repository(&mut self, missing: bool, cx: &mut Context<Self>) {
+        if self.no_repository != missing {
+            self.no_repository = missing;
+            self.refresh_platform_menus(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the project is known to be outside any Git repository.
+    pub fn no_repository(&self) -> bool {
+        self.no_repository
+    }
+
     /// The open editors with their paths, for panels that decorate them.
     pub fn open_editors(&self) -> Vec<(PathBuf, AnyView)> {
         let tabs = self.panes.iter().flat_map(|pane| pane.tabs.iter());
@@ -2403,6 +2439,14 @@ impl Workspace {
 
     /// Opens the dock of the tool window on it, and focuses it.
     pub fn show_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // The Commit window exists only with the non-modal commit interface of the settings.
+        if id == COMMIT_TOOL
+            && cx
+                .try_global::<Settings>()
+                .is_some_and(|settings| !settings.git_non_modal_commit)
+        {
+            return;
+        }
         let Some((side, index)) = self.find_tool(id) else {
             return;
         };
@@ -3303,13 +3347,25 @@ impl Workspace {
             .find_map(|(pane, item)| Some((pane, item.position(path)?)))
     }
 
-    fn tab_for(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Tab {
+    /// The title and the icon of the tab of a file: the name the application gives it, or
+    /// its file name and the icon of its type.
+    fn tab_label(&self, path: &Path, cx: &App) -> (SharedString, &'static str) {
+        if let Some(titles) = cx.try_global::<TabTitles>()
+            && let Some((icon, title)) = (titles.0)(path, cx)
+        {
+            return (title, icon);
+        }
         let title = path.file_name().unwrap_or_default().to_string_lossy();
+        (title.into_owned().into(), self.icons.icon_for(path))
+    }
+
+    fn tab_for(&self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Tab {
+        let (title, icon) = self.tab_label(&path, cx);
         let factory = self.editor_factory.as_ref();
         let factory = factory.expect("setup gives the workspace an editor factory");
         Tab {
-            title: title.into_owned().into(),
-            icon: self.icons.icon_for(&path),
+            title,
+            icon,
             editor: factory(path.clone(), window, cx),
             path,
             pinned: false,
@@ -3328,10 +3384,10 @@ impl Workspace {
         if let Some(found) = found
             && let Some(editor) = self.buffers.remove(&found)
         {
-            let title = path.file_name().unwrap_or_default().to_string_lossy();
+            let (title, icon) = self.tab_label(&path, cx);
             return Tab {
-                title: title.into_owned().into(),
-                icon: self.icons.icon_for(&path),
+                title,
+                icon,
                 editor,
                 path,
                 pinned: false,
@@ -3624,6 +3680,27 @@ impl Workspace {
         &self.state_dir
     }
 
+    /// The labels of the path of the active file in the status bar: `Scratches and
+    /// Consoles` and the file name for a scratch file, the folders of the project under
+    /// its name, or the whole path from its disk for a file of no project. A test reads
+    /// them; the status bar draws the same crumbs.
+    pub fn status_path_labels(&self) -> Vec<String> {
+        let Some(tab) = self.active_tab() else {
+            return vec![self.name.to_string()];
+        };
+        crate::chrome::path_crumbs(
+            &self.root,
+            &self.state_dir,
+            &self.name,
+            &tab.path,
+            &tab.title,
+            tab.icon,
+        )
+        .into_iter()
+        .map(|crumb| crumb.label)
+        .collect()
+    }
+
     /// The state database of the application, when it opened.
     pub fn store(&self) -> Option<Arc<Store>> {
         self.store.clone()
@@ -3713,6 +3790,19 @@ impl Workspace {
             ::platform::MemoryPressure::configure(settings.memory_thresholds());
         }
         cx.set_global(settings.clone());
+        // The Commit window goes away with the non-modal commit interface, which leaves
+        // Local Changes to the Git window.
+        if before.git_non_modal_commit
+            && !settings.git_non_modal_commit
+            && let Some((side, index)) = self.find_tool(COMMIT_TOOL)
+        {
+            let dock = self.dock_mut(side);
+            if dock.slide.is_open() && dock.active == index {
+                dock.slide.toggle();
+                dock.slide.finish();
+                self.layout_changed(cx);
+            }
+        }
         if scale_changed {
             self.apply_ui_scale(ui_scale, cx);
         }
@@ -4077,7 +4167,11 @@ impl Workspace {
         {
             return;
         }
-        (self.panes[pane].tabs[index].editor.save)(cx);
+        // A file gone from disk closes without its unsaved text written back.
+        let editor = &self.panes[pane].tabs[index].editor;
+        if !(editor.status)(cx).deleted {
+            (editor.save)(cx);
+        }
         let tab = self.drop_tab(pane, index, cx);
         let path = tab.path.clone();
         remember_closed(&mut self.closed, path.clone());
@@ -4199,7 +4293,10 @@ impl Workspace {
             {
                 continue;
             }
-            (self.panes[pane].tabs[index].editor.save)(cx);
+            let editor = &self.panes[pane].tabs[index].editor;
+            if !(editor.status)(cx).deleted {
+                (editor.save)(cx);
+            }
             let tab = self.drop_tab(pane, index, cx);
             remember_closed(&mut self.closed, tab.path.clone());
             self.note_tab_closed(&tab.path, cx);
@@ -4697,6 +4794,24 @@ impl Workspace {
 
     pub(crate) fn active_status(&self, cx: &App) -> Option<EditorStatus> {
         self.active_tab().map(|tab| (tab.editor.status)(cx))
+    }
+
+    /// Puts the caret of the active editor at `line` and `column`, from zero, and gives the
+    /// editor the focus. The path of the status bar jumps to a declaration this way.
+    pub(crate) fn go_to_caret(
+        &mut self,
+        line: usize,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let restore = tab.editor.restore_caret.clone();
+        let focus = tab.editor.focus.clone();
+        restore((line, column), cx);
+        window.focus(&focus, cx);
     }
 
     /// Paths of open tabs pane by pane, for scripts and tests.
@@ -5823,6 +5938,12 @@ impl Workspace {
         self.commands
             .register_hidden(id, title, keymap::workspace::CONTEXT);
         self.handlers.insert(id, Rc::new(handler));
+    }
+
+    /// Gives the row of a command in a menu the icon of its kind, such as the icon of the
+    /// file that File > New makes.
+    pub fn set_command_icon(&mut self, id: &'static str, icon: &'static str) {
+        self.command_icons.insert(id, icon);
     }
 
     /// Binds `key`, `ctrl-alt-u` or a chord, to a registered command on top of the keymap.

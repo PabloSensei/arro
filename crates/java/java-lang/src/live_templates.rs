@@ -929,14 +929,7 @@ fn postfix_receiver(text: &str, tree: Option<&Tree>, range: Range<usize>) -> Rec
     let tree = match tree {
         Some(tree) => tree,
         None => {
-            let mut parser = Parser::new();
-            if parser
-                .set_language(&tree_sitter_java_orchard::LANGUAGE.into())
-                .is_err()
-            {
-                return Receiver::default();
-            }
-            let Some(tree) = parser.parse(text, None) else {
+            let Some(tree) = parse_source(text) else {
                 return Receiver::default();
             };
             parsed = tree;
@@ -946,6 +939,105 @@ fn postfix_receiver(text: &str, tree: Option<&Tree>, range: Range<usize>) -> Rec
     let mut found = Declared::default();
     collect_declarations(tree.root_node(), text, &mut found);
     expression_receiver(expression, &found)
+}
+
+/// The syntax tree of the whole text, with the grammar of the language.
+fn parse_source(text: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_java_orchard::LANGUAGE.into())
+        .ok()?;
+    parser.parse(text, None)
+}
+
+/// The simple name of the type of the receiver of the member access at `offset`: what
+/// stands left of the dot the names after it belong to. `owners.` and `owners.fi` give
+/// the type of the declaration of `owners`, `owner.getPets().` the return type of
+/// `getPets`. Read from the text of the file alone; `None` when the declaration is not in
+/// it, and the completion list keeps the order of the server.
+pub(crate) fn receiver_type(text: &str, offset: usize) -> Option<String> {
+    let expression = member_receiver(text, offset)?;
+    let tree = parse_source(text)?;
+    let mut found = Declared::default();
+    collect_declarations(tree.root_node(), text, &mut found);
+    let ty = declared_type(expression, &found)?;
+    let (name, _) = base_type(&ty);
+    (!name.is_empty() && name != "var").then_some(name)
+}
+
+/// The expression left of the dot of the member access at `offset`. The word after the
+/// dot may be half typed and is no part of it, so `owners.fi` gives `owners` as `owners.`
+/// does.
+fn member_receiver(text: &str, offset: usize) -> Option<&str> {
+    let before = text.get(..offset)?;
+    let mut end = before.trim_end().len();
+    let mut word = end;
+    while word > 0 {
+        let previous = before[..word].chars().next_back()?;
+        if !is_word_part(previous) {
+            break;
+        }
+        word -= previous.len_utf8();
+    }
+    if word < end && before[word..end].starts_with(is_word_start) {
+        end = before[..word].trim_end().len();
+    }
+    let before = before[..end].strip_suffix('.')?;
+    let expression = before.trim_end();
+    (!expression.is_empty()).then_some(expression)
+}
+
+fn is_word_start(character: char) -> bool {
+    character.is_alphabetic() || character == '_' || character == '$'
+}
+
+fn is_word_part(character: char) -> bool {
+    is_word_start(character) || character.is_ascii_digit()
+}
+
+/// The declared type of `expression`, from the declarations of the file: the type of a
+/// variable, a parameter or a field, the return type of a method of the file, the type a
+/// cast or `new` names. `None` when the file does not declare it.
+fn declared_type(expression: &str, found: &Declared) -> Option<String> {
+    let expression = strip_outer_parens(expression.trim());
+    if expression.is_empty() {
+        return None;
+    }
+    if let Some((_, rest)) = cast_prefix(expression)
+        && !rest.is_empty()
+    {
+        return declared_type(rest, found);
+    }
+    if expression.starts_with("new ") {
+        return new_type(expression).map(str::to_owned);
+    }
+    if expression.ends_with(')') {
+        return found.methods.get(called_name(expression)?).cloned();
+    }
+    if expression.ends_with(']') {
+        let base = trailing_identifier(index_base(expression)?)?;
+        let ty = found.variables.get(base)?;
+        let element = ty.trim().split('[').next().unwrap_or(ty).trim();
+        return (!element.is_empty()).then(|| element.to_owned());
+    }
+    found
+        .variables
+        .get(trailing_identifier(expression)?)
+        .cloned()
+}
+
+/// The identifier at the end of `expression`, the last segment of a name: `a.b` gives
+/// `b`. `None` when the expression ends with something that is no name.
+fn trailing_identifier(expression: &str) -> Option<&str> {
+    let mut start = expression.len();
+    while start > 0 {
+        let previous = expression[..start].chars().next_back()?;
+        if !is_word_part(previous) {
+            break;
+        }
+        start -= previous.len_utf8();
+    }
+    (start < expression.len()).then(|| &expression[start..])
 }
 
 /// Whether a postfix template fits the kind of the expression before it. A kind the
@@ -1092,6 +1184,53 @@ mod tests {
         assert_eq!(context(source, "sout"), "statement");
         assert_eq!(context(source, "g(St"), "expression");
         assert_eq!(context("psvm", "psvm"), "other");
+    }
+
+    #[test]
+    fn the_type_of_a_member_access_comes_from_the_declaration_of_its_receiver() {
+        let source = "class A {\n    private final OwnerRepository owners;\n    void f() {\n        owners.\n    }\n}\n";
+        let at = source.find("owners.\n").unwrap() + "owners.".len();
+        assert_eq!(
+            receiver_type(source, at).as_deref(),
+            Some("OwnerRepository")
+        );
+
+        let typed = source.replace("        owners.\n", "        owners.fi\n");
+        let at = typed.find("owners.fi").unwrap() + "owners.fi".len();
+        assert_eq!(
+            receiver_type(&typed, at).as_deref(),
+            Some("OwnerRepository"),
+            "the half typed name after the dot is no part of the receiver"
+        );
+
+        let through_this = source.replace("        owners.\n", "        this.owners.\n");
+        let at = through_this.find("this.owners.").unwrap() + "this.owners.".len();
+        assert_eq!(
+            receiver_type(&through_this, at).as_deref(),
+            Some("OwnerRepository")
+        );
+    }
+
+    #[test]
+    fn the_type_of_a_member_access_comes_from_a_parameter_or_a_call() {
+        let parameter = "class A { void f(OwnerRepository repository) { repository. } }";
+        let at = parameter.find("repository.").unwrap() + "repository.".len();
+        assert_eq!(
+            receiver_type(parameter, at).as_deref(),
+            Some("OwnerRepository")
+        );
+
+        let call = "class A {\n    List<Pet> getPets() { return null; }\n    void f() {\n        getPets().\n    }\n}\n";
+        let at = call.find("getPets().").unwrap() + "getPets().".len();
+        assert_eq!(
+            receiver_type(call, at).as_deref(),
+            Some("List"),
+            "the receiver of the call is its return type"
+        );
+
+        let unknown = "class A { void f() { other. } }";
+        let at = unknown.find("other.").unwrap() + "other.".len();
+        assert_eq!(receiver_type(unknown, at), None);
     }
 
     #[test]

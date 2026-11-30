@@ -233,9 +233,59 @@ pub struct Finder {
 /// The answer of one search: its error, and every file with hits.
 pub(crate) type Found = (Result<(), SearchError>, Vec<FileHits>);
 
+/// Find in Files from a row of the project tree: the search keeps to the folder of the
+/// row, or to the folder of the file.
+pub(crate) fn show_in_directory(
+    replace_mode: bool,
+    directory: PathBuf,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(files) = workspace.project_files().cloned() else {
+        return;
+    };
+    let root = Arc::new(workspace.root().to_path_buf());
+    Finder::show_in(replace_mode, directory, files, root, workspace, window, cx);
+}
+
 impl Finder {
     pub fn show(
         replace_mode: bool,
+        files: Entity<Arc<Vec<PathBuf>>>,
+        root: Arc<PathBuf>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::show_with(replace_mode, None, files, root, workspace, window, cx);
+    }
+
+    /// The window from a row of the project tree: the Directory scope starts on
+    /// `directory`, the folder of the row or the folder of the file.
+    pub(crate) fn show_in(
+        replace_mode: bool,
+        directory: PathBuf,
+        files: Entity<Arc<Vec<PathBuf>>>,
+        root: Arc<PathBuf>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        Self::show_with(
+            replace_mode,
+            Some(directory),
+            files,
+            root,
+            workspace,
+            window,
+            cx,
+        );
+    }
+
+    fn show_with(
+        replace_mode: bool,
+        directory: Option<PathBuf>,
         files: Entity<Arc<Vec<PathBuf>>>,
         root: Arc<PathBuf>,
         workspace: &mut Workspace,
@@ -246,6 +296,12 @@ impl Finder {
         let mask_hint = project_mask(files.read(cx).as_slice(), cx);
         let store = workspace.store();
         let remembered = load_state(store.as_deref(), root.as_path());
+        // A row of the project tree names the folder to search; every other opening
+        // starts where the last one ended.
+        let (scope, directory) = match directory {
+            Some(directory) => (Scope::Directory, Some(directory)),
+            None => (remembered.scope, remembered.directory.clone()),
+        };
         let saved = preview::load(store.as_deref(), root.as_path());
         let preview_height = saved
             .finder_height
@@ -271,8 +327,8 @@ impl Finder {
             whole_words: false,
             regex: false,
             preserve_case: false,
-            scope: remembered.scope,
-            directory: remembered.directory.clone(),
+            scope,
+            directory,
             module: remembered.module.clone(),
             list: None,
             mask_on: remembered.mask_on,
@@ -1131,6 +1187,12 @@ impl Finder {
     #[cfg(test)]
     pub(crate) fn scope(&self) -> Scope {
         self.scope
+    }
+
+    /// The folder of the Directory scope, for tests.
+    #[cfg(test)]
+    pub(crate) fn directory(&self) -> Option<&Path> {
+        self.directory.as_deref()
     }
 
     /// Whether the mask filters the search, for tests.

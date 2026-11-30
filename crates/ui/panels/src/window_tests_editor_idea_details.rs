@@ -418,8 +418,9 @@ fn a_number_places_a_breakpoint_on_a_line_with_a_run_mark_or_a_bookmark(cx: &mut
     });
     draw(cx, window);
 
+    // Each number stands left of its icon column; a click there places the breakpoint.
     for line in 0..3 {
-        let at = gutter_point(cx, window, line, 38.);
+        let at = gutter_point(cx, window, line, 20.);
         click_at(cx, window, at);
     }
     assert_eq!(

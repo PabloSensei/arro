@@ -19,18 +19,22 @@ use crate::window_tests_git::{
     git, git_state, has_selector, repository_with_origin, wait_for, wait_for_repository,
 };
 
-fn commit_panel(cx: &TestAppContext) -> gpui::Entity<crate::commit::CommitPanel> {
+pub(crate) fn commit_panel(cx: &TestAppContext) -> gpui::Entity<crate::commit::CommitPanel> {
     cx.read(|cx| cx.global::<ActiveCommitPanel>().0.clone())
 }
 
-fn focus<T: 'static>(cx: &mut TestAppContext, window: WindowHandle<T>, handle: gpui::FocusHandle) {
+pub(crate) fn focus<T: 'static>(
+    cx: &mut TestAppContext,
+    window: WindowHandle<T>,
+    handle: gpui::FocusHandle,
+) {
     window
         .update(cx, |_, window, cx| window.focus(&handle, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn show_commit(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
+pub(crate) fn show_commit(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
     window
         .update(cx, |workspace, window, cx| {
             workspace.show_tool(COMMIT_TOOL, window, cx)
@@ -52,7 +56,11 @@ fn click_selector(cx: &mut TestAppContext, window: WindowHandle<Workspace>, sele
     cx.run_until_parked();
 }
 
-fn menu_index(cx: &TestAppContext, window: WindowHandle<Workspace>, label: &str) -> usize {
+pub(crate) fn menu_index(
+    cx: &TestAppContext,
+    window: WindowHandle<Workspace>,
+    label: &str,
+) -> usize {
     window
         .read_with(cx, |workspace, _| {
             workspace.menu_entries().and_then(|entries| {
@@ -65,7 +73,7 @@ fn menu_index(cx: &TestAppContext, window: WindowHandle<Workspace>, label: &str)
         .unwrap_or_else(|| panic!("no menu row {label}"))
 }
 
-fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &str) {
+pub(crate) fn click_menu(cx: &mut TestAppContext, window: WindowHandle<Workspace>, label: &str) {
     wait_for(cx, "the menu row", |cx| {
         window
             .read_with(cx, |workspace, _| {
@@ -134,7 +142,7 @@ fn shelve_the_change(
     let handle = panel.read_with(cx, |panel, _| panel.focus());
     focus(cx, window, handle);
     type_text(cx, window, message);
-    click(cx, window, "commit-shelve");
+    panel.update(cx, |panel, cx| panel.shelve(cx));
     wait_for(cx, "the shelf", |cx| {
         panel.read_with(cx, |panel, _| panel.shelves().len() == 1)
             && read_text(&path) == "alpha\nbeta\n"

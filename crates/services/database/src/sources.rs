@@ -205,16 +205,20 @@ pub trait Support: Send + Sync {
     }
 }
 
-/// The sources of one project, kept in its state folder. Passwords are not a part of it.
+/// The sources of one project, kept in its state folder. Passwords are not a part of it. The
+/// width of the tree of the Database window is kept with them, when the user has dragged it.
 #[derive(Clone, Debug, Default)]
 pub struct SourceStore {
     pub sources: Vec<Source>,
+    pub tree_width: Option<f32>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Saved {
     version: u32,
     sources: Vec<Source>,
+    #[serde(default)]
+    tree_width: Option<f32>,
 }
 
 impl SourceStore {
@@ -227,6 +231,7 @@ impl SourceStore {
             .and_then(|text| serde_json::from_str::<Saved>(&text).ok())
             .map(|saved| Self {
                 sources: saved.sources,
+                tree_width: saved.tree_width,
             })
             .unwrap_or_default()
     }
@@ -241,6 +246,7 @@ impl SourceStore {
         let saved = Saved {
             version: 1,
             sources: self.sources.clone(),
+            tree_width: self.tree_width,
         };
         let text = serde_json::to_string_pretty(&saved)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
@@ -622,6 +628,7 @@ mod tests {
                 module: Some("app".into()),
                 driver_jar: None,
             }],
+            tree_width: None,
         };
 
         store.save(directory.path()).unwrap();

@@ -20,8 +20,8 @@ use workspace::{BEANS_TOOL, Workspace};
 use crate::beans::{ActiveBeanHub, ActiveBeans};
 use crate::problems::ActiveProblems;
 use crate::window_tests::{
-    active_path, bounds_of, click, click_gutter, draw, editor_of, open_path, open_window, scratch,
-    type_text, wait_for_signal,
+    active_path, bounds_of, click, click_icon_column, draw, editor_of, open_path, open_window,
+    scratch, type_text, wait_for_signal,
 };
 
 const SOURCE: SourceId = SourceId::new("memory-beans");
@@ -296,7 +296,7 @@ fn a_click_on_a_point_goes_to_its_only_candidate(cx: &mut TestAppContext) {
             .any(|(line, _)| *line == 1)
     });
     draw(cx, window);
-    click_gutter(cx, window, 0, 1);
+    click_icon_column(cx, window, 0, 1);
     let path = active_path(cx, window).expect("the candidate opens");
     assert_eq!(path, repo);
     let view = editor_of(cx, window, &path);
@@ -330,7 +330,7 @@ fn a_click_on_a_bean_opens_the_list_of_its_usages(cx: &mut TestAppContext) {
             .any(|(line, _)| *line == 0)
     });
     draw(cx, window);
-    click_gutter(cx, window, 0, 0);
+    click_icon_column(cx, window, 0, 0);
     bounds_of(cx, window, "menu-0");
     click(cx, window, "menu-0");
     assert_eq!(active_path(cx, window), Some(repo));
@@ -394,7 +394,7 @@ fn several_candidates_open_a_list_and_a_row_goes_to_its_place(cx: &mut TestAppCo
             .any(|(line, _)| *line == 1)
     });
     draw(cx, window);
-    click_gutter(cx, window, 0, 1);
+    click_icon_column(cx, window, 0, 1);
     bounds_of(cx, window, "menu-0");
     bounds_of(cx, window, "menu-1");
     click(cx, window, "menu-1");
