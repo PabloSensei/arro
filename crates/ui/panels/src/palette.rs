@@ -2093,7 +2093,7 @@ impl Palette {
 
     /// The rows of Choose Run/Debug Configuration with the number and the icon of each,
     /// for tests.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn run_rows_text(&self) -> Vec<(String, Option<String>, &'static str)> {
         self.rows
             .iter()
@@ -2102,7 +2102,7 @@ impl Palette {
     }
 
     /// Whether the popup is the debug chooser, for tests.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(crate) fn is_debug_chooser(&self) -> bool {
         matches!(self.mode, Mode::ChooseRun { debug: true })
     }
