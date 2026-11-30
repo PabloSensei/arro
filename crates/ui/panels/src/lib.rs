@@ -1322,6 +1322,7 @@ fn install(
     usages::bind_keys(cx);
     terminal_panel::bind_keys(cx);
     bookmarks::bind_keys(cx);
+    database_panel::bind_keys(cx);
 
     let mut templates = tree_ops::basic_templates();
     templates.extend(project.templates.iter().cloned());
@@ -2785,3 +2786,6 @@ mod window_tests_t0543;
 
 #[cfg(test)]
 mod window_tests_console_scroll;
+
+#[cfg(test)]
+mod window_tests_database_tree_keys;

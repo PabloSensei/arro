@@ -43,6 +43,117 @@ use crate::database_sources::{
 use crate::database_tree::{self, Fold};
 use crate::mcp_database::{DatabaseBridge, Job as DatabaseJob};
 
+actions!(
+    database_panel,
+    [
+        TreePrevious,
+        TreeNext,
+        TreeFirst,
+        TreeLast,
+        TreeExpand,
+        TreeCollapse,
+        TreeOpen,
+        TreeConsole,
+        TreeNewSource,
+        TreeDelete,
+    ]
+);
+
+/// The context of the keys of the window: the panel's element carries it.
+const CONTEXT: &str = "Database";
+
+macro_rules! database_keys {
+    ($(($keys:literal, $action:ident, $idea:expr, $mac:expr)),* $(,)?) => {
+        pub fn bind_keys(cx: &mut App) {
+            bind_keys_for(cx, keymap::platform());
+        }
+
+        /// Binds the keys of one platform, so that a test reads the macOS table on every
+        /// runner.
+        fn bind_keys_for(cx: &mut App, platform: keymap::Platform) {
+            $(
+                let row = workspace::KeyRow {
+                    keys: $keys,
+                    mac: $mac,
+                    action: concat!("database_panel::", stringify!($action)),
+                    context: Some(CONTEXT),
+                    idea: $idea,
+                };
+                for key in row.keys_for(platform) {
+                    cx.bind_keys([KeyBinding::new(key, $action, Some(CONTEXT))]);
+                }
+            )*
+        }
+
+        /// The keys of the tree, for the keymap check.
+        #[cfg(test)]
+        pub(crate) const KEYS: &[workspace::KeyRow] = &[
+            $(workspace::KeyRow {
+                keys: $keys,
+                mac: $mac,
+                action: concat!("database_panel::", stringify!($action)),
+                context: Some(CONTEXT),
+                idea: $idea,
+            }),*
+        ];
+    };
+}
+
+database_keys![
+    ("up", TreePrevious, None, Some("up")),
+    ("down", TreeNext, None, Some("down")),
+    ("home", TreeFirst, None, Some("home")),
+    ("end", TreeLast, None, Some("end")),
+    ("right", TreeExpand, None, Some("right")),
+    ("left", TreeCollapse, None, Some("left")),
+    ("enter", TreeOpen, None, Some("enter")),
+    ("ctrl-shift-f10", TreeConsole, Some("Console.Open"), None),
+    ("alt-insert", TreeNewSource, Some("NewElement"), None),
+    ("delete", TreeDelete, Some("$Delete"), None),
+];
+
+/// A key of the tree, as the actions of the window name it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TreeKey {
+    Previous,
+    Next,
+    First,
+    Last,
+    Expand,
+    Collapse,
+    Open,
+    Console,
+    NewSource,
+    Delete,
+}
+
+/// The row that a key moving the cursor goes to from the row at `index`: the next or the
+/// previous row that is not a notice, or the first or the last one. Other keys stay.
+fn tree_step(rows: &[database_tree::Entry], index: usize, key: TreeKey) -> Option<usize> {
+    let selectable = |row: &database_tree::Entry| row.kind != database_tree::Kind::Notice;
+    match key {
+        TreeKey::Previous => rows[..index].iter().rposition(selectable),
+        TreeKey::Next => (index + 1..rows.len()).find(|&next| selectable(&rows[next])),
+        TreeKey::First => rows.iter().position(selectable),
+        TreeKey::Last => rows.iter().rposition(selectable),
+        _ => None,
+    }
+}
+
+/// The first child of the row at `index`, when the row has one: the next row that is not a
+/// notice, if it is deeper than the row.
+fn tree_child(rows: &[database_tree::Entry], index: usize) -> Option<usize> {
+    let child =
+        (index + 1..rows.len()).find(|&next| rows[next].kind != database_tree::Kind::Notice)?;
+    (rows[child].depth > rows[index].depth).then_some(child)
+}
+
+/// The parent of the row at `index`: the last row above it that is less deep.
+fn tree_parent(rows: &[database_tree::Entry], index: usize) -> Option<usize> {
+    let depth = rows[index].depth;
+    rows[..index].iter().rposition(|row| row.depth < depth)
+}
+
 /// The panel of the window, for scripts and for tests.
 pub struct ActiveDatabase(pub Entity<DatabasePanel>);
 
@@ -709,6 +820,11 @@ pub struct DatabasePanel {
     /// What a source does once it has connected, by its id.
     after_connect: HashMap<SourceId, AfterConnect>,
     selected: Option<SourceId>,
+    /// The row the keys of the tree move, by its path (see `database_tree::paths`). `None`
+    /// until the user moves or clicks; the selected source stands for it then.
+    tree_cursor: Option<Vec<String>>,
+    /// Whether the tree scrolls to the cursor on the next frame.
+    tree_reveal: bool,
     tables: HashMap<SourceId, Vec<Table>>,
     expanded: HashSet<(SourceId, String, String)>,
     errors: HashMap<SourceId, String>,
@@ -862,6 +978,8 @@ impl DatabasePanel {
                 tree_filter: TextField::default(),
                 tree_filter_open: false,
                 selected: None,
+                tree_cursor: None,
+                tree_reveal: false,
                 tables: HashMap::new(),
                 expanded: HashSet::new(),
                 errors: HashMap::new(),
@@ -2023,6 +2141,31 @@ impl DatabasePanel {
         self.passwords
             .get(source)
             .map(|password| password.expose().to_owned())
+    }
+
+    /// The source the window has selected, for the window tests of the tree.
+    #[cfg(test)]
+    pub(crate) fn selected_source_for_test(&self) -> Option<SourceId> {
+        self.selected.clone()
+    }
+
+    /// Selects a cell of the result, as a click on it does, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn select_cell_for_test(&mut self, row: usize, column: usize) {
+        self.selected_cell = Some((row, column));
+    }
+
+    /// The tables a source has read, as the tree lists them, without a connection: the tree
+    /// lists them even when the source does not connect.
+    #[cfg(test)]
+    pub(crate) fn tables_for_test(
+        &mut self,
+        source: SourceId,
+        tables: Vec<Table>,
+        cx: &mut Context<Self>,
+    ) {
+        self.tables.insert(source, tables);
+        cx.notify();
     }
 
     /// The sources and the selected one, without a connection, for the window tests.
@@ -5219,7 +5362,7 @@ impl DatabasePanel {
         cx.notify();
     }
 
-    fn key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.params_ask.is_some() {
             let stroke = &event.keystroke;
             if stroke.key == "escape" {
@@ -5302,7 +5445,13 @@ impl DatabasePanel {
             return;
         }
         if (stroke.modifiers.control || stroke.modifiers.platform) && stroke.key == "c" {
-            self.copy_cell(cx);
+            // A selected cell of the result copies its value. Without one, the panel with the
+            // focus copies the name of the row the tree cursor is on.
+            if self.copy_ready() {
+                self.copy_cell(cx);
+            } else if self.focus.is_focused(window) {
+                self.copy_tree_name(cx);
+            }
             cx.stop_propagation();
         }
     }
@@ -5337,8 +5486,16 @@ impl DatabasePanel {
                     .into_any_element(),
             );
         }
-        for entry in database_tree::entries(&self.tree_input()) {
-            rows.push(self.tree_row_element(entry, theme, cx));
+        let entries = database_tree::entries(&self.tree_input());
+        let paths = database_tree::paths(&entries);
+        let cursor = self.tree_cursor_index(&entries, &paths);
+        for (index, entry) in entries.into_iter().enumerate() {
+            let focused = cursor == Some(index);
+            if focused && std::mem::take(&mut self.tree_reveal) {
+                // A key moved the cursor: the row scrolls into view on this frame.
+                self.tree_scroll.scroll_to_item(rows.len());
+            }
+            rows.push(self.tree_row_element(entry, paths[index].clone(), focused, theme, cx));
         }
         scrollable(
             "database-tree",
@@ -5377,6 +5534,8 @@ impl DatabasePanel {
     fn tree_row_element(
         &self,
         entry: database_tree::Entry,
+        path: Vec<String>,
+        focused: bool,
         theme: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5391,10 +5550,6 @@ impl DatabasePanel {
                 .child(entry.label)
                 .into_any_element();
         }
-        let selected = match &entry.action {
-            database_tree::Action::Source(source) => self.selected.as_ref() == Some(source),
-            _ => false,
-        };
         let row = TreeRow {
             id: entry.id.clone().into(),
             depth: entry.depth,
@@ -5403,7 +5558,7 @@ impl DatabasePanel {
             icon: entry.icon,
             expandable: entry.expandable,
             open: entry.open,
-            selected,
+            selected: focused,
         };
         let placement = match entry.hint_at {
             database_tree::HintAt::AfterLabel => HintPlacement::AfterLabel,
@@ -5445,7 +5600,7 @@ impl DatabasePanel {
         element
             .debug_selector(move || name)
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.tree_click(&click, event.click_count(), window, cx);
+                this.tree_click(&click, path.clone(), event.click_count(), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -5462,10 +5617,15 @@ impl DatabasePanel {
     fn tree_click(
         &mut self,
         action: &database_tree::Action,
+        path: Vec<String>,
         clicks: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The row the user clicked is the cursor, so the keys go on from it, and the tree has
+        // the selection instead of a cell of the result.
+        self.tree_cursor = Some(path);
+        self.selected_cell = None;
         match action {
             database_tree::Action::Source(source) => {
                 self.select(source.clone(), cx);
@@ -5491,6 +5651,144 @@ impl DatabasePanel {
             }
             database_tree::Action::None => {}
         }
+    }
+
+    /// Whether the keys of the tree apply now: the panel has the focus itself, and no field or
+    /// dialog of the window takes the keys. The actions of the window run before the panel
+    /// sees a key, so a key that belongs to another part of the window goes on to it.
+    fn tree_keys_apply(&self, window: &Window) -> bool {
+        self.focus.is_focused(window)
+            && self.params_ask.is_none()
+            && self.export_dialog.is_none()
+            && !self.tree_filter_open
+    }
+
+    /// A key of the tree. Up, Down, Home and End move the cursor over the rows. Right opens a
+    /// folded row, or goes to the first child of an open one; Left folds an open row, or goes
+    /// to the parent. Enter folds a row or opens a table, as the chevron and a double click
+    /// do. Ctrl+Shift+F10 is always taken here, so the run configuration never gets it.
+    fn tree_key(&mut self, key: TreeKey, window: &mut Window, cx: &mut Context<Self>) {
+        if key != TreeKey::Console && !self.tree_keys_apply(window) {
+            cx.propagate();
+            return;
+        }
+        // The tree takes the keyboard, so the cell of the result is no longer the selection.
+        self.selected_cell = None;
+        let rows = database_tree::entries(&self.tree_input());
+        let paths = database_tree::paths(&rows);
+        let current = self.tree_cursor_index(&rows, &paths);
+        match key {
+            TreeKey::Previous | TreeKey::Next | TreeKey::First | TreeKey::Last => {
+                if let Some(index) = current.and_then(|index| tree_step(&rows, index, key)) {
+                    self.move_tree_cursor(index, &rows, &paths, cx);
+                }
+            }
+            TreeKey::Expand => {
+                let Some(index) = current else {
+                    return;
+                };
+                let row = &rows[index];
+                if row.expandable && !row.open {
+                    self.tree_toggle(&row.action, cx);
+                } else if row.expandable
+                    && let Some(child) = tree_child(&rows, index)
+                {
+                    self.move_tree_cursor(child, &rows, &paths, cx);
+                }
+            }
+            TreeKey::Collapse => {
+                let Some(index) = current else {
+                    return;
+                };
+                let row = &rows[index];
+                if row.expandable && row.open {
+                    self.tree_toggle(&row.action, cx);
+                } else if let Some(parent) = tree_parent(&rows, index) {
+                    self.move_tree_cursor(parent, &rows, &paths, cx);
+                }
+            }
+            TreeKey::Open => {
+                let Some(index) = current else {
+                    return;
+                };
+                let row = &rows[index];
+                match &row.action {
+                    database_tree::Action::Table { source, table } => {
+                        self.open_data(source.clone(), table.clone(), window, cx)
+                    }
+                    action if row.expandable => self.tree_toggle(action, cx),
+                    _ => {}
+                }
+            }
+            TreeKey::Console => {
+                // The console of the source of the row, or else of the selected source.
+                let source = current
+                    .and_then(|index| rows[index].action.source().cloned())
+                    .or_else(|| self.selected.clone());
+                if let Some(source) = source {
+                    self.open_console(source, window, cx);
+                }
+            }
+            TreeKey::NewSource => self.open_data_sources(Opening::New, cx),
+            TreeKey::Delete => {
+                // Only a source goes, and it goes as the Remove item of its menu takes it.
+                if let Some(database_tree::Action::Source(source)) =
+                    current.map(|index| &rows[index].action)
+                {
+                    self.remove_source_asked(source.clone(), cx);
+                }
+            }
+        }
+    }
+
+    /// Moves the cursor to a row and has the tree scroll to it. A row of another source selects
+    /// that source, as a click on the row does.
+    fn move_tree_cursor(
+        &mut self,
+        index: usize,
+        rows: &[database_tree::Entry],
+        paths: &[Vec<String>],
+        cx: &mut Context<Self>,
+    ) {
+        self.tree_cursor = Some(paths[index].clone());
+        self.tree_reveal = true;
+        if let Some(source) = rows[index].action.source()
+            && self.selected.as_ref() != Some(source)
+        {
+            let source = source.clone();
+            self.select(source, cx);
+        }
+        cx.notify();
+    }
+
+    /// The index of the row the cursor is on. Without a cursor, or when its row is gone, the row
+    /// of the selected source stands for it, and the first row when no source is selected.
+    fn tree_cursor_index(
+        &self,
+        rows: &[database_tree::Entry],
+        paths: &[Vec<String>],
+    ) -> Option<usize> {
+        if let Some(cursor) = &self.tree_cursor
+            && let Some(index) = paths.iter().position(|path| path == cursor)
+        {
+            return Some(index);
+        }
+        let selected = self.selected.as_ref();
+        rows.iter()
+            .position(|row| {
+                matches!(&row.action, database_tree::Action::Source(source) if Some(source) == selected)
+            })
+            .or_else(|| (!rows.is_empty()).then_some(0))
+    }
+
+    /// Copies the name of the row the cursor is on, as Ctrl+C does with the tree in focus.
+    fn copy_tree_name(&self, cx: &mut Context<Self>) {
+        let rows = database_tree::entries(&self.tree_input());
+        let paths = database_tree::paths(&rows);
+        let Some(index) = self.tree_cursor_index(&rows, &paths) else {
+            return;
+        };
+        cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(rows[index].label.clone()));
     }
 
     /// A press on the chevron of a row: the row folds or opens as a click on a folded node
@@ -7229,6 +7527,36 @@ impl Render for DatabasePanel {
                 cx.listener(|this, _: &MouseUpEvent, _, cx| this.end_tree_drag(cx)),
             )
             .on_action(cx.listener(|this, _: &Stop, _, cx| this.stop(cx)))
+            .on_action(cx.listener(|this, _: &TreePrevious, window, cx| {
+                this.tree_key(TreeKey::Previous, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeNext, window, cx| {
+                this.tree_key(TreeKey::Next, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeFirst, window, cx| {
+                this.tree_key(TreeKey::First, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeLast, window, cx| {
+                this.tree_key(TreeKey::Last, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeExpand, window, cx| {
+                this.tree_key(TreeKey::Expand, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeCollapse, window, cx| {
+                this.tree_key(TreeKey::Collapse, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeOpen, window, cx| {
+                this.tree_key(TreeKey::Open, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeConsole, window, cx| {
+                this.tree_key(TreeKey::Console, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeNewSource, window, cx| {
+                this.tree_key(TreeKey::NewSource, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeDelete, window, cx| {
+                this.tree_key(TreeKey::Delete, window, cx)
+            }))
             // Escape is bound to Dismiss, which the keys of the window do not see: the filter
             // field of the tree closes on it, and any other Dismiss goes on to the window.
             .on_action(cx.listener(|this, _: &workspace::Dismiss, _, cx| {

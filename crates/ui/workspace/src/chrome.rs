@@ -70,9 +70,11 @@ const TOOLBAR_WINDOW_GAP: f32 = SPACE_M;
 /// Stop never moves Run or Debug.
 const TOOLBAR_WINDOW_GAP_IDLE: f32 = TOOLBAR_WINDOW_GAP + ICON_BUTTON + SPACE_XS;
 /// What the right side of the toolbar keeps, apart from the run configuration name:
-/// the run group, the divider, the tools, the idle space before the window buttons and
-/// the three window buttons themselves.
-const TOOLBAR_RIGHT_FIXED: f32 = TOOLBAR_CONFIG_FIXED
+/// the run group (Coverage, Profile, the configuration, Run and Debug), the divider, the
+/// tools, the idle space before the window buttons and the three window buttons themselves.
+const TOOLBAR_RIGHT_FIXED: f32 = ICON_BUTTON * 2.
+    + SPACE_XS * 2.
+    + TOOLBAR_CONFIG_FIXED
     + SPACE_XS * 2.
     + ICON_BUTTON * 2.
     + SPACE_L
@@ -89,6 +91,9 @@ const TOOLBAR_BRANCH_FIXED: f32 = SPACE_S * 2. + ICON + SPACE_XS * 2. + TEXT_SMA
 /// The widest a branch button grows: a longer name is cut with an ellipsis, so that the
 /// widgets of the title bar give way before the window buttons leave the window.
 const TOOLBAR_BRANCH_MAX: f32 = 200.;
+/// The narrowest a long branch or configuration name is cut to: the branch gets there first,
+/// then the menu moves to the overflow row, then the configuration gives way.
+const TOOLBAR_NAME_MIN: f32 = 120.;
 /// The same for the run configuration and for the project name.
 const TOOLBAR_CONFIG_MAX: f32 = 220.;
 const TOOLBAR_PROJECT_MAX: f32 = 220.;
@@ -1183,6 +1188,8 @@ impl Workspace {
             TOOLBAR_PROJECT_MAX,
             theme,
         )
+        // The name of the project says which window this is: the branch gives way instead.
+        .flex_shrink_0()
         .debug_selector(|| "t-project".to_owned())
         .relative()
         .child(self.t_project_anchor.canvas())
@@ -1204,9 +1211,10 @@ impl Workspace {
             .hover(move |style| style.bg(theme.hover))
             .child(self.info().channel_label())
             .on_click(cx.listener(|this, _, window, cx| this.show_about(window, cx)));
+        let (branch_cap, config_cap) = self.title_caps(window, theme, cx);
         let branch = self.branch.clone().map(|branch| {
             let leading = icon("general/vcs", theme).into_any_element();
-            toolbar_dropdown_fitted("t-branch", Some(leading), branch, TOOLBAR_BRANCH_MAX, theme)
+            toolbar_dropdown_fitted("t-branch", Some(leading), branch, branch_cap, theme)
                 .debug_selector(|| "t-branch".to_owned())
                 .relative()
                 .child(self.t_branch_anchor.canvas())
@@ -1312,7 +1320,7 @@ impl Workspace {
             .items_center()
             .min_w_0()
             .flex_shrink(1.)
-            .children(controls.then(|| self.run_widget(theme, cx)))
+            .children(controls.then(|| self.run_widget(config_cap, theme, cx)))
             .children(controls.then(|| {
                 div()
                     .w(px(DIVIDER_WIDTH))
@@ -1411,17 +1419,21 @@ impl Workspace {
     }
 
     /// The configuration list, Run, Debug, and Stop while something runs.
-    fn run_widget(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn run_widget(
+        &self,
+        config_cap: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let state = self.run_state(cx);
-        let configs =
-            toolbar_dropdown_fitted("t-config", None, state.label(), TOOLBAR_CONFIG_MAX, theme)
-                .debug_selector(|| "t-config".to_owned())
-                .relative()
-                .child(self.t_config_anchor.canvas())
-                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                    let anchor = this.t_config_anchor.bounds();
-                    this.show_run_menu(anchor, event.position(), window, cx)
-                }));
+        let configs = toolbar_dropdown_fitted("t-config", None, state.label(), config_cap, theme)
+            .debug_selector(|| "t-config".to_owned())
+            .relative()
+            .child(self.t_config_anchor.canvas())
+            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                let anchor = this.t_config_anchor.bounds();
+                this.show_run_menu(anchor, event.position(), window, cx)
+            }));
         let run_icon = icon_sized("run/run", ICON, theme);
         let run_icon = if state.can_run() {
             run_icon
@@ -2541,6 +2553,50 @@ impl Workspace {
         f32::from(line.width())
     }
 
+    /// The widest the branch and the run configuration buttons may be. When the whole bar
+    /// does not fit the window, the branch gives way first, down to [`TOOLBAR_NAME_MIN`] (or
+    /// its whole name when that is shorter); then the sections of the menu move to the
+    /// overflow row; only when even that is not enough does the configuration shrink, down to
+    /// the same width.
+    fn title_caps(&self, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> (f32, f32) {
+        let font_size = px(UI_SIZE);
+        let width = |text: &str| Self::text_width(window, text, font_size, theme.text);
+        let branch = self.branch.as_ref().map_or(0., |branch| {
+            (width(branch) + TOOLBAR_BRANCH_FIXED).min(TOOLBAR_BRANCH_MAX)
+        });
+        let state = self.run_state(cx);
+        let config = (width(&state.label()) + TOOLBAR_CONFIG_FIXED).min(TOOLBAR_CONFIG_MAX);
+        let sections = self.main_menu(cx);
+        let menus = sections
+            .iter()
+            .map(|section| width(&section.label) + MENU_ITEM_PADDING)
+            .sum::<f32>()
+            + MENU_ITEM_GAP * sections.len().saturating_sub(1) as f32;
+        let project = (width(&self.name) + TOOLBAR_PROJECT_FIXED).min(TOOLBAR_PROJECT_MAX);
+        let channel = width(self.info().channel_label()) + TOOLBAR_CHANNEL_FIXED;
+        let others = TOOLBAR_RIGHT_FIXED - TOOLBAR_CONFIG_FIXED
+            + project
+            + channel
+            + TOOLBAR_LEFT_FIXED
+            + TOOLBAR_SLACK;
+        let viewport = f32::from(window.viewport_size().width);
+        let branch_floor = branch.min(TOOLBAR_NAME_MIN);
+        let deficit = others + menus + branch + config - viewport;
+        let branch_cap = if deficit <= 0. {
+            TOOLBAR_BRANCH_MAX
+        } else {
+            (branch - deficit).max(branch_floor)
+        };
+        // With every section of the menu in the overflow row and the branch at its floor.
+        let deficit = others + MENU_OVERFLOW_WIDTH + branch_floor + config - viewport;
+        let config_cap = if deficit <= 0. {
+            TOOLBAR_CONFIG_MAX
+        } else {
+            (config - deficit).max(config.min(TOOLBAR_NAME_MIN))
+        };
+        (branch_cap, config_cap)
+    }
+
     /// How many sections fit next to the project, the branch and the run widget. The
     /// sections that do not fit move to the overflow row at the end of the bar.
     fn menu_bar_visible_count(
@@ -2570,7 +2626,7 @@ impl Workspace {
             + TOOLBAR_CHANNEL_FIXED;
         let branch = self.branch.as_ref().map_or(0., |branch| {
             (Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED)
-                .min(TOOLBAR_BRANCH_MAX)
+                .min(self.title_caps(window, theme, cx).0)
         });
         let available = f32::from(window.viewport_size().width)
             - right
