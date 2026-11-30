@@ -1482,9 +1482,8 @@ impl Workspace {
     }
 
     /// The entries of the configuration menu: the configurations of the project and the
-    /// build command under them. A pick selects the configuration; with `run_on_pick`
-    /// (Alt+Shift+F10) it also runs it, while the dropdown of the button only selects.
-    fn run_menu_entries(&self, run_on_pick: bool, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+    /// build command under them. A pick selects the configuration.
+    fn run_menu_entries(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let state = self.run_state(cx);
         let weak = cx.weak_entity();
         let mut entries: Vec<MenuEntry> = if state.configs.is_empty() {
@@ -1498,18 +1497,14 @@ impl Workspace {
                 .enumerate()
                 .map(|(index, name)| {
                     let weak = weak.clone();
+                    let icon = state.icons.get(index).copied().unwrap_or("run/run");
                     // A temporary configuration reads like a stored one, as in IDEA: only its
                     // faded icon and the Save row below tell them apart.
                     let entry = MenuEntry::new(name.clone(), move |window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.select_run(index, window, cx);
-                            if run_on_pick {
-                                this.run_selected(window, cx);
-                            }
-                        })
-                        .ok();
+                        weak.update(cx, |this, cx| this.select_run(index, window, cx))
+                            .ok();
                     })
-                    .icon("run/run")
+                    .icon(icon)
                     .colored_icon();
                     match state.is_temporary(index) {
                         true => entry.faded_icon(),
@@ -1554,30 +1549,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.run_menu_entries(false, cx);
+        let entries = self.run_menu_entries(cx);
         match anchor {
             Some(anchor) => self.show_menu_under(anchor, entries, window, cx),
             None => self.show_menu(position, entries, cx),
         }
-    }
-
-    /// Alt+Shift+F10: the menu of the configuration button, under it, with its first row
-    /// highlighted so the arrows and Enter work at once. False when the button is not on
-    /// screen, and the caller opens the palette instead.
-    pub(crate) fn show_run_menu_under_button(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(anchor) = self.t_config_anchor.bounds() else {
-            return false;
-        };
-        let entries = self.run_menu_entries(true, cx);
-        self.show_menu_under(anchor, entries, window, cx);
-        if let Some(Overlay::Menu { entries, state, .. }) = &mut self.overlay {
-            state.move_down(entries);
-        }
-        true
     }
 
     fn show_tab_menu(
@@ -4486,7 +4462,8 @@ impl Render for StatusBarView {
             .gap(px(SPACE_XS))
             .flex_1()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            .debug_selector(|| "st-path".to_owned());
         let crumbs = match &active {
             Some((file, title, icon)) => path_crumbs(&root, &state_dir, &name, file, title, icon),
             // A window without a file names the project alone.
@@ -4496,6 +4473,9 @@ impl Render for StatusBarView {
                 icon: Some("nodes/module"),
             }],
         };
+        // The crumbs of the path, then the declarations at the caret. Only the last crumb shrinks:
+        // a narrow path cuts its end with an ellipsis, and the crumbs before it keep their width.
+        let mut parts = Vec::new();
         for (index, item) in crumbs.into_iter().enumerate() {
             let mut element = crumb(index, item.icon, item.label, &theme);
             if let Some(folder) = item.folder {
@@ -4511,7 +4491,7 @@ impl Render for StatusBarView {
                     },
                 ));
             }
-            path = path.child(crumb_separator(&theme)).child(element);
+            parts.push(element);
         }
         // The declarations around the caret close the path, each with the icon of its kind.
         // A click puts the caret on the declaration.
@@ -4528,6 +4508,15 @@ impl Render for StatusBarView {
                         })
                         .ok();
                 });
+            parts.push(element);
+        }
+        let last = parts.len().saturating_sub(1);
+        for (index, element) in parts.into_iter().enumerate() {
+            let element = if index == last {
+                element.flex_shrink(1.).min_w_0()
+            } else {
+                element
+            };
             path = path.child(crumb_separator(&theme)).child(element);
         }
         let zoom = zoom_notice.map(|text| {

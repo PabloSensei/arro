@@ -99,11 +99,13 @@ fn the_dialogs_keep_the_padding_and_one_button_height(cx: &mut TestAppContext) {
     assert_eq!(run.size.height, px(CONTROL_HEIGHT));
 }
 
-/// Alt+Shift+F10 opens the configuration menu in the place a click on `t-config` opens it,
-/// highlights the first row, and Enter runs that configuration.
+/// A click on `t-config` opens the configuration menu under the button. Alt+Shift+F10
+/// opens the configuration window instead, and Enter runs the first configuration there.
 #[cfg(windows)]
 #[ui_kit::gpui::test]
-fn alt_shift_f10_opens_the_configuration_menu_under_its_button(cx: &mut TestAppContext) {
+fn alt_shift_f10_opens_the_configuration_window_and_the_button_opens_its_menu(
+    cx: &mut TestAppContext,
+) {
     let root = sample_project("spacing-choose-run");
     let mut setup = run_setup(&root);
     setup.providers = vec![Arc::new(EchoRun)];
@@ -125,15 +127,14 @@ fn alt_shift_f10_opens_the_configuration_menu_under_its_button(cx: &mut TestAppC
 
     press(cx, window, "alt-shift-f10");
     draw(cx, window);
-    let opened = menu_position(cx, window);
-    assert_eq!(
-        opened, clicked,
-        "Alt+Shift+F10 opens the menu in the same place"
+    assert!(
+        shown_window(cx, window, "palette"),
+        "Alt+Shift+F10 opens the configuration window, as Alt+Shift+F9 does"
     );
-    let highlight = window
-        .read_with(cx, |workspace, _| workspace.menu_highlight())
-        .unwrap();
-    assert_eq!(highlight, Some(vec![0]), "the first row is highlighted");
+    assert!(
+        menu_position(cx, window).is_none(),
+        "the key no longer opens the menu of the button"
+    );
 
     press(cx, window, "enter");
     wait_for(cx, "the configuration to run", |cx| {
@@ -142,6 +143,16 @@ fn alt_shift_f10_opens_the_configuration_menu_under_its_button(cx: &mut TestAppC
             .iter()
             .any(|line| line.contains("hello from run"))
     });
+}
+
+/// Whether the element with this selector is on screen.
+fn shown_window(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    selector: &'static str,
+) -> bool {
+    let mut visual = ui_kit::gpui::VisualTestContext::from_window(window.into(), cx);
+    visual.debug_bounds(selector).is_some()
 }
 
 fn menu_position(

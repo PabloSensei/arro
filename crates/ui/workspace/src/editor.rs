@@ -1,8 +1,10 @@
 //! The boundary with the editor: `workspace` shows tabs, it does not know what
 //! is inside them. The application decides which view opens a file.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use ui_kit::*;
@@ -172,20 +174,112 @@ pub struct FileIcons {
     pub fallback: &'static str,
 }
 
+/// The icon the application reads from the text of a file of one extension, such as the
+/// kind of the type the file declares.
+pub type ContentIconOf = fn(&Path, &str) -> &'static str;
+
+/// The icons the application reads from the text of the files of one extension, by path.
+/// The background index fills it when a file appears or changes; the window reads it while
+/// it draws, so a frame never reads the disk for it. Until a file is read its icon is the
+/// one of its name or extension.
+#[derive(Clone)]
+pub struct ContentIcons {
+    extension: &'static str,
+    icon_of: ContentIconOf,
+    icons: Arc<RwLock<HashMap<PathBuf, &'static str>>>,
+}
+
+impl ContentIcons {
+    /// The icons of the files of `extension`, without the dot, read by `icon_of`.
+    pub fn new(extension: &'static str, icon_of: ContentIconOf) -> Self {
+        Self {
+            extension,
+            icon_of,
+            icons: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Whether the icons are read for this file: its extension is the one of the set.
+    pub fn is_for(&self, path: &Path) -> bool {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(self.extension))
+    }
+
+    /// Reads the icon of one file from `text` and keeps it under the path the index gave
+    /// and under its path inside `root`, which the windows that name a file from the
+    /// project root show.
+    pub fn set(&self, root: &Path, path: &Path, text: &str) {
+        if !self.is_for(path) {
+            return;
+        }
+        let icon = (self.icon_of)(path, text);
+        let Ok(mut icons) = self.icons.write() else {
+            return;
+        };
+        icons.insert(path.to_path_buf(), icon);
+        if let Ok(inside) = path.strip_prefix(root) {
+            icons.insert(inside.to_path_buf(), icon);
+        }
+    }
+
+    /// Forgets the icon of a file that left the project.
+    pub fn remove(&self, root: &Path, path: &Path) {
+        let Ok(mut icons) = self.icons.write() else {
+            return;
+        };
+        icons.remove(path);
+        if let Ok(inside) = path.strip_prefix(root) {
+            icons.remove(inside);
+        }
+    }
+
+    /// The icon read from the text of the file, `None` while the index has not read it.
+    pub fn icon(&self, path: &Path) -> Option<&'static str> {
+        if !self.is_for(path) {
+            return None;
+        }
+        let icons = self.icons.read().ok()?;
+        icons.get(path).copied()
+    }
+}
+
+/// The icons the application reads from the text of the files of the running process.
+static CONTENT_ICONS: RwLock<Option<ContentIcons>> = RwLock::new(None);
+
+/// Gives the process the icons the application reads from the text of files. A process
+/// shows one set of file icons, as it shows one theme, so the last call is in force.
+pub fn set_content_icons(icons: ContentIcons) {
+    if let Ok(mut current) = CONTENT_ICONS.write() {
+        *current = Some(icons);
+    }
+}
+
+/// The icons the application reads from the text of files, when it has given any.
+pub fn content_icons() -> Option<ContentIcons> {
+    CONTENT_ICONS.read().ok().and_then(|icons| icons.clone())
+}
+
 impl FileIcons {
     /// The icon of a file. A whole file name wins over the extension, so a build script
-    /// written in the Kotlin DSL is not taken for a Kotlin file.
+    /// written in the Kotlin DSL is not taken for a Kotlin file. A file whose kind the
+    /// application reads from its text takes the icon of that kind; until the file is
+    /// read, or for a file it says nothing about, the extension decides.
     pub fn icon_for(&self, path: &Path) -> &'static str {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if let Some((_, icon)) = self
+            .by_name
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
+        {
+            return icon;
+        }
+        if let Some(icon) = content_icons().and_then(|icons| icons.icon(path)) {
+            return icon;
+        }
         let extension = path.extension().unwrap_or_default().to_string_lossy();
         self.by_name
             .iter()
-            .find(|(key, _)| key.eq_ignore_ascii_case(&name))
-            .or_else(|| {
-                self.by_name
-                    .iter()
-                    .find(|(key, _)| key.eq_ignore_ascii_case(&extension))
-            })
+            .find(|(key, _)| key.eq_ignore_ascii_case(&extension))
             .map_or(self.fallback, |entry| entry.1)
     }
 
@@ -296,7 +390,7 @@ const LANGUAGE_ICONS: &[(&str, &str)] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::FileIcons;
+    use super::{ContentIcons, FileIcons};
     use std::path::Path;
 
     #[test]
@@ -319,5 +413,43 @@ mod tests {
         assert_eq!(icons.icon_for(Path::new("a/build.spec.kts")), "script");
         assert_eq!(icons.icon_for(Path::new("a/other.kts")), "kotlin");
         assert_eq!(icons.icon_for(Path::new("a/.editorconfig")), "text");
+    }
+
+    /// The icon read from the text answers under the path of the index and under the path
+    /// inside the project root that the windows of the tree and of Git name.
+    #[test]
+    fn content_icons_answer_by_path_and_by_path_inside_the_root() {
+        let content = ContentIcons::new("src", |_, text| {
+            if text.contains("enum") {
+                "nodes/enum"
+            } else {
+                "nodes/class"
+            }
+        });
+        let root = Path::new("proj");
+        let file = Path::new("proj/a/B.src");
+        assert!(content.is_for(file));
+        assert!(!content.is_for(Path::new("proj/a/B.txt")));
+        assert_eq!(content.icon(file), None, "an unread file has no icon yet");
+
+        content.set(root, file, "enum Kind");
+        assert_eq!(content.icon(file), Some("nodes/enum"));
+        assert_eq!(
+            content.icon(Path::new("a/B.src")),
+            Some("nodes/enum"),
+            "the path inside the root answers too"
+        );
+        assert_eq!(
+            content.icon(Path::new("other/B.src")),
+            None,
+            "another file of the same name keeps no icon"
+        );
+
+        content.set(root, file, "class Other");
+        assert_eq!(content.icon(file), Some("nodes/class"));
+
+        content.remove(root, file);
+        assert_eq!(content.icon(file), None);
+        assert_eq!(content.icon(Path::new("a/B.src")), None);
     }
 }

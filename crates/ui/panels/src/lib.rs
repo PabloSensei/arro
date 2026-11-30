@@ -2090,6 +2090,12 @@ fn watch_project(
                         break;
                     }
                 }
+                IndexEvent::Icons => {
+                    let applied = this.update(cx, icons_changed);
+                    if applied.is_err() {
+                        break;
+                    }
+                }
                 IndexEvent::Watched(changes) => {
                     let applied = this.update(cx, |workspace, cx| {
                         watched_changed(workspace, &changes, cx);
@@ -2144,6 +2150,17 @@ fn watched_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context
     }
     let panel = cx.global::<script::ActiveRunPanel>().0.clone();
     panel.update(cx, |panel, cx| panel.store_changed(cx));
+}
+
+/// The kind of the files the application reads from their text is new, after the scan or
+/// after a save: the tabs take the icons of their types again, and the project tree draws
+/// its rows again.
+fn icons_changed(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    workspace.refresh_tab_icons(cx);
+    if let Some(panel) = cx.try_global::<project::ActiveProjectPanel>() {
+        let panel = panel.0.clone();
+        panel.update(cx, |_, cx| cx.notify());
+    }
 }
 
 fn disk_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context<Workspace>) {
@@ -2731,3 +2748,21 @@ mod window_tests_search_empty;
 
 #[cfg(test)]
 mod window_tests_t0528;
+
+#[cfg(test)]
+mod window_tests_t0531;
+
+#[cfg(test)]
+mod window_tests_t0533;
+
+#[cfg(test)]
+mod window_tests_completion_doc_place;
+
+#[cfg(test)]
+mod window_tests_file_kind_icons;
+
+#[cfg(test)]
+mod window_tests_t0534;
+
+#[cfg(test)]
+mod window_tests_t0535;

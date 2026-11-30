@@ -1,12 +1,14 @@
 //! Grammar and queries of the language.
 
 mod config_keys;
+mod declaration_spans;
 mod declarations;
 mod diagram;
 mod edit;
 mod endpoints;
 mod expressions;
 mod extract_name;
+mod file_kind;
 mod implicit;
 mod inline;
 mod spelling;
@@ -18,6 +20,7 @@ mod structural;
 use std::sync::OnceLock;
 
 pub use config_keys::{ConfigKey, config_key_at};
+pub use declaration_spans::declaration_spans;
 pub use diagram::{
     DiagramField, DiagramFile, DiagramMethod, DiagramType, DiagramTypeKind, DiagramTypeRef,
     DiagramVisibility, diagram_file,
@@ -31,6 +34,7 @@ pub use edit::{
 pub use endpoints::endpoints;
 pub use expressions::{ExpressionShape, LiteralKind, expression_shape, expressions_at};
 pub use extract_name::suggest_name;
+pub use file_kind::{FileKind, file_kind};
 pub use implicit::implicit_use_spans;
 pub use inline::identifiers_around;
 pub use lang_api::StructuralTemplate as ReadyTemplate;

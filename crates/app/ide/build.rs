@@ -16,22 +16,25 @@ fn git(args: &[&str]) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Runs this script again when the file changes. Only a file that exists is named:
+/// cargo takes a missing one for changed and builds the binary again on every call. A
+/// fresh clone has no packed refs.
+fn watch(path: PathBuf) {
+    if path.exists() {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+}
+
 /// Runs this script again when the commit changes.
 fn watch_head() {
     if let Some(dir) = git(&["rev-parse", "--absolute-git-dir"]) {
-        println!(
-            "cargo:rerun-if-changed={}",
-            PathBuf::from(dir).join("HEAD").display()
-        );
+        watch(PathBuf::from(dir).join("HEAD"));
     }
     if let Some(common) = git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]) {
         let common = PathBuf::from(common);
-        println!(
-            "cargo:rerun-if-changed={}",
-            common.join("packed-refs").display()
-        );
+        watch(common.join("packed-refs"));
         if let Some(branch) = git(&["symbolic-ref", "-q", "HEAD"]) {
-            println!("cargo:rerun-if-changed={}", common.join(branch).display());
+            watch(common.join(branch));
         }
     }
 }

@@ -212,6 +212,7 @@ fn open_window(
         excludes: Vec::new(),
         symbols_for,
         extra_sources: Vec::new(),
+        content_icons: None,
     };
     cx.add_window(move |window, cx| {
         let mut workspace =

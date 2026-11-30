@@ -368,7 +368,7 @@ fn read_method(node: Node<'_>, text: &str, out: &mut Vec<DiagramMethod>) {
 pub(crate) struct Modifiers {
     pub(crate) visibility: DiagramVisibility,
     static_member: bool,
-    abstract_type: bool,
+    pub(crate) abstract_type: bool,
 }
 
 pub(crate) fn modifiers_of(node: Node<'_>, text: &str) -> Modifiers {

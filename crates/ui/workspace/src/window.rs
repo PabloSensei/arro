@@ -27,6 +27,7 @@ use crate::chrome::{
 };
 use crate::editor::{
     BundleLayout, CloseGuard, EditorFactory, EditorStatus, EditorTab, FileIcons, PreviewLayout,
+    content_icons,
 };
 use crate::external::{OpenRequests, OpenTarget, Request, open_target};
 use crate::launch::{AppInfo, Launch};
@@ -2206,9 +2207,6 @@ impl Workspace {
 
     /// Alt+Shift+F10 and Alt+Shift+F9: the list of run configurations.
     pub fn choose_config(&mut self, debug: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if !debug && self.show_run_menu_under_button(window, cx) {
-            return;
-        }
         if let Some(choose) = self.config_choose.clone() {
             choose(debug, self, window, cx);
         }
@@ -4829,6 +4827,33 @@ impl Workspace {
             .flat_map(|pane| pane.tabs.iter())
             .find(|tab| tab.path == path)
             .map(|tab| tab.icon)
+    }
+
+    /// Reads the icon of the tabs whose kind the application reads from the text of the
+    /// file again: the index learns the type after the tab opens, or the file declares
+    /// another type after a save. A tab with an icon of its own, such as a diagram, keeps
+    /// it.
+    pub fn refresh_tab_icons(&mut self, cx: &mut Context<Self>) {
+        let Some(content) = content_icons() else {
+            return;
+        };
+        let icons = self.icons.clone();
+        let mut changed = false;
+        for pane in &mut self.panes {
+            for tab in &mut pane.tabs {
+                if !content.is_for(&tab.path) {
+                    continue;
+                }
+                let icon = icons.icon_for(&tab.path);
+                if tab.icon != icon {
+                    tab.icon = icon;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            cx.notify();
+        }
     }
 
     /// Titles of open tabs pane by pane, for scripts and tests.

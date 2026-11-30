@@ -156,6 +156,7 @@ pub(crate) fn build_window(
         excludes: window_language::search_excludes(&root),
         symbols_for: window_language::symbols_for,
         extra_sources: Vec::new(),
+        content_icons: None,
     };
     cx.add_window(move |window, cx| {
         let mut workspace =

@@ -479,6 +479,12 @@ pub trait LanguageSupport: Send + Sync {
         None
     }
 
+    /// The declarations of a source file with the line each one starts on, so that a
+    /// label above a declaration stands over its annotations, as IDEA draws it.
+    fn declaration_spans(&self) -> Option<&dyn crate::DeclarationSpanProvider> {
+        None
+    }
+
     /// The dependency-injection model of the project, read natively in the background.
     /// The answer stream sends the model again after every change of the sources.
     fn beans(&self) -> Option<&dyn crate::BeanProvider> {

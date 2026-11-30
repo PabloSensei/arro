@@ -19,6 +19,8 @@ mod delete;
 #[cfg(test)]
 mod edit_tests;
 mod element;
+#[cfg(test)]
+mod enter_blank_tests;
 mod find_history;
 mod generate;
 mod hierarchy;

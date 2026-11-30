@@ -288,6 +288,7 @@ fn search_setup() -> SearchSetup {
         excludes: Vec::new(),
         symbols_for,
         extra_sources: Vec::new(),
+        content_icons: None,
     }
 }
 

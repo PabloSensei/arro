@@ -3610,6 +3610,13 @@ impl ProjectPanel {
         }
     }
 
+    /// The icon of the row of `path`, for a test that checks the icon of a file type.
+    #[cfg(test)]
+    pub fn row_icon_of(&self, path: &Path) -> Option<&'static str> {
+        let index = self.tree.rows().iter().position(|row| row.path == path)?;
+        Some(self.row_icon(index))
+    }
+
     /// The title of the window and its toolbar, as the Project window of IDEA shows them:
     /// New, Select Opened File, Expand All, Collapse All and the view options. Hide comes
     /// from the shared panel tools, which show it under the pointer like every tool window.

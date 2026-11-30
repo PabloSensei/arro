@@ -257,6 +257,9 @@ pub struct DiffView {
     /// The draft of a commit this diff belongs to: every hunk of the working tree has a
     /// tick that decides whether it goes into the commit.
     commit: Option<Entity<CommitDraft>>,
+    /// The window scrolls to its first difference once its first frame has laid out the
+    /// panes: before that they have no height, and a scroll set then is not clamped to the end.
+    reveal_pending: bool,
 }
 
 /// What the diff is taken from: the working tree, one commit, or the clipboard.
@@ -1400,6 +1403,7 @@ impl DiffView {
                 subscriptions: Vec::new(),
                 _workspace: None,
                 commit,
+                reveal_pending: true,
             });
             view.update(cx, |view, cx| {
                 view.attach(cx);
@@ -2322,6 +2326,22 @@ impl DiffView {
         self.move_file(-1, true, cx);
     }
 
+    /// When the window opens: the caret of the focused pane goes to the first line of the
+    /// selected hunk, and both panes scroll to it. The caret is placed first, because a caret
+    /// move asks the pane for a reveal that the scroll then cancels.
+    fn reveal_selected(&mut self, cx: &mut Context<Self>) {
+        if self.side_by_side
+            && let Some(hunk) = self.changes.hunks.get(self.selected)
+        {
+            let (editor, line) = match self.pane {
+                Pane::Left => (&self.left, hunk.before.start),
+                Pane::Right => (&self.right, hunk.after.start),
+            };
+            editor.update(cx, |editor, cx| editor.restore_caret(line as usize, 0, cx));
+        }
+        self.scroll_to_selected(cx);
+    }
+
     /// Scrolls both panes so that the selected hunk comes into sight, with two lines of
     /// the hunk above the top of the pane.
     fn scroll_to_selected(&mut self, cx: &mut Context<Self>) {
@@ -2336,6 +2356,20 @@ impl DiffView {
         else {
             return;
         };
+        // The panes fold regions and show label rows, so the row of the hunk on screen comes
+        // from the pane itself; the row of the aligned list is only the fallback.
+        let row = self
+            .changes
+            .hunks
+            .get(self.selected)
+            .and_then(|hunk| {
+                let (editor, line) = match self.pane {
+                    Pane::Left => (&self.left, hunk.before.start),
+                    Pane::Right => (&self.right, hunk.after.start),
+                };
+                editor.read(cx).display_row_of_line(line as usize)
+            })
+            .unwrap_or(row);
         let line_height = self.right.read(cx).line_height().max(1.);
         let top = (row as f32 * line_height - line_height * 2.).max(0.);
         self.syncing = true;
@@ -4005,6 +4039,14 @@ pub(crate) fn hunk_lines(base: &str, current: &str, hunk: &Hunk, theme: &Theme) 
 
 impl Render for DiffView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.reveal_pending) {
+            // The callback runs before the next frame is drawn, after this frame has laid out
+            // the panes, so the scroll to the difference is clamped to their height.
+            let weak = cx.entity().downgrade();
+            window.on_next_frame(move |_, cx| {
+                weak.update(cx, |view, cx| view.reveal_selected(cx)).ok();
+            });
+        }
         let theme = *cx.global::<Theme>();
         let viewport = window.viewport_size();
         let width = px(WIDTH).min(viewport.width - px(40.));

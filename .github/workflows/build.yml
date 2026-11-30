@@ -20,17 +20,25 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Each system runs in five jobs side by side: Clippy, the tests of every crate but
+  # panels, and the tests of panels in three parts. The tests of panels take most of the
+  # time, and every part runs a third of them, balanced by weight: a window test counts
+  # five times a plain one.
   build:
-    name: ${{ matrix.name }}
+    name: ${{ matrix.system }} ${{ matrix.part }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
+        system: [Linux, macOS]
+        part: [clippy, tests, panels-1, panels-2, panels-3]
         include:
-          - name: Linux
+          - system: Linux
             os: ubuntu-latest
-          - name: macOS
+          - system: macOS
             os: macos-latest
+    env:
+      PANELS_PARTS: 3
     steps:
       - uses: actions/checkout@v4
 
@@ -61,21 +69,58 @@ jobs:
         run: rustup show active-toolchain && cargo --version
 
       # The dependencies and GPUI come from the cache of the last run of this system;
-      # only the crates of the workspace compile again. Saved from main only.
+      # only the crates of the workspace compile again. Saved from main only. Clippy
+      # builds other artefacts than the tests, so it keeps a cache of its own.
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: ${{ matrix.system }}-${{ matrix.part == 'clippy' && 'clippy' || 'tests' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && (matrix.part == 'clippy' || matrix.part == 'tests') }}
 
       - name: Format
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'clippy'
         run: cargo fmt --all -- --check
 
       - name: Clippy
+        if: matrix.part == 'clippy'
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace --no-fail-fast
+        if: matrix.part == 'tests'
+        run: |
+          cargo test --workspace --exclude panels --no-fail-fast
+          cargo test -p panels --doc
+
+      # The part takes the tests of panels whose place in the list, sorted by weight,
+      # falls to it, and runs them by their exact names.
+      - name: Tests of panels
+        if: startsWith(matrix.part, 'panels-')
+        env:
+          PART: ${{ matrix.part }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p panels --lib --no-run
+          cargo test -p panels --lib -- --list --format terse 2>/dev/null \
+            | sed -n 's/: test$//p' > "$RUNNER_TEMP/panels-tests.txt"
+          python3 - "$RUNNER_TEMP/panels-tests.txt" "${PART#panels-}" "$PANELS_PARTS" \
+            > "$RUNNER_TEMP/panels-part.txt" <<'EOF'
+          import sys
+          names = [line.strip() for line in open(sys.argv[1]) if line.strip()]
+          part, parts = int(sys.argv[2]) - 1, int(sys.argv[3])
+          weight = lambda name: 5 if name.startswith("window_tests") else 1
+          loads = [0] * parts
+          mine = []
+          for name in sorted(names, key=lambda name: (-weight(name), name)):
+              lightest = loads.index(min(loads))
+              loads[lightest] += weight(name)
+              if lightest == part:
+                  mine.append(name)
+          print("\n".join(mine))
+          print(f"part {part + 1}/{parts}: {len(mine)} of {len(names)} tests", file=sys.stderr)
+          EOF
+          # An empty part would run every test: --exact with no names filters nothing.
+          [ -s "$RUNNER_TEMP/panels-part.txt" ] || { echo "the part has no tests"; exit 1; }
+          xargs cargo test -p panels --lib --no-fail-fast -- --exact < "$RUNNER_TEMP/panels-part.txt"
 
   # A real language server and a real debug adapter that are neither the ones the
   # product ships nor for its language: the neutral clients must not hide a dependency

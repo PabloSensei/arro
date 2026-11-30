@@ -3,8 +3,9 @@
 //! window only shows what the last answer holds, and the badges of every open source
 //! follow that answer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use editor_view::{EditorView, PlaceMark, PlaceTarget, Semantic, Spot};
@@ -21,6 +22,8 @@ use workspace::{BEANS_TOOL, Workspace};
 use crate::navigation;
 
 const GROUP: &str = "bottom-panel";
+/// The margin on both sides of a row, as the project tree has it.
+const ROW_MARGIN: f32 = SPACE_L;
 const FILTER_CONTEXT: &str = "BeansPanel";
 /// The hint of a badge that opens the points a bean is injected into.
 const BEAN_HINT: &str = "Navigate to usages of the bean";
@@ -98,6 +101,17 @@ pub struct BeanRow {
     pub depth: usize,
     /// The place of the bean in [`BeansPanel::beans`] for a bean row.
     pub bean: Option<usize>,
+    /// The group a module or a stereotype row opens and folds; a bean row has none.
+    pub group: Option<GroupKey>,
+    /// Whether a group row shows the rows below it.
+    pub open: bool,
+}
+
+/// A group of the tree that its arrow opens and folds: a module, or a stereotype of a module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GroupKey {
+    Module(String),
+    Stereotype(String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +129,8 @@ pub struct BeansPanel {
     model: Arc<BeanModel>,
     query: TextField,
     selected: Option<usize>,
+    /// The groups the user folded.
+    folded: HashSet<GroupKey>,
     rows: Vec<BeanRow>,
     beans: Vec<Bean>,
     scroll: UniformListScrollHandle,
@@ -142,6 +158,7 @@ impl BeansPanel {
                 model,
                 query: TextField::default(),
                 selected: None,
+                folded: HashSet::new(),
                 rows: Vec::new(),
                 beans: Vec::new(),
                 scroll: UniformListScrollHandle::new(),
@@ -214,36 +231,52 @@ impl BeansPanel {
                 .or_default()
                 .push(bean.clone());
         }
+        let filtering = !self.query.text.trim().is_empty();
         self.beans.clear();
         self.rows.clear();
         for (module, stereotypes) in modules {
+            let module_key = GroupKey::Module(module.clone());
+            let module_open = filtering || !self.folded.contains(&module_key);
             self.rows.push(BeanRow {
                 kind: BeanRowKind::Module,
-                label: module,
+                label: module.clone(),
                 hint: String::new(),
                 depth: 0,
                 bean: None,
+                group: Some(module_key),
+                open: module_open,
             });
             for (stereotype, beans) in stereotypes {
-                self.rows.push(BeanRow {
-                    kind: BeanRowKind::Stereotype,
-                    label: stereotype,
-                    hint: String::new(),
-                    depth: 1,
-                    bean: None,
-                });
+                let stereotype_key = GroupKey::Stereotype(module.clone(), stereotype.clone());
+                let stereotype_open = filtering || !self.folded.contains(&stereotype_key);
+                if module_open {
+                    self.rows.push(BeanRow {
+                        kind: BeanRowKind::Stereotype,
+                        label: stereotype,
+                        hint: String::new(),
+                        depth: 1,
+                        bean: None,
+                        group: Some(stereotype_key),
+                        open: stereotype_open,
+                    });
+                }
                 for bean in beans {
                     self.beans.push(bean);
-                    self.rows.push(BeanRow {
-                        kind: BeanRowKind::Bean,
-                        label: self.beans.last().map_or("", |bean| &bean.name).to_owned(),
-                        hint: self
-                            .beans
-                            .last()
-                            .map_or_else(String::new, |bean| bean.type_name.clone()),
-                        depth: 2,
-                        bean: Some(self.beans.len() - 1),
-                    });
+                    // The beans of a folded group stay in the list, which the header counts.
+                    if module_open && stereotype_open {
+                        self.rows.push(BeanRow {
+                            kind: BeanRowKind::Bean,
+                            label: self.beans.last().map_or("", |bean| &bean.name).to_owned(),
+                            hint: self
+                                .beans
+                                .last()
+                                .map_or_else(String::new, |bean| bean.type_name.clone()),
+                            depth: 2,
+                            bean: Some(self.beans.len() - 1),
+                            group: None,
+                            open: false,
+                        });
+                    }
                 }
             }
         }
@@ -256,6 +289,23 @@ impl BeansPanel {
     fn bean_at(&self, row: usize) -> Option<&Bean> {
         let index = self.rows.get(row)?.bean?;
         self.beans.get(index)
+    }
+
+    /// Opens a group that is folded, or folds one that is open. The selected bean stays selected
+    /// while its row is on the screen.
+    fn toggle_group(&mut self, key: GroupKey, cx: &mut Context<Self>) {
+        // A filter opens every group, so an arrow has nothing to fold while the filter is on.
+        if !self.query.text.trim().is_empty() {
+            return;
+        }
+        let selected = self.selected.and_then(|row| self.rows.get(row)?.bean);
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        self.rebuild(cx);
+        self.selected =
+            selected.and_then(|bean| self.rows.iter().position(|row| row.bean == Some(bean)));
+        cx.notify();
     }
 
     /// A click or Enter on a bean row opens its declaration.
@@ -340,11 +390,8 @@ impl BeansPanel {
         row: &BeanRow,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let label = row.label.clone();
-        let hint = row.hint.clone();
+    ) -> Div {
         let kind = row.kind;
-        let depth = row.depth;
         let selected = self.selected == Some(index) && kind == BeanRowKind::Bean;
         let icon_name = match kind {
             BeanRowKind::Module => "nodes/module",
@@ -355,45 +402,40 @@ impl BeansPanel {
             BeanRowKind::Bean => theme.text,
             _ => theme.text_secondary,
         };
-        div()
-            .id(("beans-row", index))
+        let tree = TreeRow {
+            id: format!("beans-row-{index}").into(),
+            depth: row.depth,
+            label: row.label.clone().into(),
+            hint: (!row.hint.is_empty()).then(|| row.hint.clone().into()),
+            icon: icon_name,
+            expandable: row.group.is_some(),
+            open: row.open,
+            selected,
+        };
+        // A group opens and folds by its arrow, and by a click on its row.
+        let group = row.group.clone();
+        let chevron = group.clone().map(|key| {
+            let on_chevron: ChevronClick =
+                Rc::new(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.toggle_group(key.clone(), cx)
+                }));
+            on_chevron
+        });
+        let element = tree_row_placed(tree, HintPlacement::End, chevron, theme)
             .debug_selector(move || format!("beans-row-{index}"))
-            .flex()
-            .items_center()
-            .flex_none()
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .gap(px(SPACE_XS))
-            .pl(px(SPACE_M + depth as f32 * SPACE_L))
-            .pr(px(SPACE_M))
-            .rounded(px(ROW_RADIUS))
-            .when(selected, |this| this.bg(theme.selection))
-            .hover(move |style| style.bg(theme.selection_hover))
+            .text_color(text_color)
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
-                this.selected = Some(index);
-                this.open_row(index, window, cx);
-                cx.notify();
-            }))
-            .child(icon(icon_name, theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(text_color)
-                    .child(label),
-            )
-            .when(!hint.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .truncate()
-                        .text_color(theme.text_secondary)
-                        .text_size(px(TEXT_SMALL))
-                        .child(hint),
-                )
-            })
+                match &group {
+                    Some(key) => this.toggle_group(key.clone(), cx),
+                    None => {
+                        this.selected = Some(index);
+                        this.open_row(index, window, cx);
+                        cx.notify();
+                    }
+                }
+            }));
+        div().w_full().px(px(ROW_MARGIN)).child(element)
     }
 }
 

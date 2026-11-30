@@ -32,9 +32,9 @@ pub use appearance::{
     checked_label, follow_system_theme, theme_of,
 };
 pub use editor::{
-    BundleLayout, BundleReader, BundleSetter, BundleTab, CodeCrumb, EditorFactory, EditorStatus,
-    EditorTab, FileIcons, HiddenGuard, IndentChoice, IndentSetter, PreviewLayout, PreviewReader,
-    PreviewSetter, PreviewTab,
+    BundleLayout, BundleReader, BundleSetter, BundleTab, CodeCrumb, ContentIconOf, ContentIcons,
+    EditorFactory, EditorStatus, EditorTab, FileIcons, HiddenGuard, IndentChoice, IndentSetter,
+    PreviewLayout, PreviewReader, PreviewSetter, PreviewTab, content_icons, set_content_icons,
 };
 pub use external::{OpenRequests, OpenTarget, Request, open_target};
 pub use git_settings::{

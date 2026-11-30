@@ -37,7 +37,17 @@ const TEST_METHODS: &[&str] = &[
 ];
 /// The annotations of a method that a framework calls: a listener, a schedule and the
 /// hooks of a life cycle. A bean is `FACTORY` and a handler ends in `MAPPING`.
-const FRAMEWORK_METHODS: &[&str] = &["EventListener", "Scheduled", "PostConstruct", "PreDestroy"];
+const FRAMEWORK_METHODS: &[&str] = &[
+    "EventListener",
+    "Scheduled",
+    "PostConstruct",
+    "PreDestroy",
+    "ModelAttribute",
+    "InitBinder",
+    "ExceptionHandler",
+    "Autowired",
+    "JsonCreator",
+];
 /// The annotations of a class that a framework starts, besides the stereotypes.
 const FRAMEWORK_TYPES: &[&str] = &["SpringBootApplication"];
 /// The suffix of the annotations of a handler, `GetMapping` and `RequestMapping`.
@@ -71,18 +81,22 @@ fn collect(node: Node<'_>, text: &str, spans: &mut Vec<Range<u32>>) {
 /// the class of tests needs no annotation of its own.
 fn declare_type(node: Node<'_>, text: &str, spans: &mut Vec<Range<u32>>) {
     let body = node.child_by_field_name("body");
-    let methods = body.map_or_else(Vec::new, methods_of);
+    let members = body.map_or_else(Vec::new, members_of);
     let framework = annotations(node, text).iter().any(|annotation| {
         let name = annotation.name.as_str();
         STEREOTYPES.contains(&name) || FRAMEWORK_TYPES.contains(&name)
     });
-    let test_class = methods.iter().any(|method| is_test_method(*method, text));
-    if framework || test_class {
+    let test_class = members.iter().any(|member| is_test_method(*member, text));
+    let started = framework || test_class;
+    if started {
         push_span(node, spans);
     }
-    for method in methods {
-        if is_implicit_method(method, text) {
-            push_span(method, spans);
+    for member in members {
+        // A framework or a test runner starts the class through its constructor, so no
+        // count of usages speaks about the constructor either.
+        let started_constructor = started && is_constructor(member);
+        if started_constructor || is_implicit_method(member, text) {
+            push_span(member, spans);
         }
     }
     if let Some(body) = body {
@@ -90,19 +104,30 @@ fn declare_type(node: Node<'_>, text: &str, spans: &mut Vec<Range<u32>>) {
     }
 }
 
-/// The methods a body declares. The constants of an enum come before its methods, in a
+/// The members a body declares. The constants of an enum come before its methods, in a
 /// group of their own.
-fn methods_of(body: Node<'_>) -> Vec<Node<'_>> {
-    let mut methods = Vec::new();
+fn members_of(body: Node<'_>) -> Vec<Node<'_>> {
+    let mut members = Vec::new();
     let mut cursor = body.walk();
     for child in body.named_children(&mut cursor) {
         match child.kind() {
-            "method_declaration" => methods.push(child),
-            "enum_body_declarations" => methods.extend(methods_of(child)),
+            "method_declaration"
+            | "constructor_declaration"
+            | "compact_constructor_declaration" => {
+                members.push(child);
+            }
+            "enum_body_declarations" => members.extend(members_of(child)),
             _ => {}
         }
     }
-    methods
+    members
+}
+
+fn is_constructor(member: Node<'_>) -> bool {
+    matches!(
+        member.kind(),
+        "constructor_declaration" | "compact_constructor_declaration"
+    )
 }
 
 fn is_test_method(method: Node<'_>, text: &str) -> bool {
@@ -162,14 +187,14 @@ fn takes_arguments(parameter: Node<'_>, text: &str) -> bool {
     }
 }
 
-/// Adds the span of a declaration: its first line through the line of its name.
+/// Adds the span of a declaration: its first line through the line of its name. A compact
+/// constructor has no name of its own and stands on the line it starts on.
 fn push_span(declaration: Node<'_>, spans: &mut Vec<Range<u32>>) {
-    let Some(name) = declaration.child_by_field_name("name") else {
-        return;
-    };
     let start = declaration.start_position().row as u32;
-    let end = name.start_position().row as u32 + 1;
-    spans.push(start..end);
+    let end = declaration
+        .child_by_field_name("name")
+        .map_or(start, |name| name.start_position().row as u32);
+    spans.push(start..end + 1);
 }
 
 #[cfg(test)]

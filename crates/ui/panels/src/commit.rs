@@ -3199,7 +3199,11 @@ impl CommitPanel {
             }))
             .child(
                 div()
-                    .flex_none()
+                    // The name is cut with an ellipsis when the path of a folder is too long for the
+                    // row; the count and the pointer after it keep their width.
+                    .min_w_0()
+                    .truncate()
+                    .flex_shrink(1.)
                     .when(has_icon, |this| this.ml(px(TREE_ICON_GAP)))
                     .debug_selector(move || name_selector.clone())
                     .text_color(color)

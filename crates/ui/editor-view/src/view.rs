@@ -35,8 +35,7 @@ use crate::refactor::Refactoring;
 use crate::rename::WAITING_FOR_LANGUAGE;
 use crate::scrollbar::{Axis, Drag};
 use crate::semantic::{
-    CompletionMode, Lsp, Reveals, completion_doc_rows, completion_kind_icon, location_label,
-    signature_segments,
+    CompletionMode, Lsp, Reveals, completion_kind_icon, location_label, signature_segments,
 };
 use crate::state::{Conflict, EditorState, LoadError, SaveResult, Saved};
 use crate::style::{EditorStyle, line_height_for};
@@ -1956,6 +1955,14 @@ impl EditorView {
     /// Puts the first visible row at `top`, as a drag of the vertical bar does.
     pub fn scroll_to_top(&mut self, top: f32, cx: &mut Context<Self>) {
         self.set_scroll_top(top, cx);
+    }
+
+    /// The row on screen of the start of a buffer line: folded regions and the label rows
+    /// above declarations move it from the number of the line. `None` before the file is read.
+    pub fn display_row_of_line(&self, line: usize) -> Option<usize> {
+        let state = self.state.as_ref()?;
+        let offset = state.offset_at(line, 0);
+        Some(state.display().to_display(offset).row)
     }
 
     /// Moves the caret and shows it. Before the file is read the move waits for it.
@@ -6712,6 +6719,10 @@ impl EditorView {
                         .items_center()
                         .gap_3()
                         .px_2()
+                        // The height the list measures and the wheel moves by: a row that
+                        // took its height from the text would make the list shorter than that,
+                        // and the documentation beside it would stand off its place.
+                        .h(px(row_height))
                         .when(selected, |row| row.bg(theme.selection))
                         .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
                             this.completion_click(row, event.click_count(), cx);
@@ -6753,55 +6764,6 @@ impl EditorView {
                     )
                 })
                 .flatten();
-            let documentation = lsp
-                .completion_doc
-                .as_ref()
-                .filter(|doc| completion.shown.get(completion.selected) == Some(&doc.entry))
-                .map(|doc| {
-                    let font = self.style.font_family.clone();
-                    let rows =
-                        completion_doc_rows(doc)
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, row)| {
-                                let font = font.clone();
-                                let code = row.code;
-                                let runs = row.runs.into_iter().map(|run| {
-                                    div()
-                                        .min_w_0()
-                                        .child(run.text)
-                                        .when(run.code, |this| {
-                                            this.font_family(font.clone())
-                                                .bg(theme.pressed)
-                                                .px(px(2.))
-                                                .rounded(px(2.))
-                                        })
-                                        .when(run.strong, |this| {
-                                            this.font_weight(FontWeight::MEDIUM)
-                                        })
-                                        .when(run.emphasis, |this| this.italic())
-                                });
-                                div()
-                                    .debug_selector(move || format!("completion-doc-row-{index}"))
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .overflow_hidden()
-                                    .when(code, |this| this.text_color(theme.text))
-                                    .pl(px(row.indent as f32 * SPACE_S))
-                                    .children(runs)
-                            });
-                    surface(&theme)
-                        .id("completion-doc")
-                        .debug_selector(|| "completion-doc".to_owned())
-                        .w(px(crate::popups::COMPLETION_DOC_WIDTH))
-                        .p_2()
-                        .text_size(px(self.style.font_size))
-                        .font_family(self.style.font_family.clone())
-                        .text_color(theme.text_muted)
-                        .children(rows)
-                        .into_any_element()
-                });
             let list = surface(&theme)
                 .id("completion-list")
                 // A click on a row belongs to the list: the text under the popup must
@@ -6809,7 +6771,8 @@ impl EditorView {
                 .occlude()
                 .debug_selector(|| "completion-popup".to_owned())
                 .w(px(crate::popups::COMPLETION_WIDTH))
-                .py_1()
+                // The padding in pixels, as `COMPLETION_CHROME` counts it.
+                .py(px(SPACE_S))
                 .font_family(self.style.font_family.clone())
                 .text_size(px(self.style.font_size))
                 .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
@@ -6847,18 +6810,20 @@ impl EditorView {
                 .with_priority(1)
                 .into_any_element(),
             );
-            // The documentation stands beside the list, as IDEA shows it, and never
-            // covers the rows.
-            if let Some(documentation) = documentation
-                && let Some(layout) = &self.layout
+            // The documentation stands beside the list, as IDEA shows it, and never covers
+            // the rows. Its place follows the list where the window put it.
+            if let Some(doc) = lsp
+                .completion_doc
+                .as_ref()
+                .filter(|doc| completion.shown.get(completion.selected) == Some(&doc.entry))
+                && let Some(place) = self.completion_doc_place(list_bounds, window.viewport_size())
             {
-                let (doc_position, doc_anchor) =
-                    crate::popups::completion_doc_position(list_bounds, layout.bounds);
+                let documentation = self.completion_doc_window(doc, place.max_height, window, cx);
                 popups.push(
                     deferred(
                         anchored()
-                            .anchor(doc_anchor)
-                            .position(doc_position)
+                            .anchor(place.anchor)
+                            .position(place.origin)
                             .snap_to_window_with_margin(px(SPACE_M))
                             .child(documentation),
                     )

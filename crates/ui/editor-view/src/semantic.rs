@@ -1696,7 +1696,14 @@ pub(crate) struct CompletionDoc {
     pub text: String,
     /// The lines of the markdown, read once: a frame only draws them.
     pub rows: Vec<CompletionDocRow>,
+    /// The scroll of the frame: the lines past the height the window allows scroll inside it.
+    pub scroll: ScrollHandle,
+    /// Tells this documentation from the ones before it, so its scroll bar is its own.
+    pub serial: u64,
 }
+
+/// The serial of the next documentation of a completion list.
+static NEXT_COMPLETION_DOC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 impl CompletionDoc {
     pub(crate) fn new(entry: usize, text: impl AsRef<str>) -> Self {
@@ -1705,6 +1712,8 @@ impl CompletionDoc {
             entry,
             text: text.to_owned(),
             rows: completion_doc_rows_of(text),
+            scroll: ScrollHandle::new(),
+            serial: NEXT_COMPLETION_DOC.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         }
     }
 }

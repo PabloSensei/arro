@@ -130,6 +130,7 @@ fn setup(symbols_for: fn(&Path) -> Option<&'static dyn SymbolProvider>) -> Searc
         excludes: Vec::new(),
         symbols_for,
         extra_sources: Vec::new(),
+        content_icons: None,
     }
 }
 

@@ -950,6 +950,15 @@ impl RunPanel {
         Some(format!("Syncing {} project…", tool.tool_name()).into())
     }
 
+    /// The icon of the provider of `config`: the icon the configuration lists draw of its
+    /// kind, or the run icon of a program.
+    pub(crate) fn config_icon(&self, config: &RunConfig) -> &'static str {
+        self.providers
+            .iter()
+            .find(|provider| provider.id() == config.provider)
+            .map_or("run/run", |provider| provider.icon(config))
+    }
+
     pub fn state(&self) -> RunState {
         let hint = if self.loading {
             Some("Loading project".into())
@@ -960,6 +969,11 @@ impl RunPanel {
         };
         RunState {
             configs: self.configs.iter().map(|c| c.name.clone().into()).collect(),
+            icons: self
+                .configs
+                .iter()
+                .map(|config| self.config_icon(config))
+                .collect(),
             selected: self.selected,
             running: self.busy() || self.starting || self.waiting || self.waiting_tests.is_some(),
             hint,

@@ -9,6 +9,9 @@ use ui_kit::*;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunState {
     pub configs: Vec<SharedString>,
+    /// The icon of each configuration, in the order of `configs`: the icon of the kind
+    /// its provider draws in the configuration lists.
+    pub icons: Vec<&'static str>,
     pub selected: Option<usize>,
     pub running: bool,
     /// Shown in place of a configuration name when there is none yet.
