@@ -86,6 +86,12 @@ const TOOLBAR_LEFT_FIXED: f32 = SPACE_M + SPACE_L + SPACE_XS + SPACE_L;
 const TOOLBAR_PROJECT_FIXED: f32 = SPACE_S * 2. + PROJECT_BADGE + SPACE_XS * 2. + TEXT_SMALL;
 /// What the branch button keeps apart from its name.
 const TOOLBAR_BRANCH_FIXED: f32 = SPACE_S * 2. + ICON + SPACE_XS * 2. + TEXT_SMALL;
+/// The widest a branch button grows: a longer name is cut with an ellipsis, so that the
+/// widgets of the title bar give way before the window buttons leave the window.
+const TOOLBAR_BRANCH_MAX: f32 = 200.;
+/// The same for the run configuration and for the project name.
+const TOOLBAR_CONFIG_MAX: f32 = 220.;
+const TOOLBAR_PROJECT_MAX: f32 = 220.;
 /// What the channel label keeps apart from its text.
 const TOOLBAR_CHANNEL_FIXED: f32 = SPACE_S * 2.;
 /// Space left free before the section that does not fit goes to the overflow row.
@@ -1170,10 +1176,11 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.over_accent)
             .child(initial);
-        let project = toolbar_dropdown(
+        let project = toolbar_dropdown_fitted(
             "t-project",
             Some(badge.into_any_element()),
             self.name.clone(),
+            TOOLBAR_PROJECT_MAX,
             theme,
         )
         .debug_selector(|| "t-project".to_owned())
@@ -1199,7 +1206,7 @@ impl Workspace {
             .on_click(cx.listener(|this, _, window, cx| this.show_about(window, cx)));
         let branch = self.branch.clone().map(|branch| {
             let leading = icon("general/vcs", theme).into_any_element();
-            toolbar_dropdown("t-branch", Some(leading), branch, theme)
+            toolbar_dropdown_fitted("t-branch", Some(leading), branch, TOOLBAR_BRANCH_MAX, theme)
                 .debug_selector(|| "t-branch".to_owned())
                 .relative()
                 .child(self.t_branch_anchor.canvas())
@@ -1249,6 +1256,7 @@ impl Workspace {
         let window_buttons = div()
             .flex()
             .items_center()
+            .flex_none()
             .ml(px(window_gap))
             .on_children_prepainted(move |bounds, _, _| caption_space.record_buttons(&bounds))
             .child(minimize_button(
@@ -1291,6 +1299,7 @@ impl Workspace {
         let tools = div()
             .id("tools-group")
             .debug_selector(|| "tools-group".to_owned())
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -1301,6 +1310,8 @@ impl Workspace {
             .relative()
             .flex()
             .items_center()
+            .min_w_0()
+            .flex_shrink(1.)
             .children(controls.then(|| self.run_widget(theme, cx)))
             .children(controls.then(|| {
                 div()
@@ -1378,6 +1389,8 @@ impl Workspace {
                     .debug_selector(|| "left-group".to_owned())
                     .flex()
                     .items_center()
+                    .min_w_0()
+                    .flex_shrink(1.)
                     .h_full()
                     .pl(px(if own_chrome() {
                         SPACE_M
@@ -1400,14 +1413,15 @@ impl Workspace {
     /// The configuration list, Run, Debug, and Stop while something runs.
     fn run_widget(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let state = self.run_state(cx);
-        let configs = toolbar_dropdown("t-config", None, state.label(), theme)
-            .debug_selector(|| "t-config".to_owned())
-            .relative()
-            .child(self.t_config_anchor.canvas())
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                let anchor = this.t_config_anchor.bounds();
-                this.show_run_menu(anchor, event.position(), window, cx)
-            }));
+        let configs =
+            toolbar_dropdown_fitted("t-config", None, state.label(), TOOLBAR_CONFIG_MAX, theme)
+                .debug_selector(|| "t-config".to_owned())
+                .relative()
+                .child(self.t_config_anchor.canvas())
+                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                    let anchor = this.t_config_anchor.bounds();
+                    this.show_run_menu(anchor, event.position(), window, cx)
+                }));
         let run_icon = icon_sized("run/run", ICON, theme);
         let run_icon = if state.can_run() {
             run_icon
@@ -1472,6 +1486,7 @@ impl Workspace {
             .debug_selector(|| "run-group".to_owned())
             .flex()
             .items_center()
+            .min_w_0()
             .gap(px(SPACE_XS))
             .child(coverage)
             .child(profile)
@@ -2545,14 +2560,17 @@ impl Workspace {
         let total =
             widths.iter().sum::<f32>() + MENU_ITEM_GAP * widths.len().saturating_sub(1) as f32;
         let state = self.run_state(cx);
-        let right =
-            TOOLBAR_RIGHT_FIXED + Self::text_width(window, &state.label(), font_size, theme.text);
-        let project =
-            Self::text_width(window, &self.name, font_size, theme.text) + TOOLBAR_PROJECT_FIXED;
+        let right = TOOLBAR_RIGHT_FIXED
+            + Self::text_width(window, &state.label(), font_size, theme.text)
+                .min(TOOLBAR_CONFIG_MAX - TOOLBAR_CONFIG_FIXED);
+        let project = (Self::text_width(window, &self.name, font_size, theme.text)
+            + TOOLBAR_PROJECT_FIXED)
+            .min(TOOLBAR_PROJECT_MAX);
         let channel = Self::text_width(window, self.info().channel_label(), font_size, theme.text)
             + TOOLBAR_CHANNEL_FIXED;
         let branch = self.branch.as_ref().map_or(0., |branch| {
-            Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED
+            (Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED)
+                .min(TOOLBAR_BRANCH_MAX)
         });
         let available = f32::from(window.viewport_size().width)
             - right

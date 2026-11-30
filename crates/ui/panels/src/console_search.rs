@@ -205,6 +205,14 @@ impl ConsoleSearch {
         self.kept.as_ref().map_or(total, Vec::len)
     }
 
+    /// The indices of the lines the console shows, in the order of the console.
+    pub fn visible_lines(&self, total: usize) -> Vec<usize> {
+        match &self.kept {
+            Some(kept) => kept.clone(),
+            None => (0..total).collect(),
+        }
+    }
+
     /// The line of the console a row of the filtered list shows.
     pub fn line_of_row(&self, total: usize, row: usize) -> usize {
         self.kept.as_ref().map_or(row, |kept| {

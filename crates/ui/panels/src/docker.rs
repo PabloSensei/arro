@@ -15,6 +15,7 @@ use container::{
 use runner::{
     Console, ConsoleEvent, LiveRequest, RunConfig, RunPlan, ServiceGroup, ServiceState, Stream,
 };
+use ui_kit::gpui::{DispatchPhase, MouseUpEvent};
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -332,6 +333,11 @@ impl DockerPanel {
         cx.observe(&runs, |this, runs, cx| {
             let snapshots = runs.read(cx).service_snapshots();
             this.apply_runs(snapshots, cx);
+            // A drag scrolls the console of the Run window frame by frame; this window
+            // draws the same console and must follow those frames too.
+            if runs.read(cx).console_dragging() {
+                cx.notify();
+            }
         })
         .detach();
         let snapshots = runs.read(cx).service_snapshots();
@@ -2038,6 +2044,7 @@ impl DockerPanel {
         };
         let theme = *theme;
         div()
+            .relative()
             .flex()
             .flex_1()
             .min_h_0()
@@ -2054,11 +2061,6 @@ impl DockerPanel {
                     );
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    this.console_dragged(event.position, window, cx);
-                }
-            }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.console_released(cx)),
@@ -2096,35 +2098,38 @@ impl DockerPanel {
                 .flex_1()
                 .min_h_0(),
             )
+            .child(console_pointer_layer(cx.entity()))
     }
 
     /// Ctrl+C on the console of the run: the selection of the Run window goes to the
     /// clipboard. Without one the key reaches the line the user types.
+    /// Ctrl+C copies the selection of the run console; without one the key goes on to the
+    /// rest of the window.
     fn copy_console(&mut self, cx: &mut Context<Self>) {
-        if !self.run_console_in_front(cx) {
-            return;
-        }
-        let Some(runs) = self.runs.clone() else {
-            return;
-        };
-        let copied = runs.update(cx, |runs, cx| runs.copy_console_selection(cx));
+        let copied = self.run_console_in_front(cx)
+            && self
+                .runs
+                .clone()
+                .is_some_and(|runs| runs.update(cx, |runs, cx| runs.copy_console_selection(cx)));
         if copied {
             cx.stop_propagation();
+        } else {
+            cx.propagate();
         }
     }
 
     /// Ctrl+A on the console of the run: the whole output of the Run window is selected.
     fn select_all_console(&mut self, cx: &mut Context<Self>) {
-        if !self.run_console_in_front(cx) {
-            return;
-        }
-        let Some(runs) = self.runs.clone() else {
-            return;
-        };
-        let selected = runs.update(cx, |runs, _| runs.select_all_console());
+        let selected = self.run_console_in_front(cx)
+            && self
+                .runs
+                .clone()
+                .is_some_and(|runs| runs.update(cx, |runs, _| runs.select_all_console()));
         if selected {
             cx.stop_propagation();
             cx.notify();
+        } else {
+            cx.propagate();
         }
     }
 
@@ -2155,7 +2160,7 @@ impl DockerPanel {
     fn console_dragged(
         &mut self,
         position: Point<Pixels>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(runs) = self.runs.clone() else {
@@ -2668,6 +2673,53 @@ fn prefix_line(line: &mut Line, label: &str, color: u8) {
         ),
     );
     line.text.insert_str(0, &prefix);
+}
+
+/// The layer that hears the pointer of the console drag of a run anywhere in the window:
+/// a drag that leaves the console still extends its selection, the console scrolls while
+/// the pointer waits past an edge, and a release outside ends the drag.
+fn console_pointer_layer(view: Entity<DockerPanel>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                moved.update(cx, |this, cx| {
+                    let Some(runs) = this.runs.clone() else {
+                        return;
+                    };
+                    if !runs.read(cx).console_dragging() {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.console_dragged(event.position, window, cx);
+                    } else {
+                        this.console_released(cx);
+                    }
+                });
+            });
+            let released = view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                released.update(cx, |this, cx| {
+                    let Some(runs) = this.runs.clone() else {
+                        return;
+                    };
+                    if runs.read(cx).console_dragging() {
+                        this.console_released(cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 impl Render for DockerPanel {

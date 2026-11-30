@@ -2779,3 +2779,9 @@ mod window_tests_console_selection;
 
 #[cfg(test)]
 mod window_tests_field_text;
+
+#[cfg(test)]
+mod window_tests_t0543;
+
+#[cfg(test)]
+mod window_tests_console_scroll;

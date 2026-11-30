@@ -117,7 +117,10 @@ const OUTPUT_ENCODING: &str = "-Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding
 /// `MAVEN_OPTS` for a command: the options of the user, then the output encoding unless
 /// the user chose one.
 fn maven_opts(user: Option<&str>) -> String {
-    let encoding = OUTPUT_ENCODING.split_whitespace().collect::<Vec<_>>().join(" ");
+    let encoding = OUTPUT_ENCODING
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
     match user.map(str::trim).filter(|user| !user.is_empty()) {
         Some(user) if user.contains("stdout.encoding") => user.to_owned(),
         Some(user) => format!("{user} {encoding}"),

@@ -1,8 +1,10 @@
 //! The selection of the text of a console: a place in a line, the two ends of the
 //! selection, the word and the line under the pointer, and the place of the rows on the
-//! window. The Run, Debug and Services consoles draw, copy and clear the same way.
+//! window. The Run, Debug and Services consoles draw, copy and clear the same way. A drag
+//! that leaves the console keeps extending while its rows scroll toward the pointer.
 
 use std::ops::Range;
+use std::time::Duration;
 
 use keymap::Platform;
 use ui_kit::metrics::{CODE_LINE_HEIGHT, CODE_SIZE, MONO_FONT};
@@ -14,6 +16,9 @@ use crate::ansi::Line;
 /// The action of Ctrl+C and Ctrl+Insert, and the one of Ctrl+A.
 const COPY_ACTION: &str = "run_panel::CopyConsole";
 const SELECT_ALL_ACTION: &str = "run_panel::SelectAllConsole";
+
+/// How often the console moves its rows while a drag holds the pointer past their edge.
+pub const AUTOSCROLL_TICK: Duration = Duration::from_millis(30);
 
 /// The keys of the consoles, one table for the keymap check. The same rows are bound in
 /// the context of every console that shows text: Run, Debug and Services.
@@ -103,13 +108,20 @@ impl Selection {
 }
 
 /// The selection of one console: its ends and whether a press still extends it with the
-/// pointer.
+/// pointer. A drag keeps the last place of the pointer, so the console can scroll toward
+/// it while the pointer waits past an edge.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ConsoleSelection {
     selection: Option<Selection>,
     dragging: bool,
     /// The line of the anchor of a press, which the wrapped console selects as a whole.
     press: Option<Position>,
+    /// Where the pointer was at the last move of the drag.
+    pointer: Option<Point<Pixels>>,
+    /// Counts presses and releases, so the timer of an older drag stops by itself.
+    generation: u64,
+    /// A timer scrolls the console toward the pointer past its edge.
+    scrolling: bool,
 }
 
 impl ConsoleSelection {
@@ -123,10 +135,23 @@ impl ConsoleSelection {
             .is_some_and(|selection| !selection.is_empty())
     }
 
+    /// Whether a press still extends the selection with the pointer.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
+    }
+
+    /// The place of the pointer at the last move of the drag.
+    pub fn pointer(&self) -> Option<Point<Pixels>> {
+        self.pointer
+    }
+
     pub fn clear(&mut self) {
         self.selection = None;
         self.dragging = false;
         self.press = None;
+        self.pointer = None;
+        self.scrolling = false;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// A selection the console computed itself, as a double click does with a word.
@@ -134,6 +159,9 @@ impl ConsoleSelection {
         self.selection = Some(selection);
         self.dragging = false;
         self.press = None;
+        self.pointer = None;
+        self.scrolling = false;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// A press of the left button: a new selection, or an extension of the old one when
@@ -146,6 +174,9 @@ impl ConsoleSelection {
         self.selection = Some(Selection::new(anchor, at));
         self.dragging = true;
         self.press = Some(anchor);
+        self.pointer = None;
+        self.scrolling = false;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// The line a drag started on, for the console that selects whole lines.
@@ -172,9 +203,41 @@ impl ConsoleSelection {
         self.selection = Some(whole_lines(from, from_len, to, to_len));
     }
 
+    /// The pointer moved with the left button held, even outside the console: its place
+    /// is kept for the scroll that waits for it past an edge.
+    pub fn move_pointer(&mut self, at: Point<Pixels>) {
+        if self.dragging {
+            self.pointer = Some(at);
+        }
+    }
+
+    /// Starts the timer of the next drag that holds the pointer past an edge, when none
+    /// runs yet. The generation it returns says which drag the timer serves.
+    pub fn begin_scroll(&mut self) -> Option<u64> {
+        if !self.dragging || self.scrolling {
+            return None;
+        }
+        self.scrolling = true;
+        Some(self.generation)
+    }
+
+    /// Whether the timer of `generation` still serves a drag that goes on.
+    pub fn scrolling_for(&self, generation: u64) -> bool {
+        self.dragging && self.scrolling && self.generation == generation
+    }
+
+    /// The pointer came back among the rows or the drag ended: the timer of the scroll
+    /// stops.
+    pub fn stop_scroll(&mut self) {
+        self.scrolling = false;
+    }
+
     pub fn release(&mut self) {
         self.dragging = false;
         self.press = None;
+        self.pointer = None;
+        self.scrolling = false;
+        self.generation = self.generation.wrapping_add(1);
     }
 }
 
@@ -206,6 +269,30 @@ pub fn selection_text(lines: &[&Line], selection: Selection) -> String {
     let (start, end) = selection.ordered();
     let mut pieces = Vec::new();
     for index in start.line..=end.line {
+        let text = lines.get(index).map_or("", |line| line.text.as_str());
+        let from = if index == start.line { start.byte } else { 0 };
+        let to = if index == end.line {
+            end.byte
+        } else {
+            text.len()
+        };
+        let from = boundary(text, from);
+        let to = boundary(text, to).max(from);
+        pieces.push(&text[from..to]);
+    }
+    pieces.join("\n")
+}
+
+/// The text of a selection over the lines a console shows, in the order of `visible`. A
+/// line the filter hides is left out of the text, so a drag over two kept lines copies
+/// those two lines and none of the lines between them.
+pub fn selection_text_visible(lines: &[&Line], visible: &[usize], selection: Selection) -> String {
+    let (start, end) = selection.ordered();
+    let mut pieces = Vec::new();
+    for &index in visible {
+        if index < start.line || index > end.line {
+            continue;
+        }
         let text = lines.get(index).map_or("", |line| line.text.as_str());
         let from = if index == start.line { start.byte } else { 0 };
         let to = if index == end.line {
@@ -341,31 +428,117 @@ impl Rows {
     }
 }
 
-/// The row of a wrapped console, whose rows differ in height, under the pointer.
+/// The row of a wrapped console, whose rows differ in height, under the pointer. The rows
+/// are laid out before the scroll moves them, so the place of the pointer is read in the
+/// text of the console.
 pub fn wrapped_row(handle: &ScrollHandle, at: Point<Pixels>, count: usize) -> Option<usize> {
     if !handle.bounds().contains(&at) {
         return None;
     }
+    let y = at.y - handle.offset().y;
     (0..count).find(|index| {
         handle
             .bounds_for_item(*index)
-            .is_some_and(|bounds| bounds.contains(&at))
+            .is_some_and(|bounds| bounds.top() <= y && y <= bounds.bottom())
     })
 }
 
-/// The wrapped row nearest to the pointer, clamped to the rows.
+/// The wrapped row nearest to the pointer, clamped to the rows: a drag that leaves the
+/// console still names a row, and the scroll brings it into view.
 pub fn wrapped_row_clamped(handle: &ScrollHandle, at: Point<Pixels>, count: usize) -> usize {
     if count == 0 {
         return 0;
     }
-    for index in (0..count).rev() {
-        if let Some(bounds) = handle.bounds_for_item(index)
-            && at.y >= bounds.top()
-        {
+    let y = at.y - handle.offset().y;
+    let mut nearest = 0;
+    for index in 0..count {
+        let Some(bounds) = handle.bounds_for_item(index) else {
+            continue;
+        };
+        if y < bounds.top() {
+            return index.saturating_sub(1);
+        }
+        nearest = index;
+        if y <= bounds.bottom() {
             return index;
         }
     }
-    0
+    nearest
+}
+
+/// The offset of the rows after one step of a drag that holds the pointer past their top
+/// or bottom. `distance` is how far the pointer is past that edge, negative above and
+/// positive below; the step grows with it, so the console scrolls faster the further the
+/// pointer is, and it stops at the ends. `None` when the pointer is among the rows or the
+/// rows cannot move that way.
+fn edge_offset(offset: Pixels, max: Pixels, distance: Pixels, height: Pixels) -> Option<Pixels> {
+    if distance == px(0.) {
+        return None;
+    }
+    let step = (f32::from(distance.abs()) / f32::from(height))
+        .ceil()
+        .clamp(1., 4.)
+        * f32::from(height);
+    let next = if distance < px(0.) {
+        (f32::from(offset) + step).min(0.)
+    } else {
+        (f32::from(offset) - step).max(-f32::from(max))
+    };
+    (next != f32::from(offset)).then(|| px(next))
+}
+
+/// The distance of the pointer past the top or the bottom of the viewport, negative above
+/// and positive below, or `None` while it is among the rows.
+fn past_edge(bounds: Bounds<Pixels>, at: Point<Pixels>) -> Option<Pixels> {
+    if at.y < bounds.top() {
+        Some(at.y - bounds.top())
+    } else if at.y > bounds.bottom() {
+        Some(at.y - bounds.bottom())
+    } else {
+        None
+    }
+}
+
+/// Scrolls the rows of a uniform list one step toward the pointer held past their top or
+/// bottom. Returns whether the rows moved.
+pub fn scroll_list(handle: &UniformListScrollHandle, at: Point<Pixels>, count: usize) -> bool {
+    let Some(rows) = Rows::of_list(handle, count) else {
+        return false;
+    };
+    let Some(distance) = past_edge(rows.bounds, at) else {
+        return false;
+    };
+    let state = handle.0.borrow();
+    let base = &state.base_handle;
+    let offset = base.offset();
+    let Some(next) = edge_offset(offset.y, base.max_offset().y, distance, rows.height) else {
+        return false;
+    };
+    base.set_offset(point(offset.x, next));
+    true
+}
+
+/// Scrolls the rows of a wrapped console, whose rows differ in height, one step toward the
+/// pointer held past their top or bottom. Returns whether the rows moved.
+pub fn scroll_wrapped(handle: &ScrollHandle, at: Point<Pixels>) -> bool {
+    let bounds = handle.bounds();
+    if bounds.size.height <= px(0.) {
+        return false;
+    }
+    let Some(distance) = past_edge(bounds, at) else {
+        return false;
+    };
+    let offset = handle.offset();
+    let Some(next) = edge_offset(
+        offset.y,
+        handle.max_offset().y,
+        distance,
+        px(CODE_LINE_HEIGHT),
+    ) else {
+        return false;
+    };
+    handle.set_offset(point(offset.x, next));
+    true
 }
 
 /// The byte of `text` nearest to `x`, measured in the font of the console.
@@ -393,9 +566,11 @@ pub fn byte_at(window: &Window, text: &str, x: Pixels) -> usize {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConsoleSelection, Line, Position, Selection, all_selection, line_selection, line_span,
-        selection_text, whole_lines, word_at,
+        ConsoleSelection, Line, Position, Selection, all_selection, edge_offset, line_selection,
+        line_span, selection_text, selection_text_visible, whole_lines, word_at,
     };
+    use ui_kit::px;
+
     use crate::ansi::Style;
 
     fn line(text: &str) -> Line {
@@ -535,5 +710,62 @@ mod tests {
             Some(Selection::new(Position::new(1, 2), Position::new(0, 0))),
             "Shift keeps the anchor"
         );
+    }
+
+    #[test]
+    fn the_text_of_a_filtered_selection_leaves_the_hidden_lines_out() {
+        let lines = [line("alpha"), line("hidden"), line("beta"), line("gamma")];
+        let selection = Selection::new(Position::new(0, 0), Position::new(3, 5));
+        let refs: Vec<&Line> = lines.iter().collect();
+        assert_eq!(
+            selection_text_visible(&refs, &[0, 2, 3], selection),
+            "alpha\nbeta\ngamma",
+            "the hidden line takes no line of its own in the copied text"
+        );
+    }
+
+    #[test]
+    fn a_drag_past_an_edge_scrolls_more_the_further_the_pointer_waits() {
+        let height = px(20.);
+        assert_eq!(
+            edge_offset(px(-100.), px(500.), px(-1.), height),
+            Some(px(-80.)),
+            "a pointer just above the top moves the rows one row"
+        );
+        assert_eq!(
+            edge_offset(px(-100.), px(500.), px(65.), height),
+            Some(px(-180.)),
+            "a pointer four rows below moves four rows"
+        );
+        assert_eq!(
+            edge_offset(px(-100.), px(500.), px(0.), height),
+            None,
+            "a pointer among the rows moves nothing"
+        );
+        assert_eq!(
+            edge_offset(px(0.), px(500.), px(-40.), height),
+            None,
+            "the first row already is the top"
+        );
+    }
+
+    #[test]
+    fn the_timer_of_a_drag_stops_with_an_older_press_or_a_release() {
+        let mut selection = ConsoleSelection::default();
+        selection.press(Position::new(0, 0), false);
+        let first = selection.begin_scroll().expect("the drag asks for a timer");
+        assert_eq!(selection.begin_scroll(), None, "one timer per drag");
+        assert!(selection.scrolling_for(first));
+
+        selection.release();
+        assert!(
+            !selection.scrolling_for(first),
+            "a release ends the drag of the timer"
+        );
+
+        selection.press(Position::new(1, 0), false);
+        let second = selection.begin_scroll().expect("the next drag asks again");
+        assert!(!selection.scrolling_for(first), "the old timer is over");
+        assert!(selection.scrolling_for(second));
     }
 }
