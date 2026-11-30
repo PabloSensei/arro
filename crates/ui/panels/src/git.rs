@@ -338,9 +338,14 @@ impl GitState {
             .unwrap_or_default();
         self.repo = repo;
         let missing = self.repository_missing();
-        self.workspace
-            .update(cx, |workspace, cx| workspace.set_no_repository(missing, cx))
-            .ok();
+        // The workspace rebuilds the platform menus, and on macOS that reads this state at
+        // once, so the workspace hears of it after this update has ended.
+        let workspace = self.workspace.clone();
+        cx.defer(move |cx| {
+            workspace
+                .update(cx, |workspace, cx| workspace.set_no_repository(missing, cx))
+                .ok();
+        });
         cx.notify();
         self.refresh(cx);
     }
