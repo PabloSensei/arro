@@ -2,6 +2,8 @@
 //! between the rows. The layout is a pure function of the log, so the window computes
 //! it once when the log is loaded and never while it draws.
 
+use std::collections::HashSet;
+
 use crate::Commit;
 
 /// The colours the caller has for the lines. A lane keeps `column % COLORS`, so a line
@@ -39,8 +41,13 @@ pub struct Row {
 /// diagonal. A lane is freed on the row of the commit it waited for, and it is never
 /// shifted: columns stay where they are, and a new line reuses the leftmost free one. A
 /// commit no lane waited for, such as the first one or one whose parent is not part of
-/// the shown log, starts a line of its own.
+/// the shown log, starts a line of its own. A parent outside the log, such as one a file
+/// filter skipped or one below the loaded page, ends the line on the row of its child:
+/// a lane that kept waiting for it would never be freed and would push every later
+/// commit into a lane of its own, so the graph of a filtered log would grow wide while
+/// its rows still hold one dot.
 pub fn layout(commits: &[Commit]) -> Vec<Row> {
+    let shown: HashSet<&str> = commits.iter().map(|commit| commit.id.as_str()).collect();
     let mut rows = Vec::with_capacity(commits.len());
     // The commit each lane waits for, `None` for a free lane.
     let mut lanes: Vec<Option<&str>> = Vec::new();
@@ -59,8 +66,12 @@ pub fn layout(commits: &[Commit]) -> Vec<Row> {
 
         // The first parent keeps the line of the commit; the others branch off. A parent
         // another lane already waits for joins that lane instead of opening a second one.
+        // A parent the log does not show ends the line here: nothing below would reach it.
         let mut started = Vec::with_capacity(commit.parents.len());
         for (index, parent) in commit.parents.iter().enumerate() {
+            if !shown.contains(parent.as_str()) {
+                continue;
+            }
             let preferred = (index == 0).then_some(column);
             started.push(wait_for(&mut lanes, parent, preferred));
         }
@@ -273,13 +284,27 @@ mod tests {
     }
 
     #[test]
-    fn a_log_of_one_file_may_name_parents_it_does_not_show() {
-        // The parents of the last shown commit are outside the window: their lanes stay
-        // open below the list and no row loses its column.
+    fn a_parent_outside_the_log_ends_its_line() {
+        // The parent of the last shown commit is outside the window: its line ends on the
+        // row of the commit instead of waiting for a row that never comes.
         let rows = rows(&[("second", &["first"]), ("first", &["outside"])]);
         assert_eq!(columns(&rows), [0, 0]);
-        assert_eq!(rows[1].lines, lines(&[(0, 0)]));
+        assert_eq!(rows[0].lines, lines(&[(0, 0)]));
+        assert!(rows[1].lines.is_empty());
         assert_eq!(rows[1].color, 0);
+    }
+
+    #[test]
+    fn a_file_log_that_skips_commits_keeps_its_lanes_compact() {
+        // Every commit of the file has a parent that does not touch it, so none of the
+        // parents is in the log: the rows share one lane instead of opening a lane each.
+        let rows = rows(&[
+            ("third", &["other"]),
+            ("second", &["else"]),
+            ("first", &["base"]),
+        ]);
+        assert_eq!(columns(&rows), [0, 0, 0]);
+        assert!(rows.iter().all(|row| row.lines.is_empty()));
     }
 
     #[test]

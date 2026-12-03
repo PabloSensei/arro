@@ -102,12 +102,23 @@ pub fn is_system_schema(name: &str) -> bool {
         .any(|system| system.eq_ignore_ascii_case(name))
 }
 
-/// The schema a source opens to when the user has not chosen one, out of `schemas` in tree
-/// order: the schema the product opens to, when the tree holds it, and otherwise the first
-/// schema of the user, and the first schema when there is no other. The product schemas are
-/// `PUBLIC` in H2 unless the address names one with `SCHEMA=`, `public` in PostgreSQL, the
-/// database of the address in MySQL and MariaDB, `main` in SQLite and `dbo` in SQL Server.
-pub fn default_schema(dialect: Dialect, url: &str, schemas: &[String]) -> Option<String> {
+/// The schema a source opens to when the user has not chosen one. The driver names it: `current`
+/// is what `Connection.getSchema()` returned, and it wins even when the tree does not list the
+/// schema yet, as an empty database has no table of its own. Without it, the schema the product
+/// opens to among `schemas` in tree order, and otherwise the first schema of the user. The
+/// product schemas are `PUBLIC` in H2 unless the address names one with `SCHEMA=`, `public` in
+/// PostgreSQL, the database of the address in MySQL and MariaDB, `main` in SQLite and `dbo` in
+/// SQL Server. A product schema is never the default: without a schema of the user the answer
+/// is `None`.
+pub fn default_schema(
+    dialect: Dialect,
+    url: &str,
+    schemas: &[String],
+    current: Option<&str>,
+) -> Option<String> {
+    if let Some(current) = current.filter(|name| !name.is_empty() && !is_system_schema(name)) {
+        return Some(current.to_owned());
+    }
     let preferred = match dialect {
         Dialect::H2 => Some(h2_schema_of_url(url).unwrap_or_else(|| "PUBLIC".to_owned())),
         Dialect::PostgreSql => Some("public".to_owned()),
@@ -119,15 +130,11 @@ pub fn default_schema(dialect: Dialect, url: &str, schemas: &[String]) -> Option
     if let Some(preferred) = preferred
         && let Some(found) = schemas
             .iter()
-            .find(|name| name.eq_ignore_ascii_case(&preferred))
+            .find(|name| !is_system_schema(name) && name.eq_ignore_ascii_case(&preferred))
     {
         return Some(found.clone());
     }
-    schemas
-        .iter()
-        .find(|name| !is_system_schema(name))
-        .or_else(|| schemas.first())
-        .cloned()
+    schemas.iter().find(|name| !is_system_schema(name)).cloned()
 }
 
 /// The `SCHEMA=` setting of an H2 address, which names the schema the connection starts in.
@@ -167,7 +174,7 @@ mod tests {
     fn h2_opens_to_public_and_not_to_the_system_schema_before_it() {
         let schemas = names(&["INFORMATION_SCHEMA", "PUBLIC"]);
         assert_eq!(
-            default_schema(Dialect::H2, "jdbc:h2:mem:petclinic", &schemas).as_deref(),
+            default_schema(Dialect::H2, "jdbc:h2:mem:petclinic", &schemas, None).as_deref(),
             Some("PUBLIC")
         );
     }
@@ -176,8 +183,36 @@ mod tests {
     fn h2_opens_to_the_schema_its_address_names() {
         let schemas = names(&["INFORMATION_SCHEMA", "PUBLIC", "APP"]);
         assert_eq!(
-            default_schema(Dialect::H2, "jdbc:h2:mem:db;SCHEMA=app", &schemas).as_deref(),
+            default_schema(Dialect::H2, "jdbc:h2:mem:db;SCHEMA=app", &schemas, None).as_deref(),
             Some("APP")
+        );
+    }
+
+    #[test]
+    fn the_schema_the_driver_names_is_the_default_even_when_the_tree_lacks_it() {
+        // A new H2 database has no table of its own: the tree lists the product schema only.
+        let schemas = names(&["INFORMATION_SCHEMA"]);
+        assert_eq!(
+            default_schema(Dialect::H2, "jdbc:h2:file:walk", &schemas, Some("PUBLIC")).as_deref(),
+            Some("PUBLIC")
+        );
+    }
+
+    #[test]
+    fn a_product_schema_is_never_the_default() {
+        let schemas = names(&["INFORMATION_SCHEMA", "pg_catalog"]);
+        assert_eq!(
+            default_schema(Dialect::H2, "jdbc:h2:mem:x", &schemas, None),
+            None
+        );
+        assert_eq!(
+            default_schema(
+                Dialect::H2,
+                "jdbc:h2:mem:x",
+                &schemas,
+                Some("INFORMATION_SCHEMA")
+            ),
+            None
         );
     }
 
@@ -188,7 +223,8 @@ mod tests {
             default_schema(
                 Dialect::MySql,
                 "jdbc:mysql://localhost:3306/petclinic?x=1",
-                &schemas
+                &schemas,
+                None
             )
             .as_deref(),
             Some("petclinic")
@@ -198,14 +234,17 @@ mod tests {
     #[test]
     fn sqlite_opens_to_main_and_a_missing_name_falls_back_to_the_first_user_schema() {
         assert_eq!(
-            default_schema(Dialect::Sqlite, "jdbc:sqlite:x.db", &names(&["main"])).as_deref(),
+            default_schema(Dialect::Sqlite, "jdbc:sqlite:x.db", &names(&["main"]), None).as_deref(),
             Some("main")
         );
         let schemas = names(&["sys", "reports"]);
         assert_eq!(
-            default_schema(Dialect::Oracle, "jdbc:oracle:thin:@h", &schemas).as_deref(),
+            default_schema(Dialect::Oracle, "jdbc:oracle:thin:@h", &schemas, None).as_deref(),
             Some("reports")
         );
-        assert_eq!(default_schema(Dialect::H2, "jdbc:h2:mem:x", &[]), None);
+        assert_eq!(
+            default_schema(Dialect::H2, "jdbc:h2:mem:x", &[], None),
+            None
+        );
     }
 }

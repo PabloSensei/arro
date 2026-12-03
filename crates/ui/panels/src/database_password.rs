@@ -24,6 +24,8 @@ pub(crate) struct PasswordDialog {
     remember: bool,
     /// Whether the store of the system can keep the password.
     remember_allowed: bool,
+    /// The focus the window had when the dialog opened: the tree that asked for the password.
+    return_focus: Option<FocusHandle>,
 }
 
 impl PasswordDialog {
@@ -39,6 +41,7 @@ impl PasswordDialog {
         cx: &mut Context<Workspace>,
     ) {
         let weak = cx.weak_entity();
+        let return_focus = window.focused(cx);
         let view = cx.new(|cx| Self {
             panel,
             workspace: weak,
@@ -48,15 +51,21 @@ impl PasswordDialog {
             typed: String::new(),
             remember: false,
             remember_allowed,
+            return_focus,
         });
         let focus = view.read(cx).focus.clone();
         workspace.show_overlay(view.into(), focus, window, cx);
     }
 
+    /// Closes the dialog, and gives the focus back to the tree it was asked from: the workspace
+    /// would give it to the editor.
     fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace
             .update(cx, |workspace, cx| workspace.dismiss(window, cx))
             .ok();
+        if let Some(focus) = self.return_focus.take() {
+            window.focus(&focus, cx);
+        }
     }
 
     /// OK: the panel connects the source with the typed password.

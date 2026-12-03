@@ -154,6 +154,9 @@ pub struct EditorTab {
     /// A tab that leaves the screen, such as the one another tab replaces: its view drops
     /// what it showed over the text. `None` for a tab without such a view.
     pub on_hidden: Option<HiddenGuard>,
+    /// The labels of the status path of a tab that names no file, such as a data tab: its
+    /// source, schema and table. `None` for a file, whose path the status bar shows.
+    pub path_labels: Option<Vec<String>>,
 }
 
 /// What a tab does when it leaves the screen.

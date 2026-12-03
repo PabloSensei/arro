@@ -589,6 +589,8 @@ mod window_tests_stack_traces;
 #[cfg(test)]
 mod window_tests_database_polish;
 #[cfg(test)]
+mod window_tests_database_polish_t0545;
+#[cfg(test)]
 mod window_tests_idea_import;
 #[cfg(test)]
 mod window_tests_idea_settings;
@@ -750,6 +752,8 @@ mod window_tests_build_profiles;
 mod window_tests_gradle_wrapper;
 #[cfg(test)]
 mod window_tests_idea_polish;
+#[cfg(test)]
+mod window_tests_log_graph_width;
 #[cfg(all(test, windows))]
 mod window_tests_run_build_reason;
 #[cfg(test)]
@@ -2789,3 +2793,9 @@ mod window_tests_console_scroll;
 
 #[cfg(test)]
 mod window_tests_database_tree_keys;
+
+#[cfg(test)]
+mod debug_values_size_tests;
+
+#[cfg(test)]
+mod window_tests_t0547;

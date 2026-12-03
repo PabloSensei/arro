@@ -238,6 +238,9 @@ pub enum Event {
         truncated: bool,
         /// Some of the keys or indexes could not be described by the driver.
         partial: bool,
+        /// The schema the connection opens to, as the driver names it (`getSchema()`); `None`
+        /// when the driver cannot say.
+        current_schema: Option<String>,
     },
     /// The helper ended: the connection is over, and the source has to be opened again.
     Exited {
@@ -333,6 +336,11 @@ impl Event {
                     .get("partial")
                     .and_then(Json::as_bool)
                     .unwrap_or(false),
+                current_schema: object
+                    .get("currentSchema")
+                    .and_then(Json::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_owned),
             },
             "exited" => Self::Exited {
                 code: object
@@ -690,5 +698,32 @@ mod tests {
         assert!(schema.tables[0].columns[0].primary_key);
         assert!(schema.tables[0].indexes[0].unique);
         assert_eq!(schema.tables[0].foreign_keys[0].referenced_table, "TYPES");
+    }
+
+    #[test]
+    fn schema_done_carries_the_schema_the_driver_opens_to_when_it_names_one() {
+        let named = Event::decode(
+            r#"{"type":"schema-done","id":4,"truncated":false,"partial":false,"currentSchema":"PUBLIC"}"#,
+        )
+        .expect("schema-done");
+        assert!(matches!(
+            named,
+            Event::SchemaDone { current_schema: Some(ref schema), .. } if schema == "PUBLIC"
+        ));
+        // A driver that cannot say sends null, and an older helper sends nothing at all.
+        for text in [
+            r#"{"type":"schema-done","id":4,"truncated":false,"partial":false,"currentSchema":null}"#,
+            r#"{"type":"schema-done","id":4,"truncated":false,"partial":false,"currentSchema":""}"#,
+            r#"{"type":"schema-done","id":4,"truncated":false,"partial":false}"#,
+        ] {
+            let event = Event::decode(text).expect("schema-done");
+            assert!(matches!(
+                event,
+                Event::SchemaDone {
+                    current_schema: None,
+                    ..
+                }
+            ));
+        }
     }
 }

@@ -400,6 +400,40 @@ pub(crate) struct PathCrumb {
     pub(crate) icon: Option<&'static str>,
 }
 
+/// The crumbs of the status path of a tab: the labels the tab gives when it names no file, and
+/// otherwise the crumbs of its path. The status bar and the tests read the same crumbs.
+pub(crate) fn status_crumbs(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    path: &Path,
+    title: &str,
+    icon: &'static str,
+    labels: Option<&[String]>,
+) -> Vec<PathCrumb> {
+    match labels {
+        Some(labels) => {
+            let last = labels.len().saturating_sub(1);
+            labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| PathCrumb {
+                    label: label.clone(),
+                    folder: None,
+                    icon: (index == last).then_some(icon),
+                })
+                .collect()
+        }
+        None => path_crumbs(root, state_dir, name, path, title, icon),
+    }
+}
+
+/// Whether a file of the state folder is kept by the IDE itself, as the console of a source is:
+/// a scratch is not, because the user writes it.
+fn kept_by_the_ide(path: &Path, state_dir: &Path) -> bool {
+    path.starts_with(state_dir) && !path.starts_with(state_dir.join("scratches"))
+}
+
 /// Folders of `path` under `root`, then the file name.
 fn path_parts(root: &Path, path: &Path) -> Vec<String> {
     let relative = path.strip_prefix(root).unwrap_or(path);
@@ -4301,9 +4335,11 @@ impl Render for TabBarView {
                 .enumerate()
                 .map(|(index, item)| {
                     let status = (item.editor.status)(cx);
+                    // The console of a source is saved by the IDE, so its tab shows no unsaved mark.
+                    let dirty = status.dirty && !kept_by_the_ide(&item.path, workspace.state_dir());
                     (
                         index,
-                        status.dirty,
+                        dirty,
                         status.deleted,
                         item.pinned,
                         item.title.clone(),
@@ -4501,9 +4537,14 @@ impl Render for StatusBarView {
                 workspace.name.clone(),
                 workspace.root.clone(),
                 workspace.state_dir().to_path_buf(),
-                workspace
-                    .active_tab()
-                    .map(|tab| (tab.path.clone(), tab.title.to_string(), tab.icon)),
+                workspace.active_tab().map(|tab| {
+                    (
+                        tab.path.clone(),
+                        tab.title.to_string(),
+                        tab.icon,
+                        tab.editor.path_labels.clone(),
+                    )
+                }),
                 workspace.language_status.clone(),
                 workspace.language_details.is_some(),
                 workspace.language_action,
@@ -4539,7 +4580,15 @@ impl Render for StatusBarView {
             .overflow_hidden()
             .debug_selector(|| "st-path".to_owned());
         let crumbs = match &active {
-            Some((file, title, icon)) => path_crumbs(&root, &state_dir, &name, file, title, icon),
+            Some((file, title, icon, labels)) => status_crumbs(
+                &root,
+                &state_dir,
+                &name,
+                file,
+                title,
+                icon,
+                labels.as_deref(),
+            ),
             // A window without a file names the project alone.
             None => vec![PathCrumb {
                 label: name.to_string(),

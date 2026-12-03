@@ -1447,6 +1447,7 @@ fn open(
         preview,
         bundle,
         can_close: None,
+        path_labels: None,
         on_hidden: Some(Rc::new(move |cx| {
             hidden.update(cx, |view, cx| view.dismiss_popups(cx));
         })),

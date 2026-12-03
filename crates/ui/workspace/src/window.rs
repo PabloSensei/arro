@@ -3427,6 +3427,7 @@ impl Workspace {
             bundle: None,
             can_close: None,
             on_hidden: None,
+            path_labels: None,
         };
         let tab = Tab {
             path,
@@ -3485,6 +3486,17 @@ impl Workspace {
         for tab in self.panes.iter_mut().flat_map(|pane| &mut pane.tabs) {
             if ::platform::path_key(&tab.path) == key {
                 tab.editor.can_close = Some(can_close.clone());
+            }
+        }
+    }
+
+    /// Gives a tab that names no file the labels of its status path, such as the source,
+    /// schema and table of a data tab.
+    pub fn set_tab_path_labels(&mut self, path: &Path, labels: Vec<String>) {
+        let key = ::platform::path_key(path);
+        for tab in self.panes.iter_mut().flat_map(|pane| &mut pane.tabs) {
+            if ::platform::path_key(&tab.path) == key {
+                tab.editor.path_labels = Some(labels.clone());
             }
         }
     }
@@ -3686,13 +3698,14 @@ impl Workspace {
         let Some(tab) = self.active_tab() else {
             return vec![self.name.to_string()];
         };
-        crate::chrome::path_crumbs(
+        crate::chrome::status_crumbs(
             &self.root,
             &self.state_dir,
             &self.name,
             &tab.path,
             &tab.title,
             tab.icon,
+            tab.editor.path_labels.as_deref(),
         )
         .into_iter()
         .map(|crumb| crumb.label)

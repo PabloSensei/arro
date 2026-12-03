@@ -840,6 +840,8 @@ pub struct DatabasePanel {
     /// The schema the console of a source resolves bare names against, chosen in its
     /// toolbar. A source without one uses the first schema of its tree.
     default_schemas: HashMap<SourceId, String>,
+    /// The schema each connection opens to, as the driver names it.
+    current_schemas: HashMap<SourceId, String>,
     /// The sources whose console changed their structure since their schema was read.
     schema_stale: HashSet<SourceId>,
     /// The tables that a reading of the schema has read so far, when the reading follows a
@@ -989,6 +991,7 @@ impl DatabasePanel {
                 tabs_by_query: HashMap::new(),
                 count_ids: HashMap::new(),
                 default_schemas: HashMap::new(),
+                current_schemas: HashMap::new(),
                 schema_stale: HashSet::new(),
                 schema_staged: HashMap::new(),
                 console_history: Vec::new(),
@@ -2244,6 +2247,28 @@ impl DatabasePanel {
         }
     }
 
+    /// Hands an answer of the helper of a source to the panel, as the helper sends it, for the
+    /// window tests.
+    #[cfg(test)]
+    pub(crate) fn answer_for_test(
+        &mut self,
+        source: SourceId,
+        event: Event,
+        cx: &mut Context<Self>,
+    ) {
+        self.event(source, event, cx);
+    }
+
+    /// Starts an attempt to connect a source that the helper answers with `id`, and a reading
+    /// of its schema that waits for the attempt, as the window asks it, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn attempt_for_test(&mut self, source: &SourceId) -> u64 {
+        let id = self.next();
+        self.connect_ids.insert(source.clone(), id);
+        self.schema_loading.insert(source.clone());
+        id
+    }
+
     /// Every request the scripted connection got, with the transaction commands.
     #[cfg(test)]
     pub(crate) fn scripted_commands_for_test(&self) -> Vec<ScriptedCommand> {
@@ -2641,6 +2666,10 @@ impl DatabasePanel {
                     self.connect_ids.remove(&source);
                     // The next attempt asks for the password again.
                     self.connect_refused.insert(source.clone());
+                    // The connection is refused, so no schema is read under the source: the
+                    // reading that waited for it stops, and the error stands in its place.
+                    self.schema_loading.remove(&source);
+                    self.schema_staged.remove(&source);
                     self.errors
                         .insert(source.clone(), format!("The connection failed: {message}"));
                     if driver_refused(&message) {
@@ -2694,11 +2723,22 @@ impl DatabasePanel {
                 cx.notify();
             }
             Event::SchemaDone {
-                truncated, partial, ..
+                truncated,
+                partial,
+                current_schema,
+                ..
             } => {
                 self.schema_loading.remove(&source);
                 if let Some(staged) = self.schema_staged.remove(&source) {
                     self.tables.insert(source.clone(), staged);
+                }
+                match current_schema {
+                    Some(schema) => {
+                        self.current_schemas.insert(source.clone(), schema);
+                    }
+                    None => {
+                        self.current_schemas.remove(&source);
+                    }
                 }
                 self.sync_schema(&source, cx);
                 if truncated || partial {
@@ -2719,6 +2759,9 @@ impl DatabasePanel {
                     .get(&source)
                     .and_then(|session| database::explain_output(&session.output_tail()));
                 self.sessions.remove(&source);
+                // A helper that has ended answers no schema either.
+                self.schema_loading.remove(&source);
+                self.schema_staged.remove(&source);
                 // A helper that ends before it answers the connect command refused the attempt.
                 if self.connect_ids.remove(&source).is_some() {
                     self.connect_refused.insert(source.clone());
@@ -2910,20 +2953,39 @@ impl DatabasePanel {
                 schemas.push(table.schema.clone());
             }
         }
+        // The schema the connection opens to is listed even when no table of it is loaded yet.
+        if let Some(current) = self.current_schemas.get(source)
+            && !current.is_empty()
+            && !schemas
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(current))
+        {
+            schemas.push(current.clone());
+        }
         schemas.sort_by_key(|name| (database::is_system_schema(name), name.to_ascii_lowercase()));
         schemas
     }
 
-    /// The default schema of a source: the one the user chose, or the schema the product
-    /// opens to among the schemas of its tree.
+    /// The default schema of a source: the one the user chose, or the schema the connection
+    /// opens to as the driver names it. A product schema is never the default.
     fn default_schema(&self, source: &SourceId) -> Option<String> {
         if let Some(chosen) = self.default_schemas.get(source) {
             return Some(chosen.clone());
         }
         let schemas = self.schemas_of(source);
+        let current = self.current_schemas.get(source).map(String::as_str);
         match self.sources.iter().find(|known| &known.id == source) {
-            Some(known) => database::default_schema(Dialect::of(known.kind), &known.url, &schemas),
-            None => schemas.into_iter().next(),
+            Some(known) => {
+                database::default_schema(Dialect::of(known.kind), &known.url, &schemas, current)
+            }
+            None => current
+                .filter(|name| !database::is_system_schema(name))
+                .map(str::to_owned)
+                .or_else(|| {
+                    schemas
+                        .into_iter()
+                        .find(|name| !database::is_system_schema(name))
+                }),
         }
     }
 
@@ -4030,6 +4092,10 @@ impl DatabasePanel {
             .read(cx)
             .view_of(&path)
             .and_then(|view| view.downcast::<EditorView>().ok());
+        // A run closes the completion list of the console, which would stay over the result.
+        if let Some(view) = &view {
+            view.update(cx, |view, cx| view.close_completion_list(cx));
+        }
         let text = match view {
             Some(view) => {
                 let selection = view.read(cx).selected_text();
@@ -4253,6 +4319,16 @@ impl DatabasePanel {
         };
         let title = table.name.clone();
         let focus = view.read(cx).focus();
+        // The status path names the source, the schema and the table, as IntelliJ IDEA does.
+        let source_name = self
+            .sources
+            .iter()
+            .find(|known| known.id == source)
+            .map_or_else(|| source.as_str().to_owned(), |known| known.name.clone());
+        let labels: Vec<String> = [source_name, table.schema.clone(), table.name.clone()]
+            .into_iter()
+            .filter(|label| !label.is_empty())
+            .collect();
         workspace.update(cx, |workspace, cx| {
             workspace.open_view_tab(
                 file.clone(),
@@ -4263,6 +4339,7 @@ impl DatabasePanel {
                 window,
                 cx,
             );
+            workspace.set_tab_path_labels(&file, labels);
             // The tab is in place now, so the guard finds it: a close with unsaved edits
             // asks the view instead of dropping them.
             if let Some(weak_view) = guard {
@@ -7930,6 +8007,8 @@ pub(crate) fn run_line(
         }
         return false;
     };
+    // A run closes the completion list of the console, which would stay over the result.
+    view.update(cx, |view, cx| view.close_completion_list(cx));
     let selection = view.read(cx).selected_text();
     let text = selection.or_else(|| {
         view.read(cx)

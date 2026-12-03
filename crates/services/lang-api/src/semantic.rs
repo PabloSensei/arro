@@ -1,6 +1,7 @@
 //! Semantic capabilities. The shapes follow LSP, so a language behind a server needs no
 //! conversion of meaning. Positions are zero-based and count UTF-16 units.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1198,12 +1199,21 @@ pub fn offset_in(text: &str, point: TextPoint) -> usize {
 /// `text` with `edits` applied, all in the coordinates of `text`. For a file that no
 /// buffer holds.
 pub fn apply_to_text(text: &str, edits: &[DocumentEdit]) -> String {
-    let mut ranges: Vec<(usize, usize, &str)> = edits
+    // A server on Windows writes its new text with `\r\n`. A text read for editing has its
+    // line ends turned into `\n`, and writing it turns each `\n` back: the new text must
+    // follow the line ends of the text, or the file gets `\r\r\n` from the edit onward.
+    let crlf = text.contains("\r\n");
+    let mut ranges: Vec<(usize, usize, Cow<'_, str>)> = edits
         .iter()
         .map(|edit| {
             let start = offset_in(text, edit.span.start);
             let end = offset_in(text, edit.span.end).max(start);
-            (start, end, edit.text.as_str())
+            let new_text = if crlf || !edit.text.contains('\r') {
+                Cow::Borrowed(edit.text.as_str())
+            } else {
+                Cow::Owned(edit.text.replace("\r\n", "\n").replace('\r', "\n"))
+            };
+            (start, end, new_text)
         })
         .collect();
     ranges.sort_by_key(|(start, end, _)| (*start, *end));
@@ -1212,7 +1222,7 @@ pub fn apply_to_text(text: &str, edits: &[DocumentEdit]) -> String {
     for (start, end, new_text) in ranges {
         let start = start.max(at);
         out.push_str(&text[at..start]);
-        out.push_str(new_text);
+        out.push_str(&new_text);
         at = end.max(start);
     }
     out.push_str(&text[at..]);
@@ -1247,5 +1257,26 @@ mod tests {
             edit(at(0, 0), at(0, 1), "Old"),
         ];
         assert_eq!(apply_to_text("a\nxy\n", &edits), "Old\nzz\n");
+    }
+
+    #[test]
+    fn the_new_text_follows_the_line_ends_of_the_text() {
+        let edit = |text: &str| DocumentEdit {
+            span: TextSpan {
+                start: at(1, 0),
+                end: at(2, 0),
+            },
+            text: text.to_owned(),
+        };
+        assert_eq!(
+            apply_to_text("a\nb\nc\n", &[edit("x;\r\ny;\r\n")]),
+            "a\nx;\ny;\nc\n",
+            "a text read with `\\n` gets no `\\r` from the server"
+        );
+        assert_eq!(
+            apply_to_text("a\r\nb\r\nc\r\n", &[edit("x;\r\n")]),
+            "a\r\nx;\r\nc\r\n",
+            "a text that keeps `\\r\\n` keeps the server's"
+        );
     }
 }

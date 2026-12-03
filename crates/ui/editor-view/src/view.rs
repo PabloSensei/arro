@@ -2467,6 +2467,13 @@ impl EditorView {
         Some(self.lsp.as_ref()?.note.as_ref()?.text.to_string())
     }
 
+    /// Closes the completion list and what its request brought away. A caller that runs the
+    /// text, such as the SQL console, closes the list so that it does not stay over the result.
+    pub fn close_completion_list(&mut self, cx: &mut Context<Self>) {
+        self.close_completion();
+        cx.notify();
+    }
+
     /// The rows of an open completion list on screen and the selected one. A test reads
     /// them; nothing else does.
     #[cfg(any(test, feature = "test-support"))]

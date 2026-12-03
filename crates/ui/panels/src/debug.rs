@@ -2472,7 +2472,11 @@ impl DebugPanel {
                 |(name, (reference, type_name, value))| editor_view::DebugValue {
                     changed: changed.contains(&name),
                     name,
-                    value: self.display_value(reference, &type_name, &value),
+                    value: self.display_value(
+                        reference,
+                        &type_name,
+                        &debug_values::inline_value(&value),
+                    ),
                 },
             )
             .collect()
