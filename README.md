@@ -45,7 +45,7 @@
 </p>
 
 <p align="center">
-  <img src=".github/readme/demo-ai.gif" alt="Arro in the Nightfall theme: a Claude agent in the AI Sessions panel is asked why owners with no pets show up on the Spring PetClinic search page; it calls the IDE's find_usages, get_type_hierarchy and get_diagnostics tools, asks before it runs the OwnerController tests, then its edit lands in the controller and waits for review with Accept All, Reject All and Review" width="100%">
+  <img src=".github/readme/hero.png" alt="Arro in the Nightfall theme: an AI agent in the AI Sessions panel traces a Spring PetClinic bug through the IDE tools, its edit to the controller waits for review with Accept All, Reject All and Review, and the Git log sits below" width="100%">
 </p>
 
 > [!NOTE]
@@ -69,7 +69,7 @@
       Fast completion with documentation and auto-import, Alt+Enter with quick fixes and intentions and a preview of the change, Ctrl+B that jumps at once, semantic highlighting, parameter name hints, Find Usages, call and type hierarchy, class and sequence diagrams, rename, extract, inline, change signature, safe delete, Structural Search and Replace, live and postfix templates, reformat, optimize imports, Create Test, spell checking of comments, strings and names with fixes through Rename, and per-project inspection levels with suppression on Alt+Enter.
     </td>
     <td width="50%" valign="top">
-      <img src=".github/readme/demo-ide.gif" alt="In the Nightfall theme: Ctrl+N finds OwnerRepository, Ctrl+E goes back to the controller, completion of owners.findBy shows the repository methods with their documentation, and the OwnerControllerTests start in the Tests window">
+      <img src=".github/readme/completion.png" alt="Completion with documentation in the Paper theme">
     </td>
   </tr>
   <tr>
@@ -115,7 +115,7 @@
       Split editors, a terminal with tabs, search and clickable paths, file type icons, folding, sticky lines, highlighting for Python, C, C++, C#, Go, Rust, Scala, PHP, Ruby, Swift, Lua, PowerShell, Protobuf and more, next to Java. An AI Sessions panel runs Claude Code and Codex inside the IDE, and <code>arro-mcp</code> connects any agent to the open project over MCP.
     </td>
     <td width="50%" valign="top">
-      <img src=".github/readme/terminal.png" alt="Split editors and the terminal in the Retro theme">
+      <img src=".github/readme/terminal.png" alt="A Markdown preview and the terminal in the Nightfall theme">
     </td>
   </tr>
 </table>
@@ -215,10 +215,6 @@ The Rust toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). `c
 ## Bowyer, the sibling app
 
 [Bowyer](https://github.com/PabloSensei/bowyer) is one native window for every AI coding agent you run: Claude Code, Codex, OpenCode and DeepSeek sessions, on this computer and over SSH, with a mission control grid, full-text search over every session and permission questions answered on the spot. It is built on the same Rust crates as Arro, and a Claude Code session in Bowyer connects to the Arro window that has its folder open.
-
-<p align="center">
-  <a href="https://github.com/PabloSensei/bowyer"><img src="https://raw.githubusercontent.com/PabloSensei/bowyer/main/.github/readme/mission-control.gif" alt="Bowyer's mission control: several Claude Code and Codex agents stream their tool calls in a grid of cards, and a permission question is answered right on a card" width="100%"></a>
-</p>
 
 ## Support
 
