@@ -226,11 +226,10 @@ fn work_offline_reaches_the_build_tool_command_and_the_server_settings() {
             .any(|pair| pair[0] == "-s" && pair[1] == r"C:\tools\settings.xml"),
         "{args:?}"
     );
-    let opts = window_language::first_tool_vm_options(&spec);
-    assert_eq!(
-        opts,
-        Some("-Xmx2g".to_owned()),
-        "the VM options of the page reach the JVM of the build tool"
+    let opts = window_language::first_tool_vm_options(&spec).unwrap_or_default();
+    assert!(
+        opts.starts_with("-Xmx2g -Dsun.stdout.encoding=UTF-8"),
+        "the VM options of the page reach the JVM of the build tool, before the UTF-8 flags: {opts}"
     );
 
     let config =

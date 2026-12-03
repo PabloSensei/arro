@@ -2993,6 +2993,7 @@ impl ProjectPanel {
             return Some((
                 TestRequest {
                     package: (!package.is_empty()).then_some(package),
+                    path: Some(path.to_path_buf()),
                     ..TestRequest::default()
                 },
                 name,
@@ -3011,6 +3012,7 @@ impl ProjectPanel {
         Some((
             TestRequest {
                 suite: Some(suite),
+                path: Some(path.to_path_buf()),
                 ..TestRequest::default()
             },
             name,
@@ -3608,6 +3610,13 @@ impl ProjectPanel {
             (_, true) => FOLDER_ICON,
             (_, false) => self.icons.icon_for(&row.path),
         }
+    }
+
+    /// The icon of the row of `path`, for a test that checks the icon of a file type.
+    #[cfg(test)]
+    pub fn row_icon_of(&self, path: &Path) -> Option<&'static str> {
+        let index = self.tree.rows().iter().position(|row| row.path == path)?;
+        Some(self.row_icon(index))
     }
 
     /// The title of the window and its toolbar, as the Project window of IDEA shows them:

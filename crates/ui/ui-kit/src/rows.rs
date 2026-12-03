@@ -318,12 +318,16 @@ pub fn crumb(
         .rounded(px(CONTROL_RADIUS))
         .text_size(px(TEXT_SMALL))
         .hover(move |style| style.bg(hover))
-        .children(leading.map(|name| icon_sized(name, ICON, theme)))
-        .child(label.into())
+        .children(leading.map(|name| icon_sized(name, ICON, theme).flex_none()))
+        // The label is cut with an ellipsis once the crumb is made to shrink, as the last crumb
+        // of a narrow path is.
+        .child(div().min_w_0().truncate().child(label.into()))
 }
 
 pub fn crumb_separator(theme: &Theme) -> Img {
-    icon_sized("general/chevronRight", TEXT_SMALL, theme).mx(px(SPACE_XS))
+    icon_sized("general/chevronRight", TEXT_SMALL, theme)
+        .flex_none()
+        .mx(px(SPACE_XS))
 }
 
 /// A text widget on the right of the status bar.

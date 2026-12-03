@@ -70,9 +70,11 @@ const TOOLBAR_WINDOW_GAP: f32 = SPACE_M;
 /// Stop never moves Run or Debug.
 const TOOLBAR_WINDOW_GAP_IDLE: f32 = TOOLBAR_WINDOW_GAP + ICON_BUTTON + SPACE_XS;
 /// What the right side of the toolbar keeps, apart from the run configuration name:
-/// the run group, the divider, the tools, the idle space before the window buttons and
-/// the three window buttons themselves.
-const TOOLBAR_RIGHT_FIXED: f32 = TOOLBAR_CONFIG_FIXED
+/// the run group (Coverage, Profile, the configuration, Run and Debug), the divider, the
+/// tools, the idle space before the window buttons and the three window buttons themselves.
+const TOOLBAR_RIGHT_FIXED: f32 = ICON_BUTTON * 2.
+    + SPACE_XS * 2.
+    + TOOLBAR_CONFIG_FIXED
     + SPACE_XS * 2.
     + ICON_BUTTON * 2.
     + SPACE_L
@@ -86,6 +88,15 @@ const TOOLBAR_LEFT_FIXED: f32 = SPACE_M + SPACE_L + SPACE_XS + SPACE_L;
 const TOOLBAR_PROJECT_FIXED: f32 = SPACE_S * 2. + PROJECT_BADGE + SPACE_XS * 2. + TEXT_SMALL;
 /// What the branch button keeps apart from its name.
 const TOOLBAR_BRANCH_FIXED: f32 = SPACE_S * 2. + ICON + SPACE_XS * 2. + TEXT_SMALL;
+/// The widest a branch button grows: a longer name is cut with an ellipsis, so that the
+/// widgets of the title bar give way before the window buttons leave the window.
+const TOOLBAR_BRANCH_MAX: f32 = 200.;
+/// The narrowest a long branch or configuration name is cut to: the branch gets there first,
+/// then the menu moves to the overflow row, then the configuration gives way.
+const TOOLBAR_NAME_MIN: f32 = 120.;
+/// The same for the run configuration and for the project name.
+const TOOLBAR_CONFIG_MAX: f32 = 220.;
+const TOOLBAR_PROJECT_MAX: f32 = 220.;
 /// What the channel label keeps apart from its text.
 const TOOLBAR_CHANNEL_FIXED: f32 = SPACE_S * 2.;
 /// Space left free before the section that does not fit goes to the overflow row.
@@ -387,6 +398,40 @@ pub(crate) struct PathCrumb {
     pub(crate) label: String,
     pub(crate) folder: Option<PathBuf>,
     pub(crate) icon: Option<&'static str>,
+}
+
+/// The crumbs of the status path of a tab: the labels the tab gives when it names no file, and
+/// otherwise the crumbs of its path. The status bar and the tests read the same crumbs.
+pub(crate) fn status_crumbs(
+    root: &Path,
+    state_dir: &Path,
+    name: &str,
+    path: &Path,
+    title: &str,
+    icon: &'static str,
+    labels: Option<&[String]>,
+) -> Vec<PathCrumb> {
+    match labels {
+        Some(labels) => {
+            let last = labels.len().saturating_sub(1);
+            labels
+                .iter()
+                .enumerate()
+                .map(|(index, label)| PathCrumb {
+                    label: label.clone(),
+                    folder: None,
+                    icon: (index == last).then_some(icon),
+                })
+                .collect()
+        }
+        None => path_crumbs(root, state_dir, name, path, title, icon),
+    }
+}
+
+/// Whether a file of the state folder is kept by the IDE itself, as the console of a source is:
+/// a scratch is not, because the user writes it.
+fn kept_by_the_ide(path: &Path, state_dir: &Path) -> bool {
+    path.starts_with(state_dir) && !path.starts_with(state_dir.join("scratches"))
 }
 
 /// Folders of `path` under `root`, then the file name.
@@ -1170,12 +1215,15 @@ impl Workspace {
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.over_accent)
             .child(initial);
-        let project = toolbar_dropdown(
+        let project = toolbar_dropdown_fitted(
             "t-project",
             Some(badge.into_any_element()),
             self.name.clone(),
+            TOOLBAR_PROJECT_MAX,
             theme,
         )
+        // The name of the project says which window this is: the branch gives way instead.
+        .flex_shrink_0()
         .debug_selector(|| "t-project".to_owned())
         .relative()
         .child(self.t_project_anchor.canvas())
@@ -1197,9 +1245,10 @@ impl Workspace {
             .hover(move |style| style.bg(theme.hover))
             .child(self.info().channel_label())
             .on_click(cx.listener(|this, _, window, cx| this.show_about(window, cx)));
+        let (branch_cap, config_cap) = self.title_caps(window, theme, cx);
         let branch = self.branch.clone().map(|branch| {
             let leading = icon("general/vcs", theme).into_any_element();
-            toolbar_dropdown("t-branch", Some(leading), branch, theme)
+            toolbar_dropdown_fitted("t-branch", Some(leading), branch, branch_cap, theme)
                 .debug_selector(|| "t-branch".to_owned())
                 .relative()
                 .child(self.t_branch_anchor.canvas())
@@ -1249,6 +1298,7 @@ impl Workspace {
         let window_buttons = div()
             .flex()
             .items_center()
+            .flex_none()
             .ml(px(window_gap))
             .on_children_prepainted(move |bounds, _, _| caption_space.record_buttons(&bounds))
             .child(minimize_button(
@@ -1291,6 +1341,7 @@ impl Workspace {
         let tools = div()
             .id("tools-group")
             .debug_selector(|| "tools-group".to_owned())
+            .flex_none()
             .flex()
             .items_center()
             .gap(px(SPACE_XS))
@@ -1301,7 +1352,9 @@ impl Workspace {
             .relative()
             .flex()
             .items_center()
-            .children(controls.then(|| self.run_widget(theme, cx)))
+            .min_w_0()
+            .flex_shrink(1.)
+            .children(controls.then(|| self.run_widget(config_cap, theme, cx)))
             .children(controls.then(|| {
                 div()
                     .w(px(DIVIDER_WIDTH))
@@ -1378,6 +1431,8 @@ impl Workspace {
                     .debug_selector(|| "left-group".to_owned())
                     .flex()
                     .items_center()
+                    .min_w_0()
+                    .flex_shrink(1.)
                     .h_full()
                     .pl(px(if own_chrome() {
                         SPACE_M
@@ -1398,9 +1453,14 @@ impl Workspace {
     }
 
     /// The configuration list, Run, Debug, and Stop while something runs.
-    fn run_widget(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn run_widget(
+        &self,
+        config_cap: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let state = self.run_state(cx);
-        let configs = toolbar_dropdown("t-config", None, state.label(), theme)
+        let configs = toolbar_dropdown_fitted("t-config", None, state.label(), config_cap, theme)
             .debug_selector(|| "t-config".to_owned())
             .relative()
             .child(self.t_config_anchor.canvas())
@@ -1472,6 +1532,7 @@ impl Workspace {
             .debug_selector(|| "run-group".to_owned())
             .flex()
             .items_center()
+            .min_w_0()
             .gap(px(SPACE_XS))
             .child(coverage)
             .child(profile)
@@ -1482,9 +1543,8 @@ impl Workspace {
     }
 
     /// The entries of the configuration menu: the configurations of the project and the
-    /// build command under them. A pick selects the configuration; with `run_on_pick`
-    /// (Alt+Shift+F10) it also runs it, while the dropdown of the button only selects.
-    fn run_menu_entries(&self, run_on_pick: bool, cx: &mut Context<Self>) -> Vec<MenuEntry> {
+    /// build command under them. A pick selects the configuration.
+    fn run_menu_entries(&self, cx: &mut Context<Self>) -> Vec<MenuEntry> {
         let state = self.run_state(cx);
         let weak = cx.weak_entity();
         let mut entries: Vec<MenuEntry> = if state.configs.is_empty() {
@@ -1498,18 +1558,14 @@ impl Workspace {
                 .enumerate()
                 .map(|(index, name)| {
                     let weak = weak.clone();
+                    let icon = state.icons.get(index).copied().unwrap_or("run/run");
                     // A temporary configuration reads like a stored one, as in IDEA: only its
                     // faded icon and the Save row below tell them apart.
                     let entry = MenuEntry::new(name.clone(), move |window, cx| {
-                        weak.update(cx, |this, cx| {
-                            this.select_run(index, window, cx);
-                            if run_on_pick {
-                                this.run_selected(window, cx);
-                            }
-                        })
-                        .ok();
+                        weak.update(cx, |this, cx| this.select_run(index, window, cx))
+                            .ok();
                     })
-                    .icon("run/run")
+                    .icon(icon)
                     .colored_icon();
                     match state.is_temporary(index) {
                         true => entry.faded_icon(),
@@ -1554,30 +1610,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let entries = self.run_menu_entries(false, cx);
+        let entries = self.run_menu_entries(cx);
         match anchor {
             Some(anchor) => self.show_menu_under(anchor, entries, window, cx),
             None => self.show_menu(position, entries, cx),
         }
-    }
-
-    /// Alt+Shift+F10: the menu of the configuration button, under it, with its first row
-    /// highlighted so the arrows and Enter work at once. False when the button is not on
-    /// screen, and the caller opens the palette instead.
-    pub(crate) fn show_run_menu_under_button(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(anchor) = self.t_config_anchor.bounds() else {
-            return false;
-        };
-        let entries = self.run_menu_entries(true, cx);
-        self.show_menu_under(anchor, entries, window, cx);
-        if let Some(Overlay::Menu { entries, state, .. }) = &mut self.overlay {
-            state.move_down(entries);
-        }
-        true
     }
 
     fn show_tab_menu(
@@ -2550,6 +2587,50 @@ impl Workspace {
         f32::from(line.width())
     }
 
+    /// The widest the branch and the run configuration buttons may be. When the whole bar
+    /// does not fit the window, the branch gives way first, down to [`TOOLBAR_NAME_MIN`] (or
+    /// its whole name when that is shorter); then the sections of the menu move to the
+    /// overflow row; only when even that is not enough does the configuration shrink, down to
+    /// the same width.
+    fn title_caps(&self, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> (f32, f32) {
+        let font_size = px(UI_SIZE);
+        let width = |text: &str| Self::text_width(window, text, font_size, theme.text);
+        let branch = self.branch.as_ref().map_or(0., |branch| {
+            (width(branch) + TOOLBAR_BRANCH_FIXED).min(TOOLBAR_BRANCH_MAX)
+        });
+        let state = self.run_state(cx);
+        let config = (width(&state.label()) + TOOLBAR_CONFIG_FIXED).min(TOOLBAR_CONFIG_MAX);
+        let sections = self.main_menu(cx);
+        let menus = sections
+            .iter()
+            .map(|section| width(&section.label) + MENU_ITEM_PADDING)
+            .sum::<f32>()
+            + MENU_ITEM_GAP * sections.len().saturating_sub(1) as f32;
+        let project = (width(&self.name) + TOOLBAR_PROJECT_FIXED).min(TOOLBAR_PROJECT_MAX);
+        let channel = width(self.info().channel_label()) + TOOLBAR_CHANNEL_FIXED;
+        let others = TOOLBAR_RIGHT_FIXED - TOOLBAR_CONFIG_FIXED
+            + project
+            + channel
+            + TOOLBAR_LEFT_FIXED
+            + TOOLBAR_SLACK;
+        let viewport = f32::from(window.viewport_size().width);
+        let branch_floor = branch.min(TOOLBAR_NAME_MIN);
+        let deficit = others + menus + branch + config - viewport;
+        let branch_cap = if deficit <= 0. {
+            TOOLBAR_BRANCH_MAX
+        } else {
+            (branch - deficit).max(branch_floor)
+        };
+        // With every section of the menu in the overflow row and the branch at its floor.
+        let deficit = others + MENU_OVERFLOW_WIDTH + branch_floor + config - viewport;
+        let config_cap = if deficit <= 0. {
+            TOOLBAR_CONFIG_MAX
+        } else {
+            (config - deficit).max(config.min(TOOLBAR_NAME_MIN))
+        };
+        (branch_cap, config_cap)
+    }
+
     /// How many sections fit next to the project, the branch and the run widget. The
     /// sections that do not fit move to the overflow row at the end of the bar.
     fn menu_bar_visible_count(
@@ -2569,14 +2650,17 @@ impl Workspace {
         let total =
             widths.iter().sum::<f32>() + MENU_ITEM_GAP * widths.len().saturating_sub(1) as f32;
         let state = self.run_state(cx);
-        let right =
-            TOOLBAR_RIGHT_FIXED + Self::text_width(window, &state.label(), font_size, theme.text);
-        let project =
-            Self::text_width(window, &self.name, font_size, theme.text) + TOOLBAR_PROJECT_FIXED;
+        let right = TOOLBAR_RIGHT_FIXED
+            + Self::text_width(window, &state.label(), font_size, theme.text)
+                .min(TOOLBAR_CONFIG_MAX - TOOLBAR_CONFIG_FIXED);
+        let project = (Self::text_width(window, &self.name, font_size, theme.text)
+            + TOOLBAR_PROJECT_FIXED)
+            .min(TOOLBAR_PROJECT_MAX);
         let channel = Self::text_width(window, self.info().channel_label(), font_size, theme.text)
             + TOOLBAR_CHANNEL_FIXED;
         let branch = self.branch.as_ref().map_or(0., |branch| {
-            Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED
+            (Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED)
+                .min(self.title_caps(window, theme, cx).0)
         });
         let available = f32::from(window.viewport_size().width)
             - right
@@ -4251,9 +4335,11 @@ impl Render for TabBarView {
                 .enumerate()
                 .map(|(index, item)| {
                     let status = (item.editor.status)(cx);
+                    // The console of a source is saved by the IDE, so its tab shows no unsaved mark.
+                    let dirty = status.dirty && !kept_by_the_ide(&item.path, workspace.state_dir());
                     (
                         index,
-                        status.dirty,
+                        dirty,
                         status.deleted,
                         item.pinned,
                         item.title.clone(),
@@ -4451,9 +4537,14 @@ impl Render for StatusBarView {
                 workspace.name.clone(),
                 workspace.root.clone(),
                 workspace.state_dir().to_path_buf(),
-                workspace
-                    .active_tab()
-                    .map(|tab| (tab.path.clone(), tab.title.to_string(), tab.icon)),
+                workspace.active_tab().map(|tab| {
+                    (
+                        tab.path.clone(),
+                        tab.title.to_string(),
+                        tab.icon,
+                        tab.editor.path_labels.clone(),
+                    )
+                }),
                 workspace.language_status.clone(),
                 workspace.language_details.is_some(),
                 workspace.language_action,
@@ -4486,9 +4577,18 @@ impl Render for StatusBarView {
             .gap(px(SPACE_XS))
             .flex_1()
             .min_w_0()
-            .overflow_hidden();
+            .overflow_hidden()
+            .debug_selector(|| "st-path".to_owned());
         let crumbs = match &active {
-            Some((file, title, icon)) => path_crumbs(&root, &state_dir, &name, file, title, icon),
+            Some((file, title, icon, labels)) => status_crumbs(
+                &root,
+                &state_dir,
+                &name,
+                file,
+                title,
+                icon,
+                labels.as_deref(),
+            ),
             // A window without a file names the project alone.
             None => vec![PathCrumb {
                 label: name.to_string(),
@@ -4496,6 +4596,9 @@ impl Render for StatusBarView {
                 icon: Some("nodes/module"),
             }],
         };
+        // The crumbs of the path, then the declarations at the caret. Only the last crumb shrinks:
+        // a narrow path cuts its end with an ellipsis, and the crumbs before it keep their width.
+        let mut parts = Vec::new();
         for (index, item) in crumbs.into_iter().enumerate() {
             let mut element = crumb(index, item.icon, item.label, &theme);
             if let Some(folder) = item.folder {
@@ -4511,7 +4614,7 @@ impl Render for StatusBarView {
                     },
                 ));
             }
-            path = path.child(crumb_separator(&theme)).child(element);
+            parts.push(element);
         }
         // The declarations around the caret close the path, each with the icon of its kind.
         // A click puts the caret on the declaration.
@@ -4528,6 +4631,15 @@ impl Render for StatusBarView {
                         })
                         .ok();
                 });
+            parts.push(element);
+        }
+        let last = parts.len().saturating_sub(1);
+        for (index, element) in parts.into_iter().enumerate() {
+            let element = if index == last {
+                element.flex_shrink(1.).min_w_0()
+            } else {
+                element
+            };
             path = path.child(crumb_separator(&theme)).child(element);
         }
         let zoom = zoom_notice.map(|text| {

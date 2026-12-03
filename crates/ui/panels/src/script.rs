@@ -1,7 +1,8 @@
 //! `--script` drives the window with the same calls as the mouse and keyboard, so a
 //! scenario runs without taking the real pointer or the focus of the user.
 //!
-//! Steps are separated by `;` or by a line end, paths are relative to the project root:
+//! Steps are separated by `;` or by a line end (`\;` keeps a semicolon in its step, and `type`
+//! enters it as `;`), paths are relative to the project root:
 //! `reveal:src/main`, `open:pom.xml`, `key:ctrl-s`, `type:text`, `theme`, `split`,
 //! `close-tab`, `next-tab`, `dock:left|right|bottom`, `search`, `dismiss`, `wait:MS`,
 //! `agent:claude|codex|acp-codex|acp-claude|mock`, `agent-input:MS`, `wait-agent:MS`,
@@ -48,7 +49,8 @@
 //! `click:SELECTOR` presses the left button in the middle of the element a spot names,
 //! as the mouse does and without the real cursor. The stripe buttons (`stripe-s-project`,
 //! `stripe-s-bookmarks`, ...), the places popup (`places-popup`, `places-empty`), the
-//! notification balloon (`notification`) and the tab of a markdown file (`markdown-mode-*`
+//! notification balloon (`notification`, its buttons `notification-action` for the first and
+//! `notification-action-<id>` for the others) and the tab of a markdown file (`markdown-mode-*`
 //! for the buttons of the modes, `markdown-editor-text` and `markdown-preview-text` for
 //! its two panels) have spots, which a release build records as
 //! well as a debug one. `expect:SELECTOR` and `expect-not:SELECTOR` check that the spot
@@ -222,11 +224,31 @@ fn save_shot(name: &str) -> Result<PathBuf, String> {
 }
 
 pub fn parse_script(script: &str) -> Result<Vec<Step>, String> {
-    let steps = script
-        .split([';', '\n', '\r'])
-        .map(str::trim)
+    let steps = split_steps(script);
+    let steps = steps
+        .iter()
+        .map(|step| step.trim())
         .filter(|step| !step.is_empty() && !step.starts_with('#'));
     steps.map(parse_step).collect()
+}
+
+/// The steps of a script: split at `;` and at line ends. A `;` after a backslash stays in its
+/// step, so `type` can enter the semicolons of code as `\;`.
+fn split_steps(script: &str) -> Vec<String> {
+    let mut steps = vec![String::new()];
+    let mut characters = script.chars().peekable();
+    while let Some(character) = characters.next() {
+        let step = steps.last_mut().expect("one step at least");
+        match character {
+            '\\' if matches!(characters.peek(), Some(';' | '\\')) => {
+                step.push('\\');
+                step.extend(characters.next());
+            }
+            ';' | '\n' | '\r' => steps.push(String::new()),
+            other => step.push(other),
+        }
+    }
+    steps
 }
 
 fn parse_step(step: &str) -> Result<Step, String> {
@@ -427,6 +449,7 @@ fn unescape(text: &str) -> String {
             Some('n') => result.push('\n'),
             Some('t') => result.push('\t'),
             Some('\\') => result.push('\\'),
+            Some(';') => result.push(';'),
             Some(other) => {
                 result.push('\\');
                 result.push(other);
@@ -1103,7 +1126,17 @@ pub fn start(script: &str, window: &mut Window, cx: &mut Context<Workspace>) {
     let steps = match parse_script(script) {
         Ok(steps) => steps,
         Err(error) => {
+            // A script that cannot run would leave the window open until whatever started it
+            // gives up, so the run ends at once with the code of a failed run.
             eprintln!("bad script: {error}");
+            cx.spawn_in(window, async move |this, cx| {
+                this.update_in(cx, |workspace, window, cx| {
+                    workspace.close_window(window, cx)
+                })
+                .ok();
+                exit_failed();
+            })
+            .detach();
             return;
         }
     };
@@ -1508,6 +1541,16 @@ mod tests {
         assert!(!settings.autosave);
         super::apply_setting(&mut settings, "runtime_home", "C:/rt");
         assert_eq!(settings.runtime_home, "C:/rt");
+    }
+
+    #[test]
+    fn an_escaped_semicolon_stays_in_its_step_and_is_typed() {
+        let steps = parse_script("type:a()\\;\\n  b\\;;key:enter\ntype:c\\\\;wait:5").unwrap();
+        assert!(matches!(&steps[0], Step::Type(text) if text == "a();\n  b;"));
+        assert!(matches!(&steps[1], Step::Key(key) if key == "enter"));
+        assert!(matches!(&steps[2], Step::Type(text) if text == "c\\"));
+        assert!(matches!(&steps[3], Step::Wait(_)));
+        assert_eq!(steps.len(), 4);
     }
 
     #[test]

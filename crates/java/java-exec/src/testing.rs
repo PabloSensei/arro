@@ -2,7 +2,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use base::Result;
-use java_project::{BuildEnv, Gradle, Jdk, Maven, TestHook, TestSelection};
+use java_project::{BuildEnv, Gradle, Jdk, Maven, TestHook, TestSelection, module_of_tests};
 use project_model::ProjectModel;
 use runner::{
     CoveragePlan, RunPlan, StartFailure, TestDebug, TestListen, TestProvider, TestRequest,
@@ -130,6 +130,11 @@ impl TestProvider for JavaTestProvider {
     ) -> Result<RunPlan> {
         self.plan_with(model, request, listen, None, None)
             .map(|(plan, _)| plan)
+    }
+
+    fn request_module(&self, model: &ProjectModel, request: &TestRequest) -> Option<String> {
+        let selection = Self::selection(request).ok()?;
+        module_of_tests(model, &selection, request.path.as_deref())
     }
 
     fn debug_plan(

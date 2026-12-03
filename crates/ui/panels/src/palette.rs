@@ -198,6 +198,8 @@ enum Item {
     Setting(&'static str),
     /// A run configuration of the project, by name.
     RunConfig(String),
+    /// The configuration the caret would run, at the top of Choose Run/Debug Configuration.
+    Caret(crate::marks::CaretConfiguration),
     /// A tool window of the Switcher, by id.
     Tool(&'static str),
     /// A tool window of the Recent Files column, by its place in [`Palette::menu_tools`].
@@ -303,6 +305,18 @@ const TOOL_COMMAND_ICONS: [(&str, &str); 12] = [
 /// The words, besides its title, that Find Action matches a command by. The Data Sources window
 /// is also called Data Sources and Drivers, and IDEA's search finds it by that name.
 const COMMAND_ALIASES: [(&str, &str); 1] = [("database.data_sources", "Data Sources and Drivers")];
+
+/// The commands of the Run and Debug menus that the main menu does not show, with the
+/// icon IDEA draws beside each: Run and Run... take the run icon, Debug and Debug... the
+/// debug one, and the context rows the run or debug icon too.
+const RUN_COMMAND_ICONS: [(&str, &str); 6] = [
+    ("workspace::Run", "run/run"),
+    ("workspace::Debug", "run/debug"),
+    ("workspace::ChooseRunConfiguration", "run/run"),
+    ("workspace::ChooseDebugConfiguration", "run/debug"),
+    ("workspace.run_class", "run/run"),
+    ("workspace.debug_class", "run/debug"),
+];
 
 /// The commands that already open a tool window, by tool id. Find Action lists such a
 /// command instead of a second row for the same window, and finds it by the name of the
@@ -692,6 +706,14 @@ fn tool_command_icon(id: &str) -> Option<&'static str> {
         .map(|(_, icon)| *icon)
 }
 
+/// The icon of a command of the Run menu, from [`RUN_COMMAND_ICONS`].
+fn run_command_icon(id: &str) -> Option<&'static str> {
+    RUN_COMMAND_ICONS
+        .iter()
+        .find(|(command, _)| *command == id)
+        .map(|(_, icon)| *icon)
+}
+
 /// The icon of each menu row that runs a command, by the command id, from the rows of the
 /// main menu and of their submenus.
 fn menu_icons(entries: &[MenuEntry]) -> HashMap<String, &'static str> {
@@ -804,6 +826,9 @@ pub struct Palette {
     structure_parents: HashSet<usize>,
     /// The declaration the caret of the editor is in: the File Structure selects it.
     caret_declaration: Option<usize>,
+    /// The editor that had the caret when the popup opened: Choose Run/Debug
+    /// Configuration lists the configuration of its caret first.
+    caret_view: Option<Entity<EditorView>>,
     /// Answers of the symbol sources for the query on screen, by scope and source.
     symbol_batches: HashMap<(usize, usize), Vec<SymbolRow>>,
     serial: usize,
@@ -847,11 +872,37 @@ impl Palette {
                 title: command.title.clone(),
                 search: search_text(command.id, &command.title),
                 shortcut: workspace.shortcut_of_key(command.id),
-                icon: tool_command_icon(command.id)
+                icon: run_command_icon(command.id)
+                    .or_else(|| tool_command_icon(command.id))
                     .or_else(|| menu_icons.get(command.id).copied())
                     .unwrap_or(""),
             })
             .collect();
+        // Find Action names the selected configuration in two more rows, as IDEA does:
+        // Run 'X' and Debug 'X' run and debug it with the keys of Run and Debug.
+        if let Some(selected) = cx
+            .try_global::<crate::script::ActiveRunPanel>()
+            .map(|active| active.0.read(cx).state())
+            .and_then(|state| {
+                state
+                    .selected
+                    .and_then(|index| state.configs.get(index).cloned())
+            })
+        {
+            for (id, verb, icon) in [
+                ("workspace::Run", "Run", "run/run"),
+                ("workspace::Debug", "Debug", "run/debug"),
+            ] {
+                let title = format!("{verb} '{selected}'");
+                actions.push(ActionEntry {
+                    id,
+                    search: title.clone(),
+                    title,
+                    shortcut: workspace.shortcut_of_key(id),
+                    icon,
+                });
+            }
+        }
         // Every tool window is a row of Find Action. A window that already has a command
         // keeps that row, found by the name of the window too and with the key of the
         // window; the others get a row that opens the window itself.
@@ -921,6 +972,9 @@ impl Palette {
             .map(|(_, items)| parents_of(items))
             .unwrap_or_default();
         let weak = cx.weak_entity();
+        let caret_view = workspace
+            .active_editor()
+            .and_then(|(_, view)| view.downcast::<EditorView>().ok());
         let icons = workspace.icons().clone();
         let edited_only = mode == Mode::RecentChanged;
         let store = workspace.store();
@@ -952,6 +1006,7 @@ impl Palette {
                 collapsed: HashSet::new(),
                 structure_parents,
                 caret_declaration,
+                caret_view,
                 symbol_batches: HashMap::new(),
                 serial: 0,
                 navigated: false,
@@ -1659,6 +1714,86 @@ impl Palette {
             .collect()
     }
 
+    /// The rows of Choose Run/Debug Configuration: the configuration of the caret, the
+    /// configurations of the project with the icon of their kind and their number, and
+    /// the dialog at the bottom. The query filters every row but keeps this order.
+    fn choose_run_rows(&self, limit: usize, cx: &App) -> Vec<RowData> {
+        let state = cx
+            .try_global::<crate::script::ActiveRunPanel>()
+            .map(|active| active.0.read(cx).state())
+            .unwrap_or_default();
+        let query = self.query.text.trim();
+        let mut matcher = NameMatcher::new();
+        matcher.set_pattern(query);
+        let matches = |matcher: &mut NameMatcher, name: &str| {
+            query.is_empty() || matcher.classify(name).is_some()
+        };
+        let mut rows = Vec::new();
+        if let Some(context) = self.caret_configuration(cx)
+            && matches(&mut matcher, &context.title)
+        {
+            rows.push(RowData {
+                title: context.title.clone(),
+                detail: String::new(),
+                icon: context.icon,
+                shortcut: None,
+                indent: 0,
+                toggle: None,
+                matched: Vec::new(),
+                item: Some(Item::Caret(context)),
+            });
+        }
+        let configs: Vec<(usize, SharedString, &'static str)> = state
+            .configs
+            .iter()
+            .enumerate()
+            .map(|(index, name)| {
+                let icon = state.icons.get(index).copied().unwrap_or("run/run");
+                (index, name.clone(), icon)
+            })
+            .collect();
+        let found: Vec<(usize, SharedString, &'static str)> = if query.is_empty() {
+            configs
+        } else {
+            let mut ranker = NameMatcher::new();
+            let matcher: &mut dyn FuzzyMatcher = &mut ranker;
+            rank(matcher, query, configs, |(_, name, _)| name.as_str(), limit)
+                .into_iter()
+                .map(|ranked| ranked.item)
+                .collect()
+        };
+        rows.extend(found.into_iter().map(|(index, name, icon)| RowData {
+            title: name.to_string(),
+            detail: String::new(),
+            icon,
+            shortcut: Some((index + 1).to_string()),
+            indent: 0,
+            toggle: None,
+            matched: Vec::new(),
+            item: Some(Item::RunConfig(name.to_string())),
+        }));
+        let edit = "Edit Configurations...";
+        if matches(&mut matcher, edit) {
+            rows.push(RowData {
+                title: edit.to_owned(),
+                detail: String::new(),
+                icon: "general/settings",
+                shortcut: None,
+                indent: 0,
+                toggle: None,
+                matched: Vec::new(),
+                item: Some(Item::Action("run.edit_configurations")),
+            });
+        }
+        rows
+    }
+
+    /// The configuration the caret of the active editor would run, when a file is open.
+    fn caret_configuration(&self, cx: &App) -> Option<crate::marks::CaretConfiguration> {
+        let view = self.caret_view.as_ref()?;
+        crate::marks::context_at_caret(view.read(cx), cx)
+    }
+
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.rebuild_keeping(false, cx);
     }
@@ -1722,7 +1857,8 @@ impl Palette {
                 rows.extend(self.tool_rows());
             }
             Mode::Structure => rows = self.structure_rows(),
-            Mode::RunAnything | Mode::ChooseRun { .. } => rows = self.run_rows(MAX_ROWS, cx),
+            Mode::RunAnything => rows = self.run_rows(MAX_ROWS, cx),
+            Mode::ChooseRun { .. } => rows = self.choose_run_rows(MAX_ROWS, cx),
             Mode::Everywhere(tab) => {
                 if self.command_query() {
                     rows = self.command_rows();
@@ -1953,6 +2089,22 @@ impl Palette {
             .filter(|row| matches!(row.item, Some(Item::Action(_))))
             .map(|row| (row.title.clone(), row.shortcut.clone(), row.icon))
             .collect()
+    }
+
+    /// The rows of Choose Run/Debug Configuration with the number and the icon of each,
+    /// for tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn run_rows_text(&self) -> Vec<(String, Option<String>, &'static str)> {
+        self.rows
+            .iter()
+            .map(|row| (row.title.clone(), row.shortcut.clone(), row.icon))
+            .collect()
+    }
+
+    /// Whether the popup is the debug chooser, for tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn is_debug_chooser(&self) -> bool {
+        matches!(self.mode, Mode::ChooseRun { debug: true })
     }
 
     /// The rows of the New menu on screen with the group label at their right edge and the
@@ -2461,6 +2613,11 @@ impl Palette {
                             workspace.show_tool(RUN_TOOL, window, cx);
                         }
                     }
+                    Item::Caret(context) => {
+                        let debug_here =
+                            debug || matches!(self.mode, Mode::ChooseRun { debug: true });
+                        crate::marks::launch_context(context, workspace, window, cx, debug_here);
+                    }
                 }
             })
             .ok();
@@ -2552,9 +2709,11 @@ impl Palette {
                 .into_any_element(),
             _ if declaration => div().into_any_element(),
             // The path or the key stands at the right edge; a long path shrinks and is cut with
-            // an ellipsis instead of running past the row.
+            // an ellipsis instead of running past the row. A path that fills the row keeps SPACE_M
+            // after the name, as IDEA draws the path of a file beside its name.
             _ => div()
                 .debug_selector(move || format!("palette-detail-{index}"))
+                .ml(px(SPACE_M))
                 .min_w_0()
                 .truncate()
                 .text_color(theme.text_secondary)
@@ -2713,9 +2872,13 @@ impl Render for Palette {
         // The popups with two columns are as tall as their taller column, up to HEIGHT. Each of
         // them has a key of its own, because the window keeps the size of each key.
         let columns = self.has_columns();
+        // Choose Run/Debug Configuration is as tall as its short list, as the popup of IDEA
+        // is, and keeps a size of its own.
+        let fit_content = matches!(self.mode, Mode::ChooseRun { .. });
         let key: &'static str = match self.mode {
             Mode::Switcher => "switcher",
             Mode::Recent | Mode::RecentChanged => "recent",
+            Mode::ChooseRun { .. } => "choose-config",
             _ => "palette",
         };
         let mut top = f32::from(viewport.height) * 0.205;
@@ -2728,7 +2891,7 @@ impl Render for Palette {
             left: (f32::from(viewport.width) - WIDTH) / 2.,
             top,
             width: WIDTH,
-            height: (!columns).then_some(HEIGHT),
+            height: (!columns && !fit_content).then_some(HEIGHT),
         };
         let query = self.query.clone();
         // The popups with columns show their query line only once something is typed.
@@ -3126,8 +3289,8 @@ impl Render for Palette {
                 key,
                 place: first,
                 min: (MIN_WIDTH, MIN_HEIGHT),
-                content_height: columns,
-                max_height: columns.then_some(HEIGHT),
+                content_height: columns || fit_content,
+                max_height: (columns || fit_content).then_some(HEIGHT),
             },
             body,
             window,

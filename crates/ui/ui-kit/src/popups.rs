@@ -1068,10 +1068,12 @@ pub fn notification(
         } else {
             format!("notification-action-{}", action.id)
         };
+        let spot = selector.clone();
         buttons.push(
             div()
                 .id(("notification-action", index))
                 .debug_selector(move || selector.clone())
+                .relative()
                 .flex_none()
                 .h(px(24.))
                 .px(px(SPACE_M))
@@ -1081,7 +1083,8 @@ pub fn notification(
                 .text_color(theme.accent)
                 .hover(move |style| style.bg(hover))
                 .on_click(action.on_click)
-                .child(action.label),
+                .child(action.label)
+                .child(script_spot(scripted, spot)),
         );
     }
     popup_frame(theme)

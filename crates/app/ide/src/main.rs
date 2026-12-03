@@ -36,6 +36,9 @@ mod panic_log;
 type FileContent = fn(&Path, &Path, &str) -> String;
 
 fn file_icons() -> FileIcons {
+    // A Java file takes the icon of the type it declares; the index reads the type in the
+    // background, so a frame never reads the file for it.
+    workspace::set_content_icons(workspace::ContentIcons::new("java", java_lang::file_icon));
     let mut icons = FileIcons {
         by_name: vec![
             (".gitignore", "fileTypes/gitignore"),
@@ -794,6 +797,7 @@ fn main() -> ExitCode {
                     .collect(),
                 symbols_for: java_lang::symbols_for,
                 extra_sources: Vec::new(),
+                content_icons: workspace::content_icons(),
             };
             let cache = panels::CacheLocations {
                 server: Some(java_lang::project_state_dir(

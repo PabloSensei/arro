@@ -74,6 +74,8 @@ fn tables() -> Vec<&'static [workspace::KeyRow]> {
         crate::items::KEYS,
         crate::plugins::KEYS,
         crate::bookmarks::KEYS,
+        crate::console_selection::KEYS,
+        crate::database_panel::KEYS,
     ]
 }
 

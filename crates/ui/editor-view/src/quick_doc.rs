@@ -31,6 +31,13 @@ const HOVER_LEAVE_DELAY: Duration = Duration::from_millis(300);
 /// The widest the popup gets.
 const MAX_WIDTH: f32 = 600.;
 const MIN_WIDTH: f32 = 320.;
+/// How deep the blocks of a text nest before the rest of it is read as a line: a list in
+/// a quote in a list and so on. Real documentation rarely goes past three, and a bound
+/// keeps a pathological answer from growing the stack of the reader and the drawer.
+pub(crate) const MAX_NESTING: usize = 8;
+/// How deep the runs of a line nest before the rest of them read as plain text: emphasis
+/// in a link in emphasis and so on.
+const MAX_INLINE_NESTING: usize = 16;
 /// The room the buttons of the popup take on its right, with a gap to the text.
 const BUTTONS_ROOM: f32 = ICON_BUTTON * 2. + SPACE_XS * 2. + SPACE_S;
 
@@ -246,6 +253,10 @@ enum Reading {
 }
 
 fn parse_blocks(text: &str, reading: Reading) -> (Vec<DocBlock>, Vec<usize>) {
+    parse_blocks_at(text, reading, 0)
+}
+
+fn parse_blocks_at(text: &str, reading: Reading, depth: usize) -> (Vec<DocBlock>, Vec<usize>) {
     let normalized = (reading == Reading::Answer).then(|| html_to_markdown(text));
     let source = normalized.as_deref().unwrap_or(text);
     let fallback = || {
@@ -267,7 +278,7 @@ fn parse_blocks(text: &str, reading: Reading) -> (Vec<DocBlock>, Vec<usize>) {
     };
     let mut blocks = Vec::new();
     let mut lines = Vec::new();
-    push_blocks(&root.children, &mut blocks, &mut lines, reading);
+    push_blocks(&root.children, &mut blocks, &mut lines, reading, depth);
     (blocks, lines)
 }
 
@@ -276,6 +287,7 @@ fn push_blocks(
     blocks: &mut Vec<DocBlock>,
     lines: &mut Vec<usize>,
     reading: Reading,
+    depth: usize,
 ) {
     // The cursor is a node and a byte offset in its value: a `<details>` tag that closes in the
     // middle of an HTML block leaves the rest of that block to the blocks after it.
@@ -287,7 +299,7 @@ fn push_blocks(
             .map_or(0, |position| position.start.line.saturating_sub(1));
         let before = blocks.len();
         if let Some(read) = (reading == Reading::File)
-            .then(|| details_at(nodes, index, offset))
+            .then(|| details_at(nodes, index, offset, depth))
             .flatten()
         {
             blocks.push(read.block);
@@ -300,23 +312,23 @@ fn push_blocks(
         match node {
             mdast::Node::Paragraph(paragraph) => {
                 if reading == Reading::Answer
-                    && let Some(name) = section_of(paragraph.children.first())
+                    && let Some(name) = section_of(paragraph.children.first(), depth)
                 {
                     blocks.push(section_block(
                         name,
-                        section_entries(&paragraph.children[1..]),
+                        section_entries(&paragraph.children[1..], depth),
                     ));
                 } else if let Some((alt, url)) = single_image(&paragraph.children) {
                     blocks.push(DocBlock::Image { alt, url });
                 } else {
-                    let inlines = inlines_of(&paragraph.children, reading);
+                    let inlines = inlines_of(&paragraph.children, reading, depth);
                     if !inlines.is_empty() {
                         blocks.push(DocBlock::Paragraph(inlines));
                     }
                 }
             }
             mdast::Node::Heading(heading) => {
-                let text = inlines_of(&heading.children, reading);
+                let text = inlines_of(&heading.children, reading, depth);
                 if !text.is_empty() {
                     blocks.push(DocBlock::Heading {
                         level: usize::from(heading.depth).clamp(1, 6),
@@ -333,13 +345,13 @@ fn push_blocks(
                     };
                     // A section of an answer is a block of its own, without a bullet.
                     if reading == Reading::Answer
-                        && let Some(section) = section_item(item)
+                        && let Some(section) = section_item(item, depth)
                     {
                         push_list(blocks, list, &mut items, &mut nested);
                         blocks.push(section);
                         continue;
                     }
-                    let (inlines, below) = list_item(item, reading);
+                    let (inlines, below) = list_item(item, reading, depth);
                     if !inlines.is_empty() || !below.is_empty() {
                         items.push(inlines);
                         nested.push(below);
@@ -353,17 +365,30 @@ fn push_blocks(
                 spans: Vec::new(),
             }),
             mdast::Node::Table(table) => {
-                if let Some(block) = table_block(table, reading) {
+                if let Some(block) = table_block(table, reading, depth) {
                     blocks.push(block);
                 }
             }
             mdast::Node::ThematicBreak(_) => blocks.push(DocBlock::Divider),
             mdast::Node::Blockquote(quote) => {
-                let mut inner = Vec::new();
-                let mut inner_lines = Vec::new();
-                push_blocks(&quote.children, &mut inner, &mut inner_lines, reading);
-                if !inner.is_empty() {
-                    blocks.push(DocBlock::Quote(inner));
+                if depth + 1 >= MAX_NESTING {
+                    let text = nodes_text(&quote.children);
+                    if !text.is_empty() {
+                        blocks.push(DocBlock::Paragraph(vec![DocInline::Text(text)]));
+                    }
+                } else {
+                    let mut inner = Vec::new();
+                    let mut inner_lines = Vec::new();
+                    push_blocks(
+                        &quote.children,
+                        &mut inner,
+                        &mut inner_lines,
+                        reading,
+                        depth + 1,
+                    );
+                    if !inner.is_empty() {
+                        blocks.push(DocBlock::Quote(inner));
+                    }
                 }
             }
             mdast::Node::Html(html) => html_blocks(&html.value[offset..], reading, blocks),
@@ -408,7 +433,12 @@ struct DetailsRead {
 /// The `<details>` block that opens at `offset` in the HTML node `nodes[index]`, `None` when
 /// the text there does not open one. Its closing tag is the one that balances the opening
 /// tags after it, so a block that holds other blocks closes at its own tag.
-fn details_at(nodes: &[mdast::Node], index: usize, offset: usize) -> Option<DetailsRead> {
+fn details_at(
+    nodes: &[mdast::Node],
+    index: usize,
+    offset: usize,
+    depth: usize,
+) -> Option<DetailsRead> {
     let mdast::Node::Html(opener) = nodes.get(index)? else {
         return None;
     };
@@ -437,7 +467,7 @@ fn details_at(nodes: &[mdast::Node], index: usize, offset: usize) -> Option<Deta
     match split_summary(first) {
         Some((text, rest)) => {
             summary = Some(text);
-            push_text(&mut body, &rest);
+            push_text(&mut body, &rest, depth + 1);
         }
         None => {
             // The summary may be the first line of the next HTML block.
@@ -455,11 +485,11 @@ fn details_at(nodes: &[mdast::Node], index: usize, offset: usize) -> Option<Deta
             match split {
                 Some((text, rest)) => {
                     summary = Some(text);
-                    push_text(&mut body, &rest);
+                    push_text(&mut body, &rest, depth + 1);
                     summary_node = Some(index + 1);
                     middle = index + 2;
                 }
-                None => push_text(&mut body, first),
+                None => push_text(&mut body, first, depth + 1),
             }
         }
     }
@@ -470,6 +500,7 @@ fn details_at(nodes: &[mdast::Node], index: usize, offset: usize) -> Option<Deta
             &mut body,
             &mut Vec::new(),
             Reading::File,
+            depth + 1,
         );
     }
     if let Some((node, at, _)) = closer
@@ -477,7 +508,7 @@ fn details_at(nodes: &[mdast::Node], index: usize, offset: usize) -> Option<Deta
         && Some(node) != summary_node
         && let mdast::Node::Html(html) = &nodes[node]
     {
-        push_text(&mut body, &html.value[..at]);
+        push_text(&mut body, &html.value[..at], depth + 1);
     }
     let mut summary = trim_inlines(html_inlines(summary.unwrap_or_default(), Reading::File));
     if summary.is_empty() {
@@ -561,9 +592,16 @@ fn has_word(tag: &str, word: &str) -> bool {
 
 /// Adds the blocks of a fragment of markdown, such as the body of a `<details>` block that
 /// is written on the line of its tag.
-fn push_text(out: &mut Vec<DocBlock>, text: &str) {
+fn push_text(out: &mut Vec<DocBlock>, text: &str, depth: usize) {
+    if depth >= MAX_NESTING {
+        let text = text.trim();
+        if !text.is_empty() {
+            out.push(DocBlock::Paragraph(vec![DocInline::Text(text.to_owned())]));
+        }
+        return;
+    }
     if !text.trim().is_empty() {
-        out.extend(parse_blocks(text, Reading::File).0);
+        out.extend(parse_blocks_at(text, Reading::File, depth).0);
     }
 }
 
@@ -676,7 +714,7 @@ fn single_image(nodes: &[mdast::Node]) -> Option<(String, String)> {
 
 /// A table of the answer: the first row is the header, the alignment of a column comes
 /// from the separators under it.
-fn table_block(table: &mdast::Table, reading: Reading) -> Option<DocBlock> {
+fn table_block(table: &mdast::Table, reading: Reading, depth: usize) -> Option<DocBlock> {
     let mut rows = Vec::new();
     for child in &table.children {
         let mdast::Node::TableRow(row) = child else {
@@ -687,7 +725,7 @@ fn table_block(table: &mdast::Table, reading: Reading) -> Option<DocBlock> {
             let mdast::Node::TableCell(cell) = cell else {
                 continue;
             };
-            cells.push(inlines_of(&cell.children, reading));
+            cells.push(inlines_of(&cell.children, reading, depth));
         }
         rows.push(cells);
     }
@@ -714,10 +752,14 @@ fn table_block(table: &mdast::Table, reading: Reading) -> Option<DocBlock> {
 /// The line of a list item and the blocks under it. A file keeps what is under the line
 /// as blocks, such as a nested list or a second paragraph; an answer keeps all of it in
 /// the line, as it always has.
-fn list_item(item: &mdast::ListItem, reading: Reading) -> (Vec<DocInline>, Vec<DocBlock>) {
+fn list_item(
+    item: &mdast::ListItem,
+    reading: Reading,
+    depth: usize,
+) -> (Vec<DocInline>, Vec<DocBlock>) {
     if reading == Reading::Answer {
         let mut inlines = Vec::new();
-        collect_item(item, &mut inlines);
+        collect_item(item, &mut inlines, depth);
         return (inlines, Vec::new());
     }
     let mut inlines = Vec::new();
@@ -729,17 +771,34 @@ fn list_item(item: &mdast::ListItem, reading: Reading) -> (Vec<DocInline>, Vec<D
     // that a `<details>` block can close in a later node of the item.
     let mut rest = item.children.as_slice();
     if let Some(mdast::Node::Paragraph(paragraph)) = rest.first() {
-        merge(&mut inlines, inlines_of(&paragraph.children, reading));
+        merge(
+            &mut inlines,
+            inlines_of(&paragraph.children, reading, depth),
+        );
         rest = &rest[1..];
     }
     let mut below = Vec::new();
-    push_blocks(rest, &mut below, &mut Vec::new(), reading);
+    if depth + 1 >= MAX_NESTING {
+        let text = nodes_text(rest);
+        if !text.is_empty() {
+            below.push(DocBlock::Paragraph(vec![DocInline::Text(text)]));
+        }
+    } else {
+        push_blocks(rest, &mut below, &mut Vec::new(), reading, depth + 1);
+    }
     (inlines, below)
 }
 
 /// A list item of an answer: its text in one line, the nested items included. A task item
 /// starts with its mark.
-fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
+fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>, depth: usize) {
+    if depth + 1 >= MAX_NESTING {
+        let text = nodes_text(&item.children);
+        if !text.is_empty() {
+            merge(inlines, vec![DocInline::Text(text)]);
+        }
+        return;
+    }
     if let Some(checked) = item.checked {
         let mark = if checked { "\u{2611} " } else { "\u{2610} " };
         merge(inlines, vec![DocInline::Text(mark.to_owned())]);
@@ -747,7 +806,10 @@ fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
     for node in &item.children {
         match node {
             mdast::Node::Paragraph(paragraph) => {
-                merge(inlines, inlines_of(&paragraph.children, Reading::Answer));
+                merge(
+                    inlines,
+                    inlines_of(&paragraph.children, Reading::Answer, depth),
+                );
             }
             mdast::Node::List(list) => {
                 // The nested items follow the line of the item, a space after it and a comma
@@ -760,7 +822,7 @@ fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
                             merge(inlines, vec![DocInline::Text(gap.to_owned())]);
                         }
                         first = false;
-                        collect_item(item, inlines);
+                        collect_item(item, inlines, depth + 1);
                     }
                 }
             }
@@ -774,15 +836,42 @@ fn collect_item(item: &mdast::ListItem, inlines: &mut Vec<DocInline>) {
     }
 }
 
-fn inlines_of(nodes: &[mdast::Node], reading: Reading) -> Vec<DocInline> {
+fn inlines_of(nodes: &[mdast::Node], reading: Reading, depth: usize) -> Vec<DocInline> {
     if reading == Reading::Answer {
-        return answer_inlines(nodes);
+        return answer_inlines(nodes, depth);
     }
     let mut inlines = Vec::new();
     for node in nodes {
-        push_inline(node, &mut inlines, reading);
+        push_inline(node, &mut inlines, reading, depth);
     }
     inlines
+}
+
+/// The plain text of the children of a node and everything under them, for the places where
+/// the reading stops at the nesting limit: the words stay and the structure deeper than the
+/// limit does not.
+fn nodes_text(nodes: &[mdast::Node]) -> String {
+    let mut out = String::new();
+    let mut stack: Vec<&mdast::Node> = nodes.iter().rev().collect();
+    while let Some(node) = stack.pop() {
+        match node {
+            mdast::Node::Text(text) => out.push_str(&text.value),
+            mdast::Node::InlineCode(code) => {
+                out.push_str(&code.value);
+                out.push(' ');
+            }
+            mdast::Node::Code(code) => {
+                out.push_str(&code.value);
+                out.push(' ');
+            }
+            mdast::Node::Break(_) => out.push('\n'),
+            _ => {}
+        }
+        if let Some(children) = node.children() {
+            stack.extend(children.iter().rev());
+        }
+    }
+    collapse_spaces(&out).trim().to_owned()
 }
 
 /// The sections that a server writes under a bold label with a colon, such as
@@ -811,7 +900,7 @@ enum AnswerPart {
 
 /// The pieces of a paragraph of an answer. The text of a run keeps its spaces until it is
 /// collapsed, and each line end of a text is a soft break.
-fn answer_parts(nodes: &[mdast::Node]) -> Vec<AnswerPart> {
+fn answer_parts(nodes: &[mdast::Node], depth: usize) -> Vec<AnswerPart> {
     let mut parts = Vec::new();
     for node in nodes {
         match node {
@@ -829,7 +918,7 @@ fn answer_parts(nodes: &[mdast::Node]) -> Vec<AnswerPart> {
             mdast::Node::Break(_) => parts.push(AnswerPart::Hard),
             other => {
                 let mut runs = Vec::new();
-                push_inline(other, &mut runs, Reading::Answer);
+                push_inline(other, &mut runs, Reading::Answer, depth);
                 for run in runs {
                     match run {
                         // A line break tag of an HTML piece is a hard break.
@@ -855,8 +944,8 @@ fn answer_parts(nodes: &[mdast::Node]) -> Vec<AnswerPart> {
 /// The runs of a paragraph of an answer. A line end of the text is a space, as in CommonMark,
 /// except that a label keeps its line break, and so do the lines after the label: they are the
 /// entries under it.
-fn answer_inlines(nodes: &[mdast::Node]) -> Vec<DocInline> {
-    let parts = answer_parts(nodes);
+fn answer_inlines(nodes: &[mdast::Node], depth: usize) -> Vec<DocInline> {
+    let parts = answer_parts(nodes, depth);
     // The text of each line, the lines being the parts between two breaks of any kind.
     let mut lines = vec![String::new()];
     for part in &parts {
@@ -936,11 +1025,11 @@ fn push_line_break(out: &mut Vec<DocInline>) {
 }
 
 /// The name of the section that a bold label opens, such as `Parameters` for `**Parameters:**`.
-fn section_of(node: Option<&mdast::Node>) -> Option<&'static str> {
+fn section_of(node: Option<&mdast::Node>, depth: usize) -> Option<&'static str> {
     let mdast::Node::Strong(strong) = node? else {
         return None;
     };
-    let label = plain_inlines(&inlines_of(&strong.children, Reading::Answer));
+    let label = plain_inlines(&inlines_of(&strong.children, Reading::Answer, depth + 1));
     let name = label.trim().strip_suffix(':')?.trim();
     SECTIONS
         .into_iter()
@@ -949,9 +1038,9 @@ fn section_of(node: Option<&mdast::Node>) -> Option<&'static str> {
 
 /// The entries under the label of a section in the paragraph of the label: each line of the
 /// paragraph is one entry.
-fn section_entries(nodes: &[mdast::Node]) -> Vec<Vec<DocInline>> {
+fn section_entries(nodes: &[mdast::Node], depth: usize) -> Vec<Vec<DocInline>> {
     let mut entries = vec![Vec::new()];
-    for part in answer_parts(nodes) {
+    for part in answer_parts(nodes, depth) {
         let entry = entries.last_mut().expect("an entry is open");
         match part {
             AnswerPart::Soft | AnswerPart::Hard => entries.push(Vec::new()),
@@ -966,29 +1055,29 @@ fn section_entries(nodes: &[mdast::Node]) -> Vec<Vec<DocInline>> {
 
 /// The section that a list item opens: the label and the text after it are its first
 /// entries, and each nested item is an entry of its own. `None` when the item opens no section.
-fn section_item(item: &mdast::ListItem) -> Option<DocBlock> {
+fn section_item(item: &mdast::ListItem, depth: usize) -> Option<DocBlock> {
     let mdast::Node::Paragraph(paragraph) = item.children.first()? else {
         return None;
     };
-    let name = section_of(paragraph.children.first())?;
-    let mut entries = section_entries(&paragraph.children[1..]);
+    let name = section_of(paragraph.children.first(), depth)?;
+    let mut entries = section_entries(&paragraph.children[1..], depth);
     for node in &item.children[1..] {
         match node {
             mdast::Node::List(list) => {
                 for child in &list.children {
                     if let mdast::Node::ListItem(nested) = child {
                         let mut runs = Vec::new();
-                        collect_item(nested, &mut runs);
+                        collect_item(nested, &mut runs, depth + 1);
                         entries.push(runs);
                     }
                 }
             }
             mdast::Node::Paragraph(paragraph) => {
-                entries.extend(section_entries(&paragraph.children));
+                entries.extend(section_entries(&paragraph.children, depth));
             }
             other => {
                 let mut runs = Vec::new();
-                push_inline(other, &mut runs, Reading::Answer);
+                push_inline(other, &mut runs, Reading::Answer, depth);
                 entries.push(runs);
             }
         }
@@ -1101,38 +1190,90 @@ fn collapse_spaces(text: &str) -> String {
     out
 }
 
-fn push_inline(node: &mdast::Node, out: &mut Vec<DocInline>, reading: Reading) {
+fn push_inline(node: &mdast::Node, out: &mut Vec<DocInline>, reading: Reading, depth: usize) {
     match node {
         mdast::Node::Text(text) => {
             merge(out, vec![DocInline::Text(text_run(&text.value, reading))]);
         }
-        mdast::Node::Strong(strong) => merge(
-            out,
-            vec![DocInline::Strong(inlines_of(&strong.children, reading))],
-        ),
-        mdast::Node::Emphasis(emphasis) => merge(
-            out,
-            vec![DocInline::Emphasis(inlines_of(&emphasis.children, reading))],
-        ),
-        mdast::Node::Delete(delete) => merge(
-            out,
-            vec![DocInline::Emphasis(inlines_of(&delete.children, reading))],
-        ),
+        mdast::Node::Strong(strong) => {
+            if depth >= MAX_INLINE_NESTING {
+                for child in &strong.children {
+                    push_inline(child, out, reading, depth);
+                }
+            } else {
+                merge(
+                    out,
+                    vec![DocInline::Strong(inlines_of(
+                        &strong.children,
+                        reading,
+                        depth + 1,
+                    ))],
+                );
+            }
+        }
+        mdast::Node::Emphasis(emphasis) => {
+            if depth >= MAX_INLINE_NESTING {
+                for child in &emphasis.children {
+                    push_inline(child, out, reading, depth);
+                }
+            } else {
+                merge(
+                    out,
+                    vec![DocInline::Emphasis(inlines_of(
+                        &emphasis.children,
+                        reading,
+                        depth + 1,
+                    ))],
+                );
+            }
+        }
+        mdast::Node::Delete(delete) => {
+            if depth >= MAX_INLINE_NESTING {
+                for child in &delete.children {
+                    push_inline(child, out, reading, depth);
+                }
+            } else {
+                merge(
+                    out,
+                    vec![DocInline::Emphasis(inlines_of(
+                        &delete.children,
+                        reading,
+                        depth + 1,
+                    ))],
+                );
+            }
+        }
         mdast::Node::InlineCode(code) => merge(out, vec![DocInline::Code(code.value.clone())]),
-        mdast::Node::Link(link) => merge(
-            out,
-            vec![DocInline::Link {
-                text: inlines_of(&link.children, reading),
-                url: link.url.clone(),
-            }],
-        ),
-        mdast::Node::LinkReference(link) => merge(
-            out,
-            vec![DocInline::Link {
-                text: inlines_of(&link.children, reading),
-                url: String::new(),
-            }],
-        ),
+        mdast::Node::Link(link) => {
+            if depth >= MAX_INLINE_NESTING {
+                for child in &link.children {
+                    push_inline(child, out, reading, depth);
+                }
+            } else {
+                merge(
+                    out,
+                    vec![DocInline::Link {
+                        text: inlines_of(&link.children, reading, depth + 1),
+                        url: link.url.clone(),
+                    }],
+                );
+            }
+        }
+        mdast::Node::LinkReference(link) => {
+            if depth >= MAX_INLINE_NESTING {
+                for child in &link.children {
+                    push_inline(child, out, reading, depth);
+                }
+            } else {
+                merge(
+                    out,
+                    vec![DocInline::Link {
+                        text: inlines_of(&link.children, reading, depth + 1),
+                        url: String::new(),
+                    }],
+                );
+            }
+        }
         // A picture by reference shows its text: the address is not in the line.
         mdast::Node::ImageReference(image) => {
             merge(out, vec![DocInline::Text(image.alt.clone())]);
@@ -1393,13 +1534,14 @@ fn table_columns(
 /// The plain text of a run, for the block walkers and for the preview of a file.
 pub(crate) fn plain_inlines(inlines: &[DocInline]) -> String {
     let mut out = String::new();
-    for inline in inlines {
+    let mut stack: Vec<&DocInline> = inlines.iter().rev().collect();
+    while let Some(inline) = stack.pop() {
         match inline {
             DocInline::Text(text) | DocInline::Code(text) => out.push_str(text),
             DocInline::Strong(children) | DocInline::Emphasis(children) => {
-                out.push_str(&plain_inlines(children));
+                stack.extend(children.iter().rev());
             }
-            DocInline::Link { text, .. } => out.push_str(&plain_inlines(text)),
+            DocInline::Link { text, .. } => stack.extend(text.iter().rev()),
             DocInline::Image(image) => {
                 out.push_str(if image.alt.is_empty() {
                     &image.url
@@ -1869,52 +2011,55 @@ fn flatten_inline(
     next_link: &mut usize,
     out: &mut Vec<Piece>,
 ) {
-    match inline {
-        DocInline::Text(text) => out.push(Piece::words(text.clone(), style, style.code)),
-        DocInline::Code(text) => out.push(Piece::words(text.clone(), style, true)),
-        DocInline::Strong(children) => {
-            let style = InlineStyle {
-                bold: true,
-                ..style
-            };
-            for child in children {
-                flatten_inline(child, style, next_link, out);
+    let mut stack: Vec<(&DocInline, InlineStyle<'_>)> = vec![(inline, style)];
+    while let Some((inline, style)) = stack.pop() {
+        match inline {
+            DocInline::Text(text) => out.push(Piece::words(text.clone(), style, style.code)),
+            DocInline::Code(text) => out.push(Piece::words(text.clone(), style, true)),
+            DocInline::Strong(children) => {
+                let style = InlineStyle {
+                    bold: true,
+                    ..style
+                };
+                for child in children.iter().rev() {
+                    stack.push((child, style));
+                }
             }
-        }
-        DocInline::Emphasis(children) => {
-            let style = InlineStyle {
-                italic: true,
-                ..style
-            };
-            for child in children {
-                flatten_inline(child, style, next_link, out);
+            DocInline::Emphasis(children) => {
+                let style = InlineStyle {
+                    italic: true,
+                    ..style
+                };
+                for child in children.iter().rev() {
+                    stack.push((child, style));
+                }
             }
-        }
-        DocInline::Link { text, url } => {
-            let id = *next_link;
-            *next_link += 1;
-            let style = InlineStyle {
-                url: Some(url),
-                link: Some(id),
-                ..style
-            };
-            for child in text {
-                flatten_inline(child, style, next_link, out);
+            DocInline::Link { text, url } => {
+                let id = *next_link;
+                *next_link += 1;
+                let style = InlineStyle {
+                    url: Some(url),
+                    link: Some(id),
+                    ..style
+                };
+                for child in text.iter().rev() {
+                    stack.push((child, style));
+                }
             }
+            DocInline::Image(image) => out.push(Piece {
+                text: if image.alt.is_empty() {
+                    image.url.clone()
+                } else {
+                    image.alt.clone()
+                },
+                bold: style.bold,
+                italic: style.italic,
+                code: false,
+                url: style.url.map(str::to_owned),
+                link: style.link,
+                image: Some(image.clone()),
+            }),
         }
-        DocInline::Image(image) => out.push(Piece {
-            text: if image.alt.is_empty() {
-                image.url.clone()
-            } else {
-                image.alt.clone()
-            },
-            bold: style.bold,
-            italic: style.italic,
-            code: false,
-            url: style.url.map(str::to_owned),
-            link: style.link,
-            image: Some(image.clone()),
-        }),
     }
 }
 
@@ -2635,6 +2780,11 @@ pub fn render_document(
     cx: &mut App,
 ) -> AnyElement {
     let mut state = DocRenderer::new(style, theme, host);
+    if diagnostic.is_none()
+        && let [block] = blocks
+    {
+        return state.block(block, window, cx);
+    }
     let mut column = div().flex().flex_col().w_full().gap(px(SPACE_S));
     if let Some(diagnostic) = diagnostic {
         let text = state.label(diagnostic, theme.stripe_error);
@@ -3439,16 +3589,26 @@ impl DocRender<'_> {
         bold: bool,
         wrap: bool,
     ) -> Div {
+        let mut rows: Vec<Div> = self
+            .lines_of(inlines, size, color, bold, wrap)
+            .into_iter()
+            .filter(|line| !line.is_empty())
+            .map(|line| {
+                if wrap {
+                    div().flex().flex_wrap().w_full().children(line)
+                } else {
+                    div().flex().whitespace_nowrap().w_full().children(line)
+                }
+            })
+            .collect();
+        // A line is the whole text of one run of most blocks: it goes into the place that
+        // holds the block itself, without a column of one row around it.
+        if rows.len() == 1 {
+            return rows.pop().expect("one row");
+        }
         let mut column = div().flex().flex_col().w_full();
-        for line in self.lines_of(inlines, size, color, bold, wrap) {
-            if line.is_empty() {
-                continue;
-            }
-            column = column.child(if wrap {
-                div().flex().flex_wrap().w_full().children(line)
-            } else {
-                div().flex().whitespace_nowrap().children(line)
-            });
+        for row in rows {
+            column = column.child(row);
         }
         column
     }

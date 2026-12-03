@@ -30,6 +30,7 @@ use tool_gateway::{
     BuildOutcome, BuildProblem, BuildRequest, RunConfiguration, RunOutput, StartRunRequest,
     TestCase, TestOutcome, TestsOutcome, TestsRequest,
 };
+use ui_kit::gpui::{DispatchPhase, MouseUpEvent};
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -41,6 +42,7 @@ use crate::console_follow::ConsoleFollow;
 use crate::console_input::{ConsoleInput, ConsoleKey};
 use crate::console_links;
 use crate::console_search::{ConsoleSearch, SearchToggle};
+use crate::console_selection::{self, ConsoleSelection, Position, Selection};
 use crate::mcp_runs::{Answer, Job, Request as ToolRequest, RunBridge};
 use crate::navigation;
 use crate::stack_traces::ActiveStackTrace;
@@ -167,6 +169,17 @@ const HOLD_LIMIT: Duration = Duration::from_secs(60);
 const HOLD_MARKER: &str = "\u{0}the hold ends with the run";
 const GROUP: &str = "bottom-panel";
 const LINE_PAD: f32 = SPACE_L;
+const CONTEXT: &str = "RunPanel";
+
+actions!(run_panel, [CopyConsole, SelectAllConsole]);
+
+/// Where a press in the console landed: on the text, on a line of the wrapped console, or
+/// on the line the user types into, which keeps its own mouse.
+enum ConsoleHit {
+    Text(Position),
+    Wrapped(usize),
+    Input,
+}
 
 /// The field of a configuration that carries an override of a debug start, by the words
 /// of its key. A provider that declares none refuses the override.
@@ -255,6 +268,10 @@ pub struct RunPanel {
     viewing: Option<usize>,
     /// The search bar of the console and the lines its filter keeps.
     console_search: ConsoleSearch,
+    /// The text the pointer selected in the console, and what Copy takes.
+    console_selection: ConsoleSelection,
+    /// The console under the drag filters its lines, which Copy must see.
+    console_drag_filtered: bool,
     search_focus: FocusHandle,
     filter_focus: FocusHandle,
     /// The console wraps its long lines at the width of the window.
@@ -626,6 +643,7 @@ impl RunPanel {
         cx: &mut App,
     ) -> Entity<Self> {
         cx.new(|cx| {
+            console_selection::bind_keys(cx, keymap::platform(), CONTEXT);
             let project_root = root.clone();
             let selection = setup
                 .tool
@@ -717,6 +735,8 @@ impl RunPanel {
                 draining: Vec::new(),
                 viewing: None,
                 console_search: ConsoleSearch::default(),
+                console_selection: ConsoleSelection::default(),
+                console_drag_filtered: false,
                 search_focus: cx.focus_handle(),
                 filter_focus: cx.focus_handle(),
                 wrap: false,
@@ -950,6 +970,15 @@ impl RunPanel {
         Some(format!("Syncing {} project…", tool.tool_name()).into())
     }
 
+    /// The icon of the provider of `config`: the icon the configuration lists draw of its
+    /// kind, or the run icon of a program.
+    pub(crate) fn config_icon(&self, config: &RunConfig) -> &'static str {
+        self.providers
+            .iter()
+            .find(|provider| provider.id() == config.provider)
+            .map_or("run/run", |provider| provider.icon(config))
+    }
+
     pub fn state(&self) -> RunState {
         let hint = if self.loading {
             Some("Loading project".into())
@@ -960,6 +989,11 @@ impl RunPanel {
         };
         RunState {
             configs: self.configs.iter().map(|c| c.name.clone().into()).collect(),
+            icons: self
+                .configs
+                .iter()
+                .map(|config| self.config_icon(config))
+                .collect(),
             selected: self.selected,
             running: self.busy() || self.starting || self.waiting || self.waiting_tests.is_some(),
             hint,
@@ -1257,7 +1291,9 @@ impl RunPanel {
 
     pub(crate) fn console_row(&self, index: usize, theme: &Theme) -> AnyElement {
         let current = self.output.current().cloned().unwrap_or_default();
-        line_element(self.lines.get(index).unwrap_or(&current), theme)
+        let line = self.lines.get(index).unwrap_or(&current);
+        let span = self.console_span(index, line.text.len());
+        line_element_with_matches(line, theme, &[], span)
     }
 
     /// The scroll position of the console, shared with the Services window.
@@ -2883,6 +2919,7 @@ impl RunPanel {
         let owner = provider.clone();
         let generation = self.coverage_generation;
         let plan = cx.background_executor().spawn(async move {
+            let request = tests::request_in_module(&*provider, &model, request);
             TestRun::coverage_start(&*provider, &model, &request).map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -2965,6 +3002,7 @@ impl RunPanel {
         let owner = provider.clone();
         let generation = self.profile_generation;
         let plan = cx.background_executor().spawn(async move {
+            let request = tests::request_in_module(&*provider, &model, request);
             TestRun::profile_start(&*provider, &model, &request).map_err(|error| error.to_string())
         });
         cx.spawn(async move |this, cx| {
@@ -4103,6 +4141,7 @@ impl RunPanel {
         self.tool_output = Some((output, false));
         let request = TestRequest {
             module: request.module,
+            path: None,
             package: request.package,
             suite: request.suite,
             case: request.case,
@@ -4522,10 +4561,37 @@ impl RunPanel {
         self.test_key(event, window, cx);
     }
 
-    /// The context menu of the console: Send EOF, as IDEA has it, and Explain with AI
-    /// on an exception with its stack.
+    /// The context menu of the console: Copy, Select All and Clear All first, as IDEA has
+    /// them, then Send EOF and Explain with AI on an exception with its stack.
     fn console_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let mut entries = Vec::new();
+        let panel = cx.weak_entity();
+        let copy_panel = panel.clone();
+        let copy = MenuEntry::new("Copy", move |_, cx| {
+            copy_panel
+                .update(cx, |panel, cx| {
+                    panel.copy_console_selection(cx);
+                })
+                .ok();
+        })
+        .keys("ctrl-c")
+        .enabled(self.console_selection.has_text());
+        let select_panel = panel.clone();
+        let select = MenuEntry::new("Select All", move |_, cx| {
+            select_panel
+                .update(cx, |panel, cx| {
+                    panel.select_all_console();
+                    cx.notify();
+                })
+                .ok();
+        })
+        .keys("ctrl-a");
+        let clear_panel = panel.clone();
+        let clear = MenuEntry::new("Clear All", move |_, cx| {
+            clear_panel
+                .update(cx, |panel, cx| panel.clear_console(cx))
+                .ok();
+        });
+        let mut entries = vec![copy, select, clear];
         if self.takes_input() {
             let panel = cx.weak_entity();
             entries.push(MenuEntry::new("Send EOF", move |_, cx| {
@@ -4548,9 +4614,6 @@ impl RunPanel {
                     .ok();
             }));
         }
-        if entries.is_empty() {
-            return;
-        }
         self.workspace
             .update(cx, |workspace, cx| {
                 workspace.show_menu(position, entries, cx)
@@ -4560,26 +4623,368 @@ impl RunPanel {
 
     /// The line of the console under `position`, from zero.
     fn console_line_at(&self, position: Point<Pixels>) -> Option<usize> {
-        let handle = self.follow.handle();
-        let state = handle.0.borrow();
-        let viewport = state.base_handle.bounds();
-        if !viewport.contains(&position) {
-            return None;
-        }
-        // The rows of the list all have the height it measured on the last frame, and
-        // the offset puts the first of them at the top of the viewport.
-        let height = state
-            .last_item_size
-            .map_or_else(|| px(CODE_LINE_HEIGHT), |size| size.item.height);
-        let top = viewport.top() + state.base_handle.offset().y;
-        let row = ((position.y - top) / height).floor();
-        if row < 0. {
-            return None;
-        }
         let total = self.console_line_count();
         let kept = self.console_search.kept_count(total);
-        let row = row as usize;
+        let row = if self.wrap {
+            console_selection::wrapped_row(&self.wrap_scroll, position, self.console_row_count())?
+        } else {
+            console_selection::Rows::of_list(&self.follow.handle(), self.console_row_count())?
+                .row(position)?
+        };
         (row < kept).then(|| self.console_search.line_of_row(total, row))
+    }
+
+    /// How many rows the console shows: the lines the filter keeps and the unfinished line
+    /// of the program, with the line the user types into when the console waits for input.
+    fn console_row_count(&self) -> usize {
+        let total = self.console_line_count();
+        let kept = self.console_search.kept_count(total);
+        kept + 1 + usize::from(self.viewing.is_none() && self.takes_input())
+    }
+
+    /// The unfinished line of the program, when it has printed anything.
+    fn console_current(&self) -> Option<&Line> {
+        match self.viewing.and_then(|view| self.draining.get(view)) {
+            Some(drain) => drain.output.current(),
+            None => self.output.current(),
+        }
+    }
+
+    /// The line of the console in view at `index`, from zero. The index after the finished
+    /// lines is the one the program has not ended.
+    fn console_line_at_index(&self, index: usize) -> Option<&Line> {
+        let total = self.console_line_count();
+        if index < total {
+            match self.viewing.and_then(|view| self.draining.get(view)) {
+                Some(drain) => drain.lines.get(index),
+                None => self.lines.get(index),
+            }
+        } else if index == total {
+            self.console_current()
+        } else {
+            None
+        }
+    }
+
+    /// The finished lines of the console in view and the unfinished one, for the text of a
+    /// selection.
+    fn console_refs<'a>(&'a self, empty: &'a Line) -> Vec<&'a Line> {
+        match self.viewing.and_then(|view| self.draining.get(view)) {
+            Some(drain) => drain
+                .lines
+                .iter()
+                .chain([drain.output.current().unwrap_or(empty)])
+                .collect(),
+            None => self
+                .lines
+                .iter()
+                .chain([self.output.current().unwrap_or(empty)])
+                .collect(),
+        }
+    }
+
+    /// The place of the console text under the pointer.
+    fn console_hit(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+        clamp: bool,
+        filtered: bool,
+    ) -> Option<ConsoleHit> {
+        let total = self.console_line_count();
+        let kept = self.console_search.kept_count(total);
+        // The Services window draws the console of the run as even rows, whatever the
+        // wrap of the Run window says.
+        let wrap = self.wrap && filtered;
+        let typed = if filtered && self.viewing.is_none() && self.takes_input() {
+            Some(kept + 1)
+        } else {
+            None
+        };
+        let count = if filtered {
+            self.console_row_count()
+        } else {
+            total + 1
+        };
+        let row = if wrap {
+            if clamp {
+                console_selection::wrapped_row_clamped(&self.wrap_scroll, position, count)
+            } else {
+                console_selection::wrapped_row(&self.wrap_scroll, position, count)?
+            }
+        } else {
+            let rows = console_selection::Rows::of_list(&self.follow.handle(), count)?;
+            if clamp {
+                rows.row_clamped(position)
+            } else {
+                rows.row(position)?
+            }
+        };
+        if Some(row) == typed {
+            return Some(ConsoleHit::Input);
+        }
+        let index = if filtered {
+            if row < kept {
+                self.console_search.line_of_row(total, row)
+            } else {
+                total
+            }
+        } else {
+            row.min(total)
+        };
+        if wrap {
+            return Some(ConsoleHit::Wrapped(index));
+        }
+        let rows = console_selection::Rows::of_list(&self.follow.handle(), count)?;
+        let text = self
+            .console_line_at_index(index)
+            .map_or("", |line| line.text.as_str());
+        let byte = console_selection::byte_at(window, text, rows.x(position, LINE_PAD));
+        Some(ConsoleHit::Text(Position::new(index, byte)))
+    }
+
+    /// A press of the left button in the console: a drag starts, Shift extends the old
+    /// selection, a double click takes a word and a triple click the line. `filtered` is
+    /// false in the Services window, whose console shows every line of the run.
+    pub(crate) fn console_pressed(
+        &mut self,
+        position: Point<Pixels>,
+        shift: bool,
+        clicks: usize,
+        filtered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.console_drag_filtered = filtered;
+        let Some(hit) = self.console_hit(position, window, false, filtered) else {
+            return;
+        };
+        match hit {
+            ConsoleHit::Input => return,
+            ConsoleHit::Text(at) => {
+                let len = self
+                    .console_line_at_index(at.line)
+                    .map_or(0, |line| line.text.len());
+                match clicks {
+                    3.. => self
+                        .console_selection
+                        .set(console_selection::line_selection(at.line, len)),
+                    2 => {
+                        let word = self
+                            .console_line_at_index(at.line)
+                            .and_then(|line| console_selection::word_at(line, at.line, at.byte));
+                        self.console_selection
+                            .set(word.unwrap_or(Selection::new(at, at)));
+                    }
+                    _ => self.console_selection.press(at, shift),
+                }
+            }
+            ConsoleHit::Wrapped(index) => {
+                self.console_selection.press(Position::new(index, 0), shift);
+                let from = self
+                    .console_selection
+                    .selection()
+                    .map_or(index, |selection| selection.anchor.line);
+                self.console_selection.drag_lines(
+                    from,
+                    self.console_line_at_index(from)
+                        .map_or(0, |line| line.text.len()),
+                    index,
+                    self.console_line_at_index(index)
+                        .map_or(0, |line| line.text.len()),
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    /// The pointer moved with the left button held, even outside the console. `filtered` is
+    /// false in the Services window, whose console shows every line of the run. A pointer
+    /// past an edge starts the timer that scrolls the console toward it.
+    pub(crate) fn console_dragged(
+        &mut self,
+        position: Point<Pixels>,
+        filtered: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.console_drag_filtered = filtered;
+        self.console_selection.move_pointer(position);
+        let Some(hit) = self.console_hit(position, window, true, filtered) else {
+            return;
+        };
+        match hit {
+            ConsoleHit::Input => return,
+            ConsoleHit::Text(at) => self.console_selection.drag(at),
+            ConsoleHit::Wrapped(index) => {
+                let Some(from) = self.console_selection.press_line() else {
+                    return;
+                };
+                self.console_selection.drag_lines(
+                    from,
+                    self.console_line_at_index(from)
+                        .map_or(0, |line| line.text.len()),
+                    index,
+                    self.console_line_at_index(index)
+                        .map_or(0, |line| line.text.len()),
+                );
+            }
+        }
+        if self.console_outside(position) {
+            if let Some(generation) = self.console_selection.begin_scroll() {
+                self.start_console_autoscroll(generation, window, cx);
+            }
+        } else {
+            self.console_selection.stop_scroll();
+        }
+        cx.notify();
+    }
+
+    /// Whether the pointer of a drag is past the top or the bottom of the console, where
+    /// the rows scroll toward it.
+    fn console_outside(&self, at: Point<Pixels>) -> bool {
+        if self.wrap && self.console_drag_filtered {
+            let bounds = self.wrap_scroll.bounds();
+            bounds.size.height > px(0.) && (at.y < bounds.top() || at.y > bounds.bottom())
+        } else {
+            console_selection::Rows::of_list(&self.follow.handle(), self.console_row_count())
+                .is_some_and(|rows| at.y < rows.bounds.top() || at.y > rows.bounds.bottom())
+        }
+    }
+
+    /// Scrolls the console toward the pointer while it waits past an edge. The timer reads
+    /// the last place of the pointer and stops when the pointer comes back among the rows,
+    /// the button is released, or a newer drag replaces this one.
+    fn start_console_autoscroll(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(console_selection::AUTOSCROLL_TICK)
+                    .await;
+                let next = this.update_in(cx, |this, window, cx| {
+                    this.console_autoscroll_tick(generation, window, cx)
+                });
+                if !matches!(next, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One tick of the scroll of a drag past an edge: the rows move a step toward the
+    /// pointer and the head of the selection follows them. False ends the timer.
+    fn console_autoscroll_tick(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.console_selection.scrolling_for(generation) {
+            return false;
+        }
+        let Some(pointer) = self.console_selection.pointer() else {
+            self.console_selection.stop_scroll();
+            return false;
+        };
+        if !self.console_outside(pointer) {
+            self.console_dragged(pointer, self.console_drag_filtered, window, cx);
+            self.console_selection.stop_scroll();
+            return false;
+        }
+        let moved = if self.wrap && self.console_drag_filtered {
+            console_selection::scroll_wrapped(&self.wrap_scroll, pointer)
+        } else {
+            console_selection::scroll_list(&self.follow.handle(), pointer, self.console_row_count())
+        };
+        if moved {
+            self.console_dragged(pointer, self.console_drag_filtered, window, cx);
+        }
+        self.console_selection.scrolling_for(generation)
+    }
+
+    pub(crate) fn console_released(&mut self, cx: &mut Context<Self>) {
+        self.console_selection.release();
+        cx.notify();
+    }
+
+    /// Whether a press still extends the selection of the console, for the window of
+    /// Services, which draws the console of this run.
+    pub(crate) fn console_dragging(&self) -> bool {
+        self.console_selection.is_dragging()
+    }
+
+    /// The selection span of a line of the console on screen, for its background.
+    fn console_span(&self, index: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        console_selection::line_span(self.console_selection.selection()?, index, len)
+    }
+
+    /// Ctrl+C: the text of the selection goes to the clipboard. False when nothing is
+    /// selected, so that the line the user types keeps its own copy.
+    pub(crate) fn copy_console_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(selection) = self.console_selection.selection() else {
+            return false;
+        };
+        if selection.is_empty() {
+            return false;
+        }
+        let empty = Line::default();
+        let lines = self.console_refs(&empty);
+        let text = if self.console_search.filtering() {
+            let visible = self.console_visible_lines();
+            console_selection::selection_text_visible(&lines, &visible, selection)
+        } else {
+            console_selection::selection_text(&lines, selection)
+        };
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    /// The lines of the console the reader sees, in order: the lines the filter keeps and
+    /// the unfinished line the program writes, which stays at the end of the console.
+    fn console_visible_lines(&self) -> Vec<usize> {
+        let total = self.console_line_count();
+        let mut visible = self.console_search.visible_lines(total);
+        visible.push(total);
+        visible
+    }
+
+    /// Ctrl+A: the whole output is selected.
+    pub(crate) fn select_all_console(&mut self) -> bool {
+        let empty = Line::default();
+        let lines = self.console_refs(&empty);
+        let Some(selection) = console_selection::all_selection(&lines) else {
+            return false;
+        };
+        self.console_selection.set(selection);
+        true
+    }
+
+    /// Ctrl+C copies the selection of the console. Without one the key goes on to the rest of
+    /// the window: the test tree copies its row, the input of the console takes it.
+    fn copy_console_action(&mut self, cx: &mut Context<Self>) {
+        if self.copy_console_selection(cx) {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn select_all_action(&mut self, cx: &mut Context<Self>) {
+        if self.select_all_console() {
+            cx.stop_propagation();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     /// The text of the line of the console on screen at `index`, from zero: the old run
@@ -5115,6 +5520,7 @@ impl RunPanel {
             }
         }
         self.console_search.clear();
+        self.console_selection.clear();
         cx.notify();
     }
 
@@ -5554,6 +5960,7 @@ impl RunPanel {
         let stop = Cancel::new();
         self.starting_tests = Some(stop.clone());
         let plan = cx.background_executor().spawn(async move {
+            let request = tests::request_in_module(&*provider, &model, request);
             TestRun::debug_start_with_stop(&*provider, &model, &request, &stop)
         });
         cx.spawn(async move |this, cx| {
@@ -5899,6 +6306,10 @@ impl RunPanel {
         self.lines.extend(done);
         let extra = self.lines.len().saturating_sub(MAX_LINES);
         self.lines.drain(..extra);
+        if extra > 0 {
+            // The oldest lines are gone, so the places of the selection moved.
+            self.console_selection.clear();
+        }
         if build_closed {
             self.build_console = None;
         }
@@ -5981,7 +6392,7 @@ impl RunPanel {
             // unless the reader scrolled up: then their place stays. A search keeps the
             // view on its match instead. Scroll to the End takes the reader back to the
             // last line whatever they were reading.
-            if !self.console_search.open {
+            if !self.console_search.open && !self.console_selection.is_dragging() {
                 let kept = self.console_search.kept_count(self.console_line_count());
                 let last = kept + usize::from(self.takes_input());
                 if self.scroll_to_end {
@@ -5990,7 +6401,7 @@ impl RunPanel {
                     self.follow.follow_end(last);
                 }
             }
-            if self.wrap && self.scroll_to_end {
+            if self.wrap && self.scroll_to_end && !self.console_selection.is_dragging() {
                 self.wrap_scroll.scroll_to_bottom();
             }
             self.changed(cx);
@@ -7008,9 +7419,10 @@ impl RunPanel {
                 if row >= kept {
                     // The line the program has not ended yet.
                     let selector = format!("run-console-line-{total}");
+                    let span = self.console_span(total, current.text.len());
                     return div()
                         .debug_selector(move || selector)
-                        .child(line_element(&current, theme))
+                        .child(line_element_with_matches(&current, theme, &[], span))
                         .into_any_element();
                 }
                 let index = self.console_search.line_of_row(total, row);
@@ -7022,7 +7434,8 @@ impl RunPanel {
                     return div().into_any_element();
                 };
                 let ranges = self.console_search.ranges(index);
-                let text = line_element_with_matches(line, theme, ranges);
+                let span = self.console_span(index, line.text.len());
+                let text = line_element_with_matches(line, theme, ranges, span);
                 let linked = console_links::looks_like_link(&line.text);
                 let selector = format!("run-console-line-{index}");
                 let row = div()
@@ -7035,6 +7448,11 @@ impl RunPanel {
                 row.cursor_pointer()
                     .hover(|style| style.underline())
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        // A drag that started on the text of the link selects it and does
+                        // not open the file.
+                        if this.console_selection.has_text() {
+                            return;
+                        }
                         this.open_console_line(index, window, cx)
                     }))
                     .into_any_element()
@@ -7073,9 +7491,10 @@ impl RunPanel {
                 }
                 if row >= kept {
                     let selector = format!("run-console-line-{total}");
+                    let span = self.console_span(total, current.text.len());
                     return div()
                         .debug_selector(move || selector)
-                        .child(wrapped_line_element(&current, theme))
+                        .child(wrapped_line_with_matches(&current, theme, &[], span))
                         .into_any_element();
                 }
                 let index = self.console_search.line_of_row(total, row);
@@ -7087,7 +7506,8 @@ impl RunPanel {
                     return div().into_any_element();
                 };
                 let ranges = self.console_search.ranges(index);
-                let text = wrapped_line_with_matches(line, theme, ranges);
+                let span = self.console_span(index, line.text.len());
+                let text = wrapped_line_with_matches(line, theme, ranges, span);
                 let linked = console_links::looks_like_link(&line.text);
                 let selector = format!("run-console-line-{index}");
                 let row = div()
@@ -7100,6 +7520,9 @@ impl RunPanel {
                 row.cursor_pointer()
                     .hover(|style| style.underline())
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.console_selection.has_text() {
+                            return;
+                        }
                         this.open_console_line(index, window, cx)
                     }))
                     .into_any_element()
@@ -7320,16 +7743,18 @@ pub(crate) fn info(text: impl Into<String>) -> Line {
 }
 
 pub(crate) fn line_element(line: &Line, theme: &Theme) -> AnyElement {
-    line_element_with_matches(line, theme, &[])
+    line_element_with_matches(line, theme, &[], None)
 }
 
-/// A line of a console with the places the search found painted over its own colours.
+/// A line of a console with the places the search found painted over its own colours, and
+/// the selection painted under them.
 pub(crate) fn line_element_with_matches(
     line: &Line,
     theme: &Theme,
     matches: &[std::ops::Range<usize>],
+    selection: Option<std::ops::Range<usize>>,
 ) -> AnyElement {
-    let text = crate::ansi::highlighted(line, theme, matches);
+    let text = crate::ansi::highlighted(line, theme, matches, selection);
     div()
         .h(px(CODE_LINE_HEIGHT))
         .px(px(LINE_PAD))
@@ -7345,22 +7770,23 @@ pub(crate) fn wrapped_line_element(line: &Line, theme: &Theme) -> AnyElement {
         .min_h(px(CODE_LINE_HEIGHT))
         .px(px(LINE_PAD))
         .whitespace_normal()
-        .child(crate::ansi::highlighted(line, theme, &[]))
+        .child(crate::ansi::highlighted(line, theme, &[], None))
         .into_any_element()
 }
 
 /// A wrapped line of a console with the places the search found painted over its own
-/// colours.
+/// colours, and the selection painted under them.
 fn wrapped_line_with_matches(
     line: &Line,
     theme: &Theme,
     matches: &[std::ops::Range<usize>],
+    selection: Option<std::ops::Range<usize>>,
 ) -> AnyElement {
     div()
         .min_h(px(CODE_LINE_HEIGHT))
         .px(px(LINE_PAD))
         .whitespace_normal()
-        .child(crate::ansi::highlighted(line, theme, matches))
+        .child(crate::ansi::highlighted(line, theme, matches, selection))
         .into_any_element()
 }
 
@@ -7481,6 +7907,52 @@ fn view_tab(
         })
         .on_click(on_click)
         .child(content)
+}
+
+/// The layer that hears the pointer of a console drag anywhere in the window: a drag that
+/// leaves the console still extends its selection, the console scrolls while the pointer
+/// waits past an edge, and a release outside ends the drag.
+fn console_pointer_layer(view: Entity<RunPanel>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                moved.update(cx, |this, cx| {
+                    if !this.console_selection.is_dragging() {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.console_dragged(
+                            event.position,
+                            this.console_drag_filtered,
+                            window,
+                            cx,
+                        );
+                    } else {
+                        this.console_released(cx);
+                    }
+                });
+            });
+            let released = view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                released.update(cx, |this, cx| {
+                    if this.console_selection.is_dragging() {
+                        this.console_released(cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
 }
 
 impl Render for RunPanel {
@@ -7617,6 +8089,7 @@ impl Render for RunPanel {
             });
             let select = cx.listener(|this, _, _, cx| {
                 this.viewing = None;
+                this.console_selection.clear();
                 this.rebuild_console_filter();
                 cx.notify();
             });
@@ -7636,6 +8109,7 @@ impl Render for RunPanel {
                 });
                 let select = cx.listener(move |this, _, _, cx| {
                     this.viewing = Some(index);
+                    this.console_selection.clear();
                     this.rebuild_console_filter();
                     cx.notify();
                 });
@@ -7764,6 +8238,7 @@ impl Render for RunPanel {
         let content: AnyElement = match self.live.clone() {
             Some(live) if self.live_open => live.into_any_element(),
             _ => div()
+                .relative()
                 .flex()
                 .flex_col()
                 .size_full()
@@ -7772,7 +8247,25 @@ impl Render for RunPanel {
                 .text_color(theme.code)
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                    cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.console_pressed(
+                            event.position,
+                            event.modifiers.shift,
+                            event.click_count,
+                            true,
+                            window,
+                            cx,
+                        );
+                    }),
+                )
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.console_released(cx)),
+                )
+                .on_mouse_up_out(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| this.console_released(cx)),
                 )
                 .on_mouse_down(
                     MouseButton::Right,
@@ -7781,6 +8274,7 @@ impl Render for RunPanel {
                     }),
                 )
                 .child(console_body)
+                .child(console_pointer_layer(cx.entity()))
                 .into_any_element(),
         };
         let column = div()
@@ -7833,6 +8327,20 @@ impl Render for RunPanel {
             .group(GROUP)
             .h_full()
             .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
+            .on_action(cx.listener(|this, _: &CopyConsole, window, cx| {
+                if this.search_focus.is_focused(window) || this.filter_focus.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                this.copy_console_action(cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectAllConsole, window, cx| {
+                if this.search_focus.is_focused(window) || this.filter_focus.is_focused(window) {
+                    cx.propagate();
+                    return;
+                }
+                this.select_all_action(cx)
+            }))
             .child(header)
             .child(
                 div()

@@ -208,6 +208,8 @@ pub(crate) struct FakeLanguage {
     spelling: Mutex<Vec<SpellPlace>>,
     /// The spans of the declarations a framework calls, as the test set them.
     implicit_spans: Mutex<Vec<std::ops::Range<u32>>>,
+    /// The spans of every declaration, as the test set them.
+    declaration_spans: Mutex<Vec<std::ops::Range<u32>>>,
 }
 
 impl FakeLanguage {
@@ -229,6 +231,7 @@ impl FakeLanguage {
             restarts: AtomicUsize::new(0),
             spelling: Mutex::new(Vec::new()),
             implicit_spans: Mutex::new(Vec::new()),
+            declaration_spans: Mutex::new(Vec::new()),
         })
     }
 
@@ -282,6 +285,12 @@ impl FakeLanguage {
     /// line of its name, the end excluded.
     pub(crate) fn set_implicit_spans(&self, spans: Vec<std::ops::Range<u32>>) {
         *self.implicit_spans.lock().unwrap() = spans;
+    }
+
+    /// The spans of every declaration: from its first line, its annotations included, to
+    /// the line of its name, the end excluded.
+    pub(crate) fn set_declaration_spans(&self, spans: Vec<std::ops::Range<u32>>) {
+        *self.declaration_spans.lock().unwrap() = spans;
     }
 
     pub(crate) fn set_move(&self, target: PathBuf, destinations: Vec<MoveDestination>) {
@@ -633,6 +642,12 @@ impl lang_api::ImplicitUseProvider for FakeLanguage {
     }
 }
 
+impl lang_api::DeclarationSpanProvider for FakeLanguage {
+    fn declaration_spans(&self, _: &str) -> Vec<std::ops::Range<u32>> {
+        self.declaration_spans.lock().unwrap().clone()
+    }
+}
+
 impl LanguageSupport for FakeLanguage {
     fn id(&self) -> LanguageId {
         LanguageId("fake")
@@ -698,6 +713,10 @@ impl LanguageSupport for FakeLanguage {
     }
 
     fn implicit_uses(&self) -> Option<&dyn lang_api::ImplicitUseProvider> {
+        Some(self)
+    }
+
+    fn declaration_spans(&self) -> Option<&dyn lang_api::DeclarationSpanProvider> {
         Some(self)
     }
 

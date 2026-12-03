@@ -28,7 +28,12 @@ const RESOLVE_DELAY: Duration = Duration::from_millis(1200);
 /// One label of the server, with its place in this text.
 #[derive(Clone, Debug)]
 pub(crate) struct CodeLensItem {
+    /// The offset of the declaration name, which the server names in its answer.
     pub offset: usize,
+    /// The offset of the first line of the declaration: its first annotation, or the
+    /// declaration itself when it has none. The row of the label stands here, as IDEA puts
+    /// it, so the place of the name keeps the answer of the server.
+    pub declaration_offset: usize,
     pub title: String,
     pub kind: CodeLensKind,
     pub resolve: Option<String>,
@@ -61,6 +66,7 @@ impl CodeLensItem {
         let offset = offset_at(store, entry.span.start);
         Self {
             offset,
+            declaration_offset: offset,
             title,
             kind,
             resolve: entry.resolve,
@@ -72,11 +78,13 @@ impl CodeLensItem {
 
 impl EditorView {
     /// Asks the server for the labels of the document after `delay`. A newer question
-    /// replaces the older one, and its answer is dropped.
+    /// replaces the older one, and its answer is dropped. A comparison pane asks for none.
     pub(crate) fn request_code_lens(&mut self, delay: Duration, cx: &mut Context<Self>) {
         self.code_lens_task = None;
         self.code_lens_resolve_task = None;
-        if !self.options.code_vision_usages && !self.options.code_vision_implementations {
+        if self.comparison_pane
+            || (!self.options.code_vision_usages && !self.options.code_vision_implementations)
+        {
             if let Some(state) = &mut self.state {
                 state.set_labels(Vec::new());
             }
@@ -134,6 +142,20 @@ impl EditorView {
         }));
     }
 
+    /// Makes this view a pane of a comparison. Its rows must stay on the lines of the other
+    /// pane, and a count above a declaration would add a row that the other pane does not
+    /// have, so the pane asks for no labels and shows none. Settings stay as they are: the
+    /// language takes them for the whole project, so a pane must not change them.
+    /// The folds a language collapses on open stay open too, so a change is never hidden in
+    /// one and both panes keep the same rows.
+    pub fn mark_comparison_pane(&mut self, cx: &mut Context<Self>) {
+        self.comparison_pane = true;
+        if let Some(state) = self.state.as_mut() {
+            state.keep_folds_open();
+        }
+        self.request_code_lens(Duration::ZERO, cx);
+    }
+
     fn apply_code_lens(
         &mut self,
         entries: Vec<CodeLensEntry>,
@@ -161,9 +183,21 @@ impl EditorView {
             .and_then(|lsp| lsp.support.implicit_uses())
             .map(|provider| provider.implicit_use_spans(&text))
             .unwrap_or_default();
+        // The row of a label stands above the whole declaration, over its annotations,
+        // as IDEA draws it. The language tells where each declaration starts; without an
+        // answer the row keeps the line of the name.
+        let declarations = self
+            .lsp
+            .as_ref()
+            .and_then(|lsp| lsp.support.declaration_spans())
+            .map(|provider| provider.declaration_spans(&text))
+            .unwrap_or_default();
         for item in &mut fresh {
             let line = store.offset_to_line(item.offset.min(store.len())) as u32;
             item.implicit = spans.iter().any(|span| span.contains(&line));
+            if let Some(span) = declarations.iter().find(|span| span.contains(&line)) {
+                item.declaration_offset = store.line_to_offset(span.start as usize);
+            }
         }
         // A label that still shows its text keeps it: asking the server about the same
         // place again would run the search behind the count once more.
@@ -192,6 +226,8 @@ impl EditorView {
             }
             for item in &mut self.code_lens {
                 item.offset = text_core::transform_offset(item.offset, step);
+                item.declaration_offset =
+                    text_core::transform_offset(item.declaration_offset, step);
             }
             for offset in &mut self.code_lens_resolved {
                 *offset = text_core::transform_offset(*offset, step);
@@ -214,7 +250,7 @@ impl EditorView {
             let Some((kind, label)) = code_vision_label(item, usages, implementations) else {
                 continue;
             };
-            let line = store.offset_to_line(item.offset.min(store.len()));
+            let line = store.offset_to_line(item.declaration_offset.min(store.len()));
             let entry = rows.entry(line).or_default();
             match kind {
                 CodeLensKind::Usages => entry.0 = Some(label),
@@ -304,7 +340,7 @@ impl EditorView {
             .filter(|item| item.command.is_none() && item.resolve.is_some())
             .filter(|item| !self.code_lens_resolved.contains(&item.offset))
             .filter(|item| {
-                let line = store.offset_to_line(item.offset.min(store.len()));
+                let line = store.offset_to_line(item.declaration_offset.min(store.len()));
                 visible.contains(&line)
             })
             .map(|item| {
@@ -384,6 +420,7 @@ impl EditorView {
                         return false;
                     };
                     resolved.implicit = item.implicit;
+                    resolved.declaration_offset = item.declaration_offset;
                     *item = resolved;
                     this.refresh_code_vision(cx);
                     true
@@ -426,7 +463,7 @@ impl EditorView {
                     && self.state.as_ref().is_some_and(|state| {
                         state
                             .store()
-                            .offset_to_line(item.offset.min(state.store().len()))
+                            .offset_to_line(item.declaration_offset.min(state.store().len()))
                             == line
                     })
             })
@@ -593,6 +630,7 @@ mod tests {
     fn item(offset: usize, title: &str, kind: CodeLensKind, resolved: bool) -> CodeLensItem {
         CodeLensItem {
             offset,
+            declaration_offset: offset,
             title: title.to_owned(),
             kind,
             resolve: Some("data".to_owned()),

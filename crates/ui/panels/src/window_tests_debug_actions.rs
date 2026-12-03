@@ -804,8 +804,8 @@ fn alt_shift_f10_filters_the_configurations_and_enter_runs_the_chosen_one(cx: &m
     press(cx, setup.window, "alt-shift-f10");
     draw(cx, setup.window);
     assert!(
-        shown(cx, setup.window, "menu-popup"),
-        "Alt+Shift+F10 opens the configuration menu"
+        shown(cx, setup.window, "palette"),
+        "Alt+Shift+F10 opens the configuration window"
     );
 
     press(cx, setup.window, "down");

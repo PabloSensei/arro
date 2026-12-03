@@ -425,6 +425,29 @@ pub fn toolbar_dropdown(
     label: impl Into<SharedString>,
     theme: &Theme,
 ) -> Stateful<Div> {
+    toolbar_dropdown_with(id, leading, label, None, theme)
+}
+
+/// The same dropdown with a cap on its width. A longer label is cut with an ellipsis and
+/// the tooltip keeps the whole one: a row of such widgets shrinks before anything near
+/// them leaves the window.
+pub fn toolbar_dropdown_fitted(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    max_width: f32,
+    theme: &Theme,
+) -> Stateful<Div> {
+    toolbar_dropdown_with(id, leading, label, Some(max_width), theme)
+}
+
+fn toolbar_dropdown_with(
+    id: impl Into<ElementId>,
+    leading: Option<AnyElement>,
+    label: impl Into<SharedString>,
+    max_width: Option<f32>,
+    theme: &Theme,
+) -> Stateful<Div> {
     let (hover, pressed) = (theme.hover, theme.pressed);
     let label = label.into();
     let id = id.into();
@@ -442,9 +465,21 @@ pub fn toolbar_dropdown(
         .occlude()
         .hover(move |style| style.bg(hover))
         .active(move |style| style.bg(pressed))
-        .children(leading)
-        .child(label.clone())
-        .child(icon_sized("general/chevronDown", TEXT_SMALL, theme));
+        .children(leading);
+    let dropdown = match max_width {
+        Some(max_width) => {
+            let full = label.clone();
+            dropdown
+                .min_w_0()
+                .max_w(px(max_width))
+                .flex_shrink(1.)
+                .child(div().min_w_0().truncate().child(label.clone()))
+                .tooltip(move |_, cx| tooltip(full.clone(), None, cx))
+                .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
+        }
+        None => dropdown.child(label.clone()),
+    };
+    let dropdown = dropdown.child(icon_sized("general/chevronDown", TEXT_SMALL, theme));
     #[cfg(any(test, feature = "test-support"))]
     let dropdown = dropdown.child(crate::bounds_probe(name, Some(label)));
     dropdown

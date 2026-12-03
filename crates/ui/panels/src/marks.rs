@@ -178,7 +178,10 @@ pub(crate) fn show_endpoint_menu(
 
 /// The test or class whose mark is on this line, from zero.
 pub(crate) fn request_at_line(view: &EditorView, line: usize, cx: &App) -> Option<TestRequest> {
-    site_at_line(view, line, cx).map(|site| request_of(&site))
+    site_at_line(view, line, cx).map(|site| TestRequest {
+        path: Some(view.path().to_path_buf()),
+        ..request_of(&site)
+    })
 }
 
 /// The test or class whose mark is on this line, from zero.
@@ -233,6 +236,62 @@ pub(crate) fn launch_at_caret(view: &EditorView, cx: &App) -> Option<RunConfig> 
         }
     }
     best.map(|point| point.config.clone())
+}
+
+/// The configuration the caret runs, as Ctrl+Shift+F10 chooses it: the program whose
+/// type or method holds the caret, else the test under it.
+#[derive(Clone, PartialEq)]
+pub(crate) struct CaretConfiguration {
+    /// What the row of the chooser names: the configuration, or the test method or class.
+    pub(crate) title: String,
+    /// The icon of the kind of the configuration.
+    pub(crate) icon: &'static str,
+    pub(crate) launch: CaretLaunch,
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum CaretLaunch {
+    /// The program under the caret, with the configuration the provider found for it.
+    Config(RunConfig),
+    /// The test under the caret.
+    Tests(TestRequest),
+}
+
+/// What the caret runs, or why nothing runs there.
+fn caret_configuration(view: Option<&EditorView>, cx: &App) -> Result<CaretConfiguration, String> {
+    let Some(view) = view else {
+        return Err("Open a file with tests first".into());
+    };
+    if let Some(config) = launch_at_caret(view, cx) {
+        let icon = panel_of(cx).map_or("run/run", |panel| panel.read(cx).config_icon(&config));
+        return Ok(CaretConfiguration {
+            title: config.name.clone(),
+            icon,
+            launch: CaretLaunch::Config(config),
+        });
+    }
+    let request = request_at_caret(view, cx)?;
+    Ok(CaretConfiguration {
+        title: request_title(&request),
+        icon: "run/run",
+        launch: CaretLaunch::Tests(request),
+    })
+}
+
+/// The configuration the caret would run, for the rows of Choose Run/Debug Configuration.
+pub(crate) fn context_at_caret(view: &EditorView, cx: &App) -> Option<CaretConfiguration> {
+    caret_configuration(Some(view), cx).ok()
+}
+
+/// What a test request is called in a menu: `initCreationForm()` for a method, the simple
+/// name of a class of tests for the class.
+pub(crate) fn request_title(request: &TestRequest) -> String {
+    match &request.case {
+        Some(case) => format!("{}()", case.trim_end_matches("()")),
+        None => request.suite.as_deref().map_or_else(String::new, |suite| {
+            crate::run::class_display(suite.rsplit('.').next().unwrap_or_default())
+        }),
+    }
 }
 
 /// The menu of a place that starts a program: Run, Debug and the dialog of the
@@ -608,28 +667,65 @@ pub(crate) fn run_at_caret(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let view = workspace
-        .active_view()
-        .and_then(|view| view.downcast::<EditorView>().ok());
-    if let Some(view) = &view
-        && let Some(config) = launch_at_caret(view.read(cx), cx)
-    {
-        if let Some(panel) = panel_of(cx) {
-            panel.update(cx, |panel, cx| {
-                panel.choose_configuration(config, cx);
-                panel.run(cx);
-            });
-        }
-        workspace.show_tool(RUN_TOOL, window, cx);
-        return;
-    }
-    let request = match view {
-        Some(view) => request_at_caret(view.read(cx), cx),
-        None => Err("Open a file with tests first".to_owned()),
+    run_context(workspace, window, cx, false);
+}
+
+/// Debug Context Configuration: what Ctrl+Shift+F10 runs, under the debugger.
+pub(crate) fn debug_at_caret(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    run_context(workspace, window, cx, true);
+}
+
+fn run_context(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    debug: bool,
+) {
+    let context = {
+        let view = workspace
+            .active_view()
+            .and_then(|view| view.downcast::<EditorView>().ok());
+        caret_configuration(view.as_ref().map(|view| view.read(cx)), cx)
     };
-    match request {
-        Ok(request) => run_request(request, workspace, window, cx),
-        Err(message) => workspace.notify_user("Run", message, cx),
+    match context {
+        Ok(context) => launch_context(context, workspace, window, cx, debug),
+        Err(message) => workspace.notify_user(if debug { "Debug" } else { "Run" }, message, cx),
+    }
+}
+
+/// Runs or debugs the configuration the caret would use, as the chooser and the keys do.
+pub(crate) fn launch_context(
+    context: CaretConfiguration,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    debug: bool,
+) {
+    match context.launch {
+        CaretLaunch::Config(config) => {
+            if let Some(panel) = panel_of(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.choose_configuration(config, cx);
+                    if debug {
+                        panel.debug(window, cx);
+                    } else {
+                        panel.run(cx);
+                    }
+                });
+            }
+            workspace.show_tool(if debug { DEBUG_TOOL } else { RUN_TOOL }, window, cx);
+        }
+        CaretLaunch::Tests(request) => {
+            if debug {
+                debug_request(request, workspace, window, cx);
+            } else {
+                run_request(request, workspace, window, cx);
+            }
+        }
     }
 }
 

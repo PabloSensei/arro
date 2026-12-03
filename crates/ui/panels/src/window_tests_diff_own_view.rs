@@ -479,3 +479,57 @@ fn recent_files_shows_the_files_that_were_edited_and_saved(cx: &mut TestAppConte
     );
     press(cx, window, "escape");
 }
+
+static FOLD_STYLES_ON_OPEN: &[FoldStyle] = &[FoldStyle {
+    capture: "fold",
+    placeholder: "\u{2026}",
+    keep: 0,
+    joined: false,
+    collapsed_on_open: true,
+}];
+
+/// [`sample_language`] whose `RUN` instructions fold and collapse when a file opens, as the
+/// imports of some languages do.
+fn language_folding_on_open(path: &Path) -> Option<LanguageConfig> {
+    let mut config = sample_language(path)?;
+    config.folds = "(run_instruction) @fold";
+    config.fold_styles = FOLD_STYLES_ON_OPEN;
+    Some(config)
+}
+
+#[ui_kit::gpui::test]
+fn the_panes_of_a_diff_collapse_nothing_on_open(cx: &mut TestAppContext) {
+    let (root, _bare, _git) = repository_with_origin("diff-no-folds-on-open");
+    let base = "FROM a\nRUN one \\\n  two \\\n  three\nENV X=1\n";
+    commit(&root, base);
+    let current = "FROM a\nRUN one \\\n  TWO \\\n  three\nENV X=1\n";
+    fs::write(root.join("main.txt"), current).unwrap();
+    let window = open_window(cx, root.clone());
+    cx.update(|cx| {
+        cx.set_global(Languages {
+            resolve: language_folding_on_open,
+            templates: |_| None,
+        });
+    });
+    cx.run_until_parked();
+    let view = open_diff(cx, window, &root);
+    wait_for(cx, "the hunk", |cx| {
+        view.read_with(cx, |view, _| view.hunk_count()) == 1
+    });
+    let right = view.read_with(cx, |view, _| view.right_editor());
+    let left = view.read_with(cx, |view, _| view.left_editor());
+    for pane in [&left, &right] {
+        wait_for(cx, "the syntax tree of a pane", |cx| {
+            pane.read_with(cx, |view, _| view.has_syntax_tree())
+        });
+    }
+    cx.run_until_parked();
+    draw(cx, window);
+    for (name, pane) in [("left", &left), ("right", &right)] {
+        assert_eq!(
+            pane.read_with(cx, |view, _| view.display_rows()),
+            6,
+            "the {name} pane keeps the region with the change open"
+        );
+    }
+}

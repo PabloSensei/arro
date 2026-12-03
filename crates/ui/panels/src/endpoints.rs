@@ -5,6 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 
 use editor_view::{EditorView, Spot};
@@ -18,6 +19,8 @@ use workspace::{ENDPOINTS_TOOL, Workspace};
 use crate::navigation;
 
 const GROUP: &str = "bottom-panel";
+/// The margin on both sides of a row, as the project tree has it.
+const ROW_MARGIN: f32 = SPACE_L;
 /// The tool window state that keeps the filter while the panel is open.
 const FILTER_CONTEXT: &str = "EndpointsPanel";
 /// The port a generated request uses when the module names none.
@@ -43,6 +46,17 @@ pub struct EndpointRow {
     pub depth: usize,
     /// The place of the handler in [`EndpointsPanel::endpoints`] for a handler row.
     pub endpoint: Option<usize>,
+    /// The group a module or a class row opens and folds; a handler row has none.
+    pub group: Option<GroupKey>,
+    /// Whether a group row shows the rows below it.
+    pub open: bool,
+}
+
+/// A group of the tree that its arrow opens and folds: a module, or a class of a module.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GroupKey {
+    Module(String),
+    Class(String, String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +89,8 @@ pub struct EndpointsPanel {
     query: TextField,
     method: Option<HttpMethod>,
     selected: Option<usize>,
+    /// The groups the user folded.
+    folded: HashSet<GroupKey>,
     rows: Vec<EndpointRow>,
     endpoints: Vec<Shown>,
     /// Every handler of the project, before the filter: the header says how many the tree
@@ -102,6 +118,7 @@ impl EndpointsPanel {
                 query: TextField::default(),
                 method: None,
                 selected: None,
+                folded: HashSet::new(),
                 rows: Vec::new(),
                 endpoints: Vec::new(),
                 total: 0,
@@ -287,7 +304,9 @@ impl EndpointsPanel {
         .contains(&needle)
     }
 
-    /// Builds the tree from the scans, the filter and the method.
+    /// Builds the tree from the scans, the filter and the method. A folded group leaves its rows
+    /// out of the tree, but its handlers stay in [`Self::endpoints`], which the header counts; a
+    /// filter opens every group it keeps.
     fn rebuild(&mut self) {
         self.total = self.scans.values().map(|scan| scan.endpoints.len()).sum();
         let mut modules: BTreeMap<String, BTreeMap<String, Vec<Shown>>> = BTreeMap::new();
@@ -308,32 +327,47 @@ impl EndpointsPanel {
                     });
             }
         }
+        let filtering = self.narrowed();
         self.endpoints.clear();
         self.rows.clear();
         for (module, classes) in modules {
+            let module_key = GroupKey::Module(module.clone());
+            let module_open = filtering || !self.folded.contains(&module_key);
             self.rows.push(EndpointRow {
                 kind: EndpointRowKind::Module,
-                label: module,
+                label: module.clone(),
                 depth: 0,
                 endpoint: None,
+                group: Some(module_key),
+                open: module_open,
             });
             for (class, handlers) in classes {
-                self.rows.push(EndpointRow {
-                    kind: EndpointRowKind::Class,
-                    label: class.rsplit('.').next().unwrap_or(&class).to_owned(),
-                    depth: 1,
-                    endpoint: None,
-                });
+                let class_key = GroupKey::Class(module.clone(), class.clone());
+                let class_open = filtering || !self.folded.contains(&class_key);
+                if module_open {
+                    self.rows.push(EndpointRow {
+                        kind: EndpointRowKind::Class,
+                        label: class.rsplit('.').next().unwrap_or(&class).to_owned(),
+                        depth: 1,
+                        endpoint: None,
+                        group: Some(class_key),
+                        open: class_open,
+                    });
+                }
                 for shown in handlers {
                     let label =
                         format!("{} {}", shown.endpoint.method.as_str(), shown.endpoint.path);
                     self.endpoints.push(shown);
-                    self.rows.push(EndpointRow {
-                        kind: EndpointRowKind::Endpoint,
-                        label,
-                        depth: 2,
-                        endpoint: Some(self.endpoints.len() - 1),
-                    });
+                    if module_open && class_open {
+                        self.rows.push(EndpointRow {
+                            kind: EndpointRowKind::Endpoint,
+                            label,
+                            depth: 2,
+                            endpoint: Some(self.endpoints.len() - 1),
+                            group: None,
+                            open: false,
+                        });
+                    }
                 }
             }
         }
@@ -351,11 +385,36 @@ impl EndpointsPanel {
         self.rows.iter().position(|row| row.endpoint.is_some())
     }
 
+    /// Whether the filter or the method keeps some handlers out of the tree.
+    fn narrowed(&self) -> bool {
+        !self.query.text.trim().is_empty() || self.method.is_some()
+    }
+
+    /// Opens a group that is folded, or folds one that is open. The selected handler stays
+    /// selected while its row is on the screen.
+    fn toggle_group(&mut self, key: GroupKey, cx: &mut Context<Self>) {
+        // A filter opens every group, so an arrow has nothing to fold while the filter is on.
+        if self.narrowed() {
+            return;
+        }
+        let selected = self.selected.and_then(|row| self.rows.get(row)?.endpoint);
+        if !self.folded.remove(&key) {
+            self.folded.insert(key);
+        }
+        self.rebuild();
+        self.selected = selected.and_then(|endpoint| {
+            self.rows
+                .iter()
+                .position(|row| row.endpoint == Some(endpoint))
+        });
+        cx.notify();
+    }
+
     /// The count the header shows: how many handlers the tree has, and how many of the
     /// whole project while the filter narrows the list.
     fn count_text(&self) -> String {
         let shown = self.handlers();
-        let narrowed = !self.query.text.trim().is_empty() || self.method.is_some();
+        let narrowed = self.narrowed();
         if narrowed {
             let noun = if self.total == 1 {
                 "endpoint"
@@ -412,10 +471,21 @@ impl EndpointsPanel {
         cx.notify();
     }
 
-    /// Selects the handler of a place, as Show in Endpoints does.
+    /// Selects the handler of a place, as Show in Endpoints does. The groups of the handler
+    /// open, so that its row is on the screen.
     pub fn show_at(&mut self, path: &Path, line: u32, cx: &mut Context<Self>) {
         self.query = TextField::default();
         self.method = None;
+        let place = self
+            .scans
+            .values()
+            .flat_map(|scan| scan.endpoints.iter())
+            .find(|endpoint| endpoint.file == path && endpoint.line == line)
+            .map(|endpoint| (self.module_of(path), endpoint.class.clone()));
+        if let Some((module, class)) = place {
+            self.folded.remove(&GroupKey::Module(module.clone()));
+            self.folded.remove(&GroupKey::Class(module, class));
+        }
         self.rebuild();
         self.selected = self.rows.iter().enumerate().find_map(|(index, _row)| {
             let shown = self.shown_at(index)?;
@@ -558,10 +628,8 @@ impl EndpointsPanel {
         row: &EndpointRow,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let label = row.label.clone();
+    ) -> Div {
         let kind = row.kind;
-        let depth = row.depth;
         let selected = self.selected == Some(index) && kind == EndpointRowKind::Endpoint;
         let icon_name = match kind {
             EndpointRowKind::Module => "nodes/module",
@@ -572,43 +640,51 @@ impl EndpointsPanel {
             EndpointRowKind::Endpoint => theme.text,
             _ => theme.text_secondary,
         };
-        div()
-            .id(("endpoints-row", index))
+        let tree = TreeRow {
+            id: format!("endpoints-row-{index}").into(),
+            depth: row.depth,
+            label: row.label.clone().into(),
+            hint: None,
+            icon: icon_name,
+            expandable: row.group.is_some(),
+            open: row.open,
+            selected,
+        };
+        // A group opens and folds by its arrow, and by a click on its row.
+        let group = row.group.clone();
+        let chevron = group.clone().map(|key| {
+            let on_chevron: ChevronClick =
+                Rc::new(cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                    this.toggle_group(key.clone(), cx)
+                }));
+            on_chevron
+        });
+        let handler = group.is_none();
+        let element = tree_row_placed(tree, HintPlacement::End, chevron, theme)
             .debug_selector(move || format!("endpoints-row-{index}"))
-            .flex()
-            .items_center()
-            .flex_none()
-            .w_full()
-            .h(px(ROW_HEIGHT))
-            .gap(px(SPACE_XS))
-            .pl(px(SPACE_M + depth as f32 * SPACE_L))
-            .pr(px(SPACE_M))
-            .rounded(px(ROW_RADIUS))
-            .when(selected, |this| this.bg(theme.selection))
-            .hover(move |style| style.bg(theme.selection_hover))
+            .text_color(text_color)
             .on_click(cx.listener(move |this, _, window, cx| {
                 window.focus(&this.focus, cx);
-                this.selected = Some(index);
-                this.open_row(index, window, cx);
-                cx.notify();
+                match &group {
+                    Some(key) => this.toggle_group(key.clone(), cx),
+                    None => {
+                        this.selected = Some(index);
+                        this.open_row(index, window, cx);
+                        cx.notify();
+                    }
+                }
             }))
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.selected = Some(index);
-                    this.row_menu(index, event.position, cx);
-                    cx.notify();
-                }),
-            )
-            .child(icon(icon_name, theme))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(text_color)
-                    .child(label),
-            )
+            .when(handler, |this| {
+                this.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.selected = Some(index);
+                        this.row_menu(index, event.position, cx);
+                        cx.notify();
+                    }),
+                )
+            });
+        div().w_full().px(px(ROW_MARGIN)).child(element)
     }
 
     fn method_button(

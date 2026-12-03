@@ -71,7 +71,18 @@ final class SchemaReader {
                 "type", "schema-done",
                 "id", Long.valueOf(id),
                 "truncated", Boolean.valueOf(truncated),
-                "partial", Boolean.valueOf(partial[0])));
+                "partial", Boolean.valueOf(partial[0]),
+                "currentSchema", currentSchema(connection)));
+    }
+
+    /** The schema the connection opens to, as the driver names it; null when it cannot say. */
+    private static String currentSchema(Connection connection) {
+        try {
+            return connection.getSchema();
+        } catch (SQLException | RuntimeException | AbstractMethodError error) {
+            // A driver older than JDBC 4.1 has no getSchema: the window then picks the schema by its address.
+            return null;
+        }
     }
 
     private static List<Object> columns(

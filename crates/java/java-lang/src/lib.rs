@@ -120,6 +120,21 @@ pub fn symbols_for(path: &Path) -> Option<&'static dyn SymbolProvider> {
     is_source(path).then(|| java_syntax::java_symbols() as &dyn SymbolProvider)
 }
 
+/// The icon of a source file by the type it declares at the top, the one named after the
+/// file: an interface, an enum, a record, an annotation, an abstract class or a class. The
+/// application shows it on the tabs and in the trees, so they name a file after its type
+/// rather than its extension.
+pub fn file_icon(path: &Path, text: &str) -> &'static str {
+    match java_syntax::file_kind(path, text) {
+        java_syntax::FileKind::Class => "nodes/class",
+        java_syntax::FileKind::AbstractClass => "nodes/abstractClass",
+        java_syntax::FileKind::Interface => "nodes/interface",
+        java_syntax::FileKind::Enum => "nodes/enum",
+        java_syntax::FileKind::Record => "nodes/record",
+        java_syntax::FileKind::Annotation => "nodes/annotation",
+    }
+}
+
 /// How a project builds and runs.
 pub struct ProjectBuild {
     pub tool: Option<Arc<dyn BuildSystem>>,

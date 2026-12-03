@@ -222,6 +222,12 @@ impl lang_api::ImplicitUseProvider for JavaProject {
     }
 }
 
+impl lang_api::DeclarationSpanProvider for JavaProject {
+    fn declaration_spans(&self, text: &str) -> Vec<std::ops::Range<u32>> {
+        java_syntax::declaration_spans(text)
+    }
+}
+
 impl LanguageSupport for JavaProject {
     fn id(&self) -> LanguageId {
         LANGUAGE_ID
@@ -422,6 +428,10 @@ impl LanguageSupport for JavaProject {
     }
 
     fn implicit_uses(&self) -> Option<&dyn lang_api::ImplicitUseProvider> {
+        Some(self)
+    }
+
+    fn declaration_spans(&self) -> Option<&dyn lang_api::DeclarationSpanProvider> {
         Some(self)
     }
 

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use base::Result;
 use proc_sup::ProcessSpec;
-use project_model::cache_file;
+use project_model::{Module, ProjectModel, TEST_UNIT, cache_file};
 
 use crate::env::fresh_directory;
 use crate::{BuildEnv, Gradle, LocalRepositories, Maven};
@@ -245,6 +245,91 @@ fn maven_selector(module: &str) -> &str {
     }
 }
 
+/// The module that runs the tests of a selection which names none, in a project with several
+/// modules; `None` runs the selection as it is, in every module. A file or a folder of the
+/// request picks the innermost module that holds it, so the root of the project never takes
+/// a file of a submodule. Without a path, each class must lie in the test roots of one module,
+/// or the package must, and all of them in the same module.
+pub fn module_of_tests(
+    model: &ProjectModel,
+    selection: &TestSelection,
+    path: Option<&Path>,
+) -> Option<String> {
+    if model.modules.len() < 2 {
+        return None;
+    }
+    // The ids of a model read from the POM files alone come from their text, and may not be
+    // the ids the reactor knows. Until the tool resolves the model, the run keeps the whole
+    // reactor, as it did before.
+    if model.tool == "maven" && !model.resolved {
+        return None;
+    }
+    if let Some(module) = path.and_then(|path| innermost_module(model, path)) {
+        return Some(module.id.clone());
+    }
+    if selection.cases.is_empty() && selection.class.is_none() {
+        let folder = selection.package.as_deref()?.replace('.', "/");
+        return test_owner(model, Path::new(&folder)).map(|module| module.id.clone());
+    }
+    let classes: Vec<&str> = match selection.cases.is_empty() {
+        true => selection.class.iter().map(String::as_str).collect(),
+        false => selection
+            .cases
+            .iter()
+            .map(|(class, _)| class.as_str())
+            .collect(),
+    };
+    let owners = classes
+        .into_iter()
+        .map(|class| test_owner(model, &class_file(class)))
+        .collect::<Option<Vec<_>>>()?;
+    let first = owners.first()?;
+    owners
+        .iter()
+        .all(|owner| owner.id == first.id)
+        .then(|| first.id.clone())
+}
+
+/// The module that holds `path`: the innermost one whose folder contains it. The root of the
+/// project counts only for a path that one of its test roots holds, so a file that no module
+/// covers names none.
+fn innermost_module<'a>(model: &'a ProjectModel, path: &Path) -> Option<&'a Module> {
+    model
+        .modules
+        .iter()
+        .filter(|module| !module.dir.as_os_str().is_empty() && path.starts_with(&module.dir))
+        .filter(|module| {
+            module.dir != model.root || test_roots(module).any(|root| path.starts_with(root))
+        })
+        .max_by_key(|module| module.dir.components().count())
+}
+
+/// The one module whose test roots hold `relative`, a file or a folder. `None` when no module
+/// holds it or when several do.
+fn test_owner<'a>(model: &'a ProjectModel, relative: &Path) -> Option<&'a Module> {
+    let mut owners = model
+        .modules
+        .iter()
+        .filter(|module| test_roots(module).any(|root| root.join(relative).exists()));
+    let owner = owners.next()?;
+    owners.next().is_none().then_some(owner)
+}
+
+/// The source roots of the test unit of a module.
+fn test_roots(module: &Module) -> impl Iterator<Item = &PathBuf> {
+    module
+        .units
+        .iter()
+        .filter(|unit| unit.name == TEST_UNIT)
+        .flat_map(|unit| unit.source_roots.iter())
+}
+
+/// The source file of a class: `a/b/C.java` for `a.b.C` and for its inner class `a.b.C$Inner`.
+fn class_file(class: &str) -> PathBuf {
+    let top = class.split('$').next().unwrap_or(class);
+    PathBuf::from(format!("{}.java", top.replace('.', "/")))
+}
+
 /// The `--tests` filter of Gradle for a package. Its `*` matches any part of the name, dots
 /// included, so the classes of the subpackages run with the package.
 fn gradle_package_pattern(package: &str) -> String {
@@ -386,7 +471,7 @@ impl Gradle {
 mod tests {
     use super::*;
     use base::program::cmd_script;
-    use project_model::{BuildSystem, ToolHome};
+    use project_model::{BuildSystem, ToolHome, Unit};
 
     /// A Maven of a scratch project with a program, a listener and a JDK record, so a
     /// test command is planned without the machine's tools.
@@ -605,6 +690,195 @@ mod tests {
         assert_eq!(
             surefire_pattern(&selection).as_deref(),
             Some("org/springframework/samples/petclinic/owner/**/*")
+        );
+    }
+
+    /// The root pom and two modules, `core` and `test`. The ids are the coordinates of the
+    /// poms, and the folder `core` is not the artifact `jenkins-core`, as in a real project.
+    fn three_modules(root: &Path) -> ProjectModel {
+        let module = |id: &str, folder: &str| Module {
+            id: id.into(),
+            name: folder.into(),
+            dir: root.join(folder),
+            units: vec![Unit {
+                name: TEST_UNIT.into(),
+                source_roots: vec![root.join(folder).join("src/test/java")],
+                ..Unit::default()
+            }],
+            ..Module::default()
+        };
+        ProjectModel {
+            root: root.to_path_buf(),
+            tool: "maven".into(),
+            resolved: true,
+            modules: vec![
+                Module {
+                    id: "org.jenkins:parent:1.0".into(),
+                    name: "parent".into(),
+                    dir: root.to_path_buf(),
+                    units: vec![Unit {
+                        name: TEST_UNIT.into(),
+                        source_roots: vec![root.join("src/test/java")],
+                        ..Unit::default()
+                    }],
+                    ..Module::default()
+                },
+                module("org.jenkins:jenkins-core:1.0", "core"),
+                module("org.jenkins:jenkins-test:1.0", "test"),
+            ],
+            ..ProjectModel::default()
+        }
+    }
+
+    fn write_source(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+
+    fn of_class(class: &str) -> TestSelection {
+        TestSelection {
+            class: Some(class.into()),
+            ..TestSelection::default()
+        }
+    }
+
+    #[test]
+    fn a_class_runs_in_the_module_whose_test_root_holds_its_file() {
+        let root = test_support::scratch("module-of-class");
+        let model = three_modules(&root);
+        write_source(&root.join("core/src/test/java/hudson/UtilTest.java"));
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("hudson.UtilTest"), None).as_deref(),
+            Some("org.jenkins:jenkins-core:1.0")
+        );
+        assert_eq!(
+            module_of_tests(&model, &of_class("hudson.UtilTest$Inner"), None).as_deref(),
+            Some("org.jenkins:jenkins-core:1.0"),
+            "an inner class lies in the file of its outer class"
+        );
+    }
+
+    #[test]
+    fn a_package_folder_runs_in_the_module_that_holds_the_folder() {
+        let root = test_support::scratch("module-of-package");
+        let model = three_modules(&root);
+        let folder = root.join("test/src/test/java/x");
+        fs::create_dir_all(&folder).unwrap();
+        let package = TestSelection {
+            package: Some("x".into()),
+            ..TestSelection::default()
+        };
+
+        assert_eq!(
+            module_of_tests(&model, &package, Some(folder.as_path())).as_deref(),
+            Some("org.jenkins:jenkins-test:1.0")
+        );
+        assert_eq!(
+            module_of_tests(&model, &package, None).as_deref(),
+            Some("org.jenkins:jenkins-test:1.0"),
+            "without a path, the one module whose test roots hold the folder"
+        );
+    }
+
+    #[test]
+    fn a_file_outside_the_modules_names_no_module() {
+        let root = test_support::scratch("module-of-project");
+        let model = three_modules(&root);
+        let outside = test_support::scratch("module-of-elsewhere");
+        let file = outside.join("Outside.java");
+        write_source(&file);
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("Outside"), Some(file.as_path())),
+            None
+        );
+    }
+
+    #[test]
+    fn a_class_in_the_test_roots_of_two_modules_names_no_module() {
+        let root = test_support::scratch("module-of-both");
+        let model = three_modules(&root);
+        write_source(&root.join("core/src/test/java/hudson/Shared.java"));
+        write_source(&root.join("test/src/test/java/hudson/Shared.java"));
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("hudson.Shared"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_project_of_one_module_names_no_module() {
+        let root = test_support::scratch("module-of-single");
+        let mut model = three_modules(&root);
+        model
+            .modules
+            .retain(|module| module.id.ends_with("jenkins-core:1.0"));
+        write_source(&root.join("core/src/test/java/hudson/UtilTest.java"));
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("hudson.UtilTest"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_test_of_a_class_runs_maven_in_its_module_with_pl_and_am() {
+        let (root, tool) = maven_tool("module-of-class", false);
+        let model = three_modules(&root);
+        write_source(&root.join("core/src/test/java/hudson/UtilTest.java"));
+        let mut selection = of_class("hudson.UtilTest");
+        selection.module = module_of_tests(&model, &selection, None);
+        let hook = TestHook {
+            port: 1,
+            token: "token".into(),
+        };
+
+        let args = arguments(&tool.test_command(&root, &selection, &hook).unwrap());
+
+        let pl = args
+            .iter()
+            .position(|arg| arg == "-pl")
+            .expect("a -pl selector");
+        assert_eq!(args[pl + 1], "org.jenkins:jenkins-core");
+        assert!(args.iter().any(|arg| arg == "-am"), "{args:?}");
+        assert!(
+            args.iter().any(|arg| arg == "-Dtest=hudson.UtilTest"),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_of_the_root_names_the_root_only_in_its_test_roots() {
+        let root = test_support::scratch("module-of-root");
+        let model = three_modules(&root);
+        let test = root.join("src/test/java/RootTest.java");
+        write_source(&test);
+        let loose = root.join("scratch/Loose.java");
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("RootTest"), Some(test.as_path())).as_deref(),
+            Some("org.jenkins:parent:1.0")
+        );
+        assert_eq!(
+            module_of_tests(&model, &of_class("Loose"), Some(loose.as_path())),
+            None,
+            "a file of the root outside its test roots is covered by no module"
+        );
+    }
+
+    #[test]
+    fn a_model_the_tool_has_not_resolved_names_no_module_for_maven() {
+        let root = test_support::scratch("module-of-unresolved");
+        let mut model = three_modules(&root);
+        model.resolved = false;
+        write_source(&root.join("core/src/test/java/hudson/UtilTest.java"));
+
+        assert_eq!(
+            module_of_tests(&model, &of_class("hudson.UtilTest"), None),
+            None,
+            "the ids of the POM files alone may not be the ones the reactor knows"
         );
     }
 }

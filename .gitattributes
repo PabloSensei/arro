@@ -1,0 +1,3 @@
+# The project of the visual tests keeps LF endings on every system: the status bar of
+# its pictures shows the line separator.
+tools/visual/project/** text eol=lf

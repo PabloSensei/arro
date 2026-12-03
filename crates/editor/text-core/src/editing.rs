@@ -175,18 +175,30 @@ pub fn line_indent_of<S: TextStore>(store: &S, offset: usize) -> String {
     line[..line.len() - line.trim_start().len()].to_owned()
 }
 
+/// The end of the spaces and tabs that follow `at` on its line.
+fn blank_end<S: TextStore>(store: &S, at: usize) -> usize {
+    let line_end = store.line_end(store.offset_to_line(at));
+    let mut end = at;
+    while end < line_end && matches!(store.char_at(end), Some(' ' | '\t')) {
+        end += 1;
+    }
+    end
+}
+
 /// Enter. Between a bracket and its partner the partner moves to a line of its own and
-/// the caret lands in the empty line between them.
+/// the caret lands in the empty line between them. The spaces and tabs right after a caret
+/// go with the line break, so the new line takes the indent of its block and nothing more.
 pub fn newline<S: TextStore>(
     buffer: &mut Buffer<S>,
     indent: impl Fn(&S, usize) -> String,
     source: EditSource,
 ) -> Change {
     let store = buffer.snapshot();
-    let plans = buffer
-        .selections()
+    let selections: Vec<Selection> = buffer.selections().iter().copied().collect();
+    let plans = selections
         .iter()
-        .map(|selection| {
+        .enumerate()
+        .map(|(index, selection)| {
             let inner = indent(&store, selection.start());
             let between = selection.is_empty()
                 && char_before(&store, selection.head)
@@ -201,10 +213,20 @@ pub fn newline<S: TextStore>(
                     select: at..at,
                 };
             }
+            // The blanks stop at the next caret, so two carets in one run of blanks never
+            // replace the same text.
+            let range = if selection.is_empty() {
+                let next = selections
+                    .get(index + 1)
+                    .map_or(usize::MAX, Selection::start);
+                selection.head..blank_end(&store, selection.head).min(next)
+            } else {
+                selection.range()
+            };
             let text = format!("\n{inner}");
             let end = text.len();
             Plan {
-                range: selection.range(),
+                range,
                 text,
                 select: end..end,
             }

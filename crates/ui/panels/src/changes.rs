@@ -604,6 +604,35 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"\xEF\xBB\xBF1\r\ntwo\r\n");
     }
 
+    /// A server on Windows sends its new lines with `\r\n`: a file of `\r\n` keeps one per
+    /// line, never `\r\r\n`.
+    #[test]
+    fn a_closed_crlf_file_takes_new_lines_of_a_server_without_doubling_them() {
+        let directory = directory("crlf-server-lines");
+        let path = directory.join("A.txt");
+        std::fs::write(&path, b"import a;\r\nimport b;\r\nclass A {}\r\n").unwrap();
+
+        let edit = DocumentEdit {
+            span: TextSpan {
+                start: TextPoint {
+                    line: 0,
+                    character: 0,
+                },
+                end: TextPoint {
+                    line: 2,
+                    character: 0,
+                },
+            },
+            text: "import a;\r\nimport c;\r\n".to_owned(),
+        };
+        let failed = apply_to_files(&[(path.clone(), vec![edit])]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            b"import a;\r\nimport c;\r\nclass A {}\r\n"
+        );
+    }
+
     #[test]
     fn a_change_brings_a_new_file_into_being_from_an_empty_text() {
         let directory = directory("new-file");

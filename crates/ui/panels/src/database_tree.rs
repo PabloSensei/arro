@@ -42,6 +42,16 @@ impl Fold {
             _ => true,
         }
     }
+
+    /// The source the node hangs below.
+    pub(crate) fn source(&self) -> &SourceId {
+        match self {
+            Fold::Source(source)
+            | Fold::Schema { source, .. }
+            | Fold::Group { source, .. }
+            | Fold::Part { source, .. } => source,
+        }
+    }
 }
 
 /// Whether a node is open, given what the user has folded and opened.
@@ -64,6 +74,18 @@ pub(crate) enum Action {
     Table { source: SourceId, table: Table },
     /// A leaf: nothing happens.
     None,
+}
+
+impl Action {
+    /// The source a row belongs to, when the action names it. A column, a key or an index
+    /// names none: it is a leaf of a table.
+    pub(crate) fn source(&self) -> Option<&SourceId> {
+        match self {
+            Action::Source(source) | Action::Table { source, .. } => Some(source),
+            Action::Fold(fold) => Some(fold.source()),
+            Action::None => None,
+        }
+    }
 }
 
 /// Where the grey hint of a row stands: right after the label, cut first when the row is
@@ -186,6 +208,22 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
         }
     }
     rows
+}
+
+/// The path of every row: the ids of the row and of the rows it hangs below, from its source
+/// down. An id alone does not name a row, because two sources can list one table; the keys of
+/// the tree compare paths, and a row keeps its path while the rows around it change.
+pub(crate) fn paths(rows: &[Entry]) -> Vec<Vec<String>> {
+    let mut ancestors: Vec<String> = Vec::new();
+    rows.iter()
+        .map(|row| {
+            // The rows come in the order of the tree, so the last row of each smaller depth is
+            // the parent of this one.
+            ancestors.truncate(row.depth);
+            ancestors.push(row.id.clone());
+            ancestors.clone()
+        })
+        .collect()
 }
 
 /// The schemas of a source in the order of the tree: the schemas of the user by name, and the

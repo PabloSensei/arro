@@ -29,6 +29,7 @@ mod console_follow;
 mod console_input;
 mod console_links;
 mod console_search;
+mod console_selection;
 mod copy_class;
 mod coverage;
 mod create_test;
@@ -588,6 +589,8 @@ mod window_tests_stack_traces;
 #[cfg(test)]
 mod window_tests_database_polish;
 #[cfg(test)]
+mod window_tests_database_polish_t0545;
+#[cfg(test)]
 mod window_tests_idea_import;
 #[cfg(test)]
 mod window_tests_idea_settings;
@@ -749,6 +752,8 @@ mod window_tests_build_profiles;
 mod window_tests_gradle_wrapper;
 #[cfg(test)]
 mod window_tests_idea_polish;
+#[cfg(test)]
+mod window_tests_log_graph_width;
 #[cfg(all(test, windows))]
 mod window_tests_run_build_reason;
 #[cfg(test)]
@@ -1321,6 +1326,7 @@ fn install(
     usages::bind_keys(cx);
     terminal_panel::bind_keys(cx);
     bookmarks::bind_keys(cx);
+    database_panel::bind_keys(cx);
 
     let mut templates = tree_ops::basic_templates();
     templates.extend(project.templates.iter().cloned());
@@ -2090,6 +2096,12 @@ fn watch_project(
                         break;
                     }
                 }
+                IndexEvent::Icons => {
+                    let applied = this.update(cx, icons_changed);
+                    if applied.is_err() {
+                        break;
+                    }
+                }
                 IndexEvent::Watched(changes) => {
                     let applied = this.update(cx, |workspace, cx| {
                         watched_changed(workspace, &changes, cx);
@@ -2144,6 +2156,17 @@ fn watched_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context
     }
     let panel = cx.global::<script::ActiveRunPanel>().0.clone();
     panel.update(cx, |panel, cx| panel.store_changed(cx));
+}
+
+/// The kind of the files the application reads from their text is new, after the scan or
+/// after a save: the tabs take the icons of their types again, and the project tree draws
+/// its rows again.
+fn icons_changed(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    workspace.refresh_tab_icons(cx);
+    if let Some(panel) = cx.try_global::<project::ActiveProjectPanel>() {
+        let panel = panel.0.clone();
+        panel.update(cx, |_, cx| cx.notify());
+    }
 }
 
 fn disk_changed(workspace: &Workspace, changes: &[FsChange], cx: &mut Context<Workspace>) {
@@ -2731,3 +2754,48 @@ mod window_tests_search_empty;
 
 #[cfg(test)]
 mod window_tests_t0528;
+
+#[cfg(test)]
+mod window_tests_t0531;
+
+#[cfg(test)]
+mod window_tests_t0533;
+
+#[cfg(test)]
+mod window_tests_completion_doc_place;
+
+#[cfg(test)]
+mod window_tests_file_kind_icons;
+
+#[cfg(test)]
+mod window_tests_t0534;
+
+#[cfg(test)]
+mod window_tests_t0535;
+
+#[cfg(test)]
+mod window_tests_compare_code_vision;
+
+#[cfg(test)]
+mod window_tests_t0541;
+
+#[cfg(test)]
+mod window_tests_console_selection;
+
+#[cfg(test)]
+mod window_tests_field_text;
+
+#[cfg(test)]
+mod window_tests_t0543;
+
+#[cfg(test)]
+mod window_tests_console_scroll;
+
+#[cfg(test)]
+mod window_tests_database_tree_keys;
+
+#[cfg(test)]
+mod debug_values_size_tests;
+
+#[cfg(test)]
+mod window_tests_t0547;

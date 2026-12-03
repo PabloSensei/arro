@@ -481,7 +481,10 @@ fn check_tools(cx: &mut TestAppContext, name: &str, layout: Layout) {
 
 #[ui_kit::gpui::test]
 fn tool_windows_have_no_crossing_controls(cx: &mut TestAppContext) {
-    check_tools(cx, "overlap-tools", Layout::default());
+    // The folder of the test is the name of the project in the title bar, and the serial of
+    // the temporary folder makes it long: a short name keeps the check about the controls
+    // of a window, whose name a user reads as he sees it, and not about truncation.
+    check_tools(cx, "tool", Layout::default());
 }
 
 #[ui_kit::gpui::test]
@@ -490,7 +493,7 @@ fn narrow_tool_windows_have_no_crossing_controls(cx: &mut TestAppContext) {
     layout.left.size = 360.;
     layout.right.size = 360.;
     layout.bottom.size = 200.;
-    check_tools(cx, "overlap-tools-narrow", layout);
+    check_tools(cx, "narrow", layout);
 }
 
 /// The names of the controls a frame shows.

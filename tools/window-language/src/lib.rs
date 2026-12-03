@@ -1129,6 +1129,12 @@ pub fn symbols_for(path: &Path) -> Option<&'static dyn SymbolProvider> {
     java_lang::symbols_for(path)
 }
 
+/// The icon of a source file by the type it declares, for the window tests of neutral
+/// crates that must not name the language.
+pub fn file_icon(path: &Path, text: &str) -> &'static str {
+    java_lang::file_icon(path, text)
+}
+
 pub fn test_sites(source: &str, path: &Path) -> Vec<TestSite> {
     java_lang::test_sites(source, path)
 }

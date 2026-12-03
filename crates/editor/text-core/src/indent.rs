@@ -126,11 +126,16 @@ pub fn detect(text: &str) -> Option<(bool, usize)> {
     if tab_lines >= space_lines {
         return Some((true, 4));
     }
-    // The step is the smallest of the usual steps 2, 4 and 8 that some line is indented
-    // by. Lines aligned to a bracket have any width, so neither the most frequent width
-    // nor the greatest common divisor is a safe guess; the fallback is the divisor only
-    // when none of the usual steps occurs, such as in a file indented by three.
-    let step = [2, 4, 8].into_iter().find(|step| widths.contains(step));
+    // The step is the smallest of the usual steps 2, 4 and 8 that enough lines are indented
+    // by: at least one line in twenty. Lines aligned to a bracket have any width, so neither
+    // the most frequent width nor the greatest common divisor is a safe guess, and a stray
+    // line, such as a comment two spaces in, does not make a file indented by four a file
+    // indented by two. The fallback is the divisor only when none of the usual steps occurs,
+    // such as in a file indented by three.
+    let enough = widths.len().div_ceil(20);
+    let step = [2, 4, 8]
+        .into_iter()
+        .find(|step| widths.iter().filter(|width| *width == step).count() >= enough);
     let size = step.or_else(|| widths.iter().copied().reduce(gcd).filter(|size| *size >= 2))?;
     Some((false, size))
 }
@@ -219,6 +224,19 @@ mod tests {
         }
         text.push_str("    field;\n    field;\n");
         text.push_str("       aligned(\n");
+        assert_eq!(detect(&text), Some((false, 4)));
+    }
+
+    #[test]
+    fn a_stray_line_two_spaces_in_keeps_a_step_of_four() {
+        let mut text = String::from("class A {\n");
+        for _ in 0..20 {
+            text.push_str("    field;\n");
+        }
+        for _ in 0..40 {
+            text.push_str("        step();\n");
+        }
+        text.push_str("  // a comment two spaces in\n");
         assert_eq!(detect(&text), Some((false, 4)));
     }
 

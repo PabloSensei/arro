@@ -77,6 +77,16 @@ pub trait ImplicitUseProvider: Send + Sync {
     fn implicit_use_spans(&self, text: &str) -> Vec<Range<u32>>;
 }
 
+/// The declarations of a source file, so that the row of a label stands above the whole
+/// declaration as IDEA draws it: over its first annotation, under its documentation
+/// comment. The editor knows no language and asks the language for the places.
+pub trait DeclarationSpanProvider: Send + Sync {
+    /// The spans of one source file: from the first line of every declaration, its
+    /// annotations included, to the line of its name. Lines count from zero and the end of
+    /// a span is not in it.
+    fn declaration_spans(&self, text: &str) -> Vec<Range<u32>>;
+}
+
 /// Which labels Settings shows above the declarations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CodeVisionSettings {

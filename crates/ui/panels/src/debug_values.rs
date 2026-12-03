@@ -44,8 +44,9 @@ impl Piece {
 /// A quoted value is a string, `true`, `false` and `null` are keywords and a plain number is
 /// a number. A value that names an object or an array shows its identity, as the adapter
 /// gives it, in braces, `{Type@id}`, and the text the adapter gives after the identity follows
-/// in quotes. An array whose identity comes as `(id=N)` is shown as `{Type[n]@N}`. A value
-/// without an identity is shown as it is.
+/// in quotes. An array whose identity comes as `(id=N)` is shown as `{Type[n]@N}`. A size the
+/// adapter appends to a collection, `size=N`, follows in grey as `size = N`. A value without
+/// an identity is shown as it is.
 ///
 /// The text after the identity takes the shape of the value the language gave: a number has
 /// no quotes and the colour of a number, `{Box@12} 1`; a truth value is a keyword; a
@@ -68,6 +69,15 @@ pub fn value_pieces(value: &str, type_name: &str, reference: i64, shape: ValueSh
         return pieces;
     }
     vec![Piece::new(value, Tone::Plain)]
+}
+
+/// The text of a value after a line of the editor, where a size the adapter appends to a
+/// collection reads as IDEA writes it, `size = N`. Every other value stays as it is.
+pub fn inline_value(value: &str) -> String {
+    match value_size(value.trim()) {
+        Some((head, size)) => format!("{head}  size = {size}"),
+        None => value.to_owned(),
+    }
 }
 
 /// The piece of a boxed value that comes without the identity of its box, as the text of a
@@ -100,7 +110,10 @@ fn identity_pieces(text: &str, type_name: &str, shape: ValueShape) -> Option<Vec
         && !id.is_empty()
     {
         let mut pieces = vec![Piece::new(format!("{{{head}}}"), Tone::Muted)];
-        if !rest.is_empty() {
+        if let Some((_, size)) = value_size(text) {
+            pieces.push(Piece::new("  ", Tone::Plain));
+            pieces.push(Piece::new(format!("size = {size}"), Tone::Muted));
+        } else if !rest.is_empty() {
             pieces.push(Piece::new(" ", Tone::Plain));
             pieces.push(detail_piece(rest, shape));
         }
@@ -141,6 +154,14 @@ fn split_head(text: &str) -> (&str, &str) {
         Some(at) => (&text[..at], text[at..].trim()),
         None => (text, ""),
     }
+}
+
+/// The first word of a value and the number of a size the adapter appended to it, `size=N`.
+/// `None` when the text after the value is something else, as the details of a box.
+fn value_size(text: &str) -> Option<(&str, &str)> {
+    let (head, rest) = split_head(text);
+    let size = rest.strip_prefix("size=")?;
+    (!size.is_empty() && size.chars().all(|c| c.is_ascii_digit())).then_some((head, size))
 }
 
 /// The number of an array written as `(id=N)`.

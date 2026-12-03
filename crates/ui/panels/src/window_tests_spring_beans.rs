@@ -104,7 +104,7 @@ fn place(label: &str, file: &Path, offset: usize) -> InjectionPlace {
     }
 }
 
-fn bean(
+pub(crate) fn bean(
     name: &str,
     type_name: &str,
     stereotype: &str,
@@ -126,7 +126,7 @@ fn bean(
     }
 }
 
-fn open(
+pub(crate) fn open(
     cx: &mut TestAppContext,
     name: &str,
     files: &[(&str, &str)],

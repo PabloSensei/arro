@@ -26,16 +26,18 @@ use tool_gateway::{
     DebugVariables,
 };
 use ui_kit::base::InteractiveElementExt;
+use ui_kit::gpui::{DispatchPhase, MouseUpEvent};
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::{DEBUG_TOOL, RUN_TOOL, Workspace};
 
-use crate::ansi::{self, OutputBuffers};
+use crate::ansi::{self, Line, OutputBuffers};
 use crate::console_follow::ConsoleFollow;
 use crate::console_input::{ConsoleInput, ConsoleKey};
 use crate::console_links;
 use crate::console_search::{ConsoleSearch, SearchToggle};
+use crate::console_selection::{self, ConsoleSelection, Position};
 use crate::debug_values::{self, Holder, Piece, Tone};
 use crate::mcp_debug::{Answer as ToolAnswer, DebugBridge, Job as ToolJob, Request as ToolRequest};
 use crate::navigation;
@@ -71,6 +73,7 @@ macro_rules! debug_keys {
                     cx.bind_keys([KeyBinding::new(key, $action, Some(CONTEXT))]);
                 }
             )*
+            crate::console_selection::bind_keys(cx, platform, CONTEXT);
         }
 
         #[cfg(test)]
@@ -789,6 +792,8 @@ pub struct DebugPanel {
     /// The console list and the rule that keeps it at the last line while the user
     /// reads the end.
     console_scroll: ConsoleFollow,
+    /// The text the pointer selected in the console, and what Copy takes.
+    console_selection: ConsoleSelection,
     scroll_variables: ScrollHandle,
     scroll_watch: ScrollHandle,
     /// The run of the tests this session debugs. The Debugger tab shows its result once the
@@ -922,6 +927,7 @@ impl DebugPanel {
             title: "Debug".into(),
             scroll_tree: ScrollHandle::new(),
             console_scroll: ConsoleFollow::new(),
+            console_selection: ConsoleSelection::default(),
             scroll_variables: ScrollHandle::new(),
             scroll_watch: ScrollHandle::new(),
             tests_run: None,
@@ -2040,6 +2046,7 @@ impl DebugPanel {
             (None, Some(suite)) => {
                 let test = runner::TestRequest {
                     module: request.module.clone(),
+                    path: None,
                     package: None,
                     suite: Some(suite.clone()),
                     case: request.case.clone(),
@@ -2465,7 +2472,11 @@ impl DebugPanel {
                 |(name, (reference, type_name, value))| editor_view::DebugValue {
                     changed: changed.contains(&name),
                     name,
-                    value: self.display_value(reference, &type_name, &value),
+                    value: self.display_value(
+                        reference,
+                        &type_name,
+                        &debug_values::inline_value(&value),
+                    ),
                 },
             )
             .collect()
@@ -3291,6 +3302,7 @@ impl DebugPanel {
         self.local_console.clear();
         self.seen_console.clear();
         self.console_search.clear();
+        self.console_selection.clear();
         self.console_input.restart();
         self.build = None;
         self.build_output = OutputBuffers::default();
@@ -4599,6 +4611,8 @@ impl DebugPanel {
         let extra = self.local_console.len().saturating_sub(MAX_CONSOLE);
         if extra > 0 {
             self.local_console.drain(..extra);
+            // The oldest lines are gone, so the places of the selection moved.
+            self.console_selection.clear();
         }
     }
 
@@ -4638,20 +4652,267 @@ impl DebugPanel {
         cx.notify();
     }
 
-    /// The context menu of the console: Send EOF, as IDEA has it.
+    /// The context menu of the console: Copy, Select All and Clear All first, as IDEA has
+    /// them, then Send EOF.
     fn console_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        if !self.takes_input() {
-            return;
-        }
         let panel = cx.weak_entity();
-        let entry = MenuEntry::new("Send EOF", move |_, cx| {
-            panel.update(cx, |panel, cx| panel.send_eof(cx)).ok();
+        let copy_panel = panel.clone();
+        let copy = MenuEntry::new("Copy", move |_, cx| {
+            copy_panel
+                .update(cx, |panel, cx| {
+                    panel.copy_console_selection(cx);
+                })
+                .ok();
+        })
+        .keys("ctrl-c")
+        .enabled(self.console_selection.has_text());
+        let select_panel = panel.clone();
+        let select = MenuEntry::new("Select All", move |_, cx| {
+            select_panel
+                .update(cx, |panel, cx| {
+                    panel.select_all_console();
+                    cx.notify();
+                })
+                .ok();
+        })
+        .keys("ctrl-a");
+        let clear_panel = panel;
+        let clear = MenuEntry::new("Clear All", move |_, cx| {
+            clear_panel
+                .update(cx, |panel, cx| panel.clear_console(cx))
+                .ok();
         });
+        let mut entries = vec![copy, select, clear];
+        if self.takes_input() {
+            let panel = cx.weak_entity();
+            entries.push(MenuEntry::new("Send EOF", move |_, cx| {
+                panel.update(cx, |panel, cx| panel.send_eof(cx)).ok();
+            }));
+        }
         self.workspace
             .update(cx, |workspace, cx| {
-                workspace.show_menu(position, vec![entry], cx)
+                workspace.show_menu(position, entries, cx)
             })
             .ok();
+    }
+
+    /// Clear All: the output goes, and with it the selection.
+    fn clear_console(&mut self, cx: &mut Context<Self>) {
+        self.local_console.clear();
+        self.console_search.clear();
+        self.console_selection.clear();
+        cx.notify();
+    }
+
+    /// The place of the console text under the pointer: the line of the finished output
+    /// and the byte in it.
+    fn console_hit(
+        &self,
+        position: Point<Pixels>,
+        window: &Window,
+        clamp: bool,
+    ) -> Option<(usize, usize)> {
+        let total = self.local_console.len();
+        let kept = self.console_search.kept_count(total);
+        let rows = console_selection::Rows::of_list(&self.console_scroll.handle(), kept)?;
+        let row = if clamp {
+            rows.row_clamped(position)
+        } else {
+            rows.row(position)?
+        };
+        let index = self.console_search.line_of_row(total, row);
+        let line = self.local_console.get(index)?;
+        let text = ansi::plain(&line.text);
+        let byte = console_selection::byte_at(window, &text, rows.x(position, SPACE_M));
+        Some((index, byte))
+    }
+
+    /// A press of the left button in the console: a drag starts, Shift extends the old
+    /// selection, a double click takes a word and a triple click the line.
+    fn console_pressed(
+        &mut self,
+        position: Point<Pixels>,
+        shift: bool,
+        clicks: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((index, byte)) = self.console_hit(position, window, false) else {
+            return;
+        };
+        let at = Position::new(index, byte);
+        let len = self
+            .local_console
+            .get(index)
+            .map_or(0, |line| ansi::plain(&line.text).len());
+        match clicks {
+            3.. => self
+                .console_selection
+                .set(console_selection::line_selection(index, len)),
+            2 => {
+                let word = self.local_console.get(index).and_then(|line| {
+                    console_selection::word_at(&ansi::parse_line(&line.text, false), index, byte)
+                });
+                self.console_selection
+                    .set(word.unwrap_or(console_selection::Selection::new(at, at)));
+            }
+            _ => self.console_selection.press(at, shift),
+        }
+        cx.notify();
+    }
+
+    /// The pointer moved with the left button held, even outside the console. A pointer
+    /// past an edge starts the timer that scrolls the console toward it.
+    fn console_dragged(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.console_selection.move_pointer(position);
+        let Some((index, byte)) = self.console_hit(position, window, true) else {
+            return;
+        };
+        self.console_selection.drag(Position::new(index, byte));
+        if self.console_outside(position) {
+            if let Some(generation) = self.console_selection.begin_scroll() {
+                self.start_console_autoscroll(generation, window, cx);
+            }
+        } else {
+            self.console_selection.stop_scroll();
+        }
+        cx.notify();
+    }
+
+    /// Whether the pointer of a drag is past the top or the bottom of the console, where
+    /// the rows scroll toward it.
+    fn console_outside(&self, at: Point<Pixels>) -> bool {
+        console_selection::Rows::of_list(
+            &self.console_scroll.handle(),
+            self.console_search.kept_count(self.local_console.len()),
+        )
+        .is_some_and(|rows| at.y < rows.bounds.top() || at.y > rows.bounds.bottom())
+    }
+
+    /// Scrolls the console toward the pointer while it waits past an edge.
+    fn start_console_autoscroll(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(console_selection::AUTOSCROLL_TICK)
+                    .await;
+                let next = this.update_in(cx, |this, window, cx| {
+                    this.console_autoscroll_tick(generation, window, cx)
+                });
+                if !matches!(next, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// One tick of the scroll of a drag past an edge. False ends the timer.
+    fn console_autoscroll_tick(
+        &mut self,
+        generation: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.console_selection.scrolling_for(generation) {
+            return false;
+        }
+        let Some(pointer) = self.console_selection.pointer() else {
+            self.console_selection.stop_scroll();
+            return false;
+        };
+        if !self.console_outside(pointer) {
+            self.console_dragged(pointer, window, cx);
+            self.console_selection.stop_scroll();
+            return false;
+        }
+        let kept = self.console_search.kept_count(self.local_console.len());
+        if console_selection::scroll_list(&self.console_scroll.handle(), pointer, kept) {
+            self.console_dragged(pointer, window, cx);
+        }
+        self.console_selection.scrolling_for(generation)
+    }
+
+    fn console_released(&mut self, cx: &mut Context<Self>) {
+        self.console_selection.release();
+        cx.notify();
+    }
+
+    /// The selection span of a line of the console, for its background.
+    fn console_span(&self, index: usize, len: usize) -> Option<std::ops::Range<usize>> {
+        console_selection::line_span(self.console_selection.selection()?, index, len)
+    }
+
+    /// Ctrl+C: the text of the selection goes to the clipboard. False when nothing is
+    /// selected, so that the line the user types keeps its own copy.
+    fn copy_console_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(selection) = self.console_selection.selection() else {
+            return false;
+        };
+        if selection.is_empty() {
+            return false;
+        }
+        let lines: Vec<Line> = self
+            .local_console
+            .iter()
+            .map(|line| ansi::parse_line(&line.text, false))
+            .collect();
+        let refs: Vec<&Line> = lines.iter().collect();
+        let text = if self.console_search.filtering() {
+            let visible = self.console_search.visible_lines(self.local_console.len());
+            console_selection::selection_text_visible(&refs, &visible, selection)
+        } else {
+            console_selection::selection_text(&refs, selection)
+        };
+        if text.is_empty() {
+            return false;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        true
+    }
+
+    /// Ctrl+A: the whole output is selected.
+    fn select_all_console(&mut self) -> bool {
+        let lines: Vec<Line> = self
+            .local_console
+            .iter()
+            .map(|line| ansi::parse_line(&line.text, false))
+            .collect();
+        let refs: Vec<&Line> = lines.iter().collect();
+        let Some(selection) = console_selection::all_selection(&refs) else {
+            return false;
+        };
+        self.console_selection.set(selection);
+        true
+    }
+
+    /// Ctrl+C copies the selection of the console; without one the key goes on, so the
+    /// variables and the frames copy their rows.
+    fn copy_console_action(&mut self, cx: &mut Context<Self>) {
+        if self.copy_console_selection(cx) {
+            cx.stop_propagation();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    fn select_all_action(&mut self, cx: &mut Context<Self>) {
+        if self.select_all_console() {
+            cx.stop_propagation();
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     /// The context menu of a frame: Copy Stack and Drop Frame, when the adapter allows
@@ -6501,7 +6762,7 @@ impl DebugPanel {
         let kept = self.console_search.kept_count(self.local_console.len());
         // A reader at the end follows the output; one who scrolled up keeps their
         // place until they come back to the end. A search keeps its match on screen.
-        if kept > 0 && !self.console_search.open {
+        if kept > 0 && !self.console_search.open && !self.console_selection.is_dragging() {
             self.console_scroll.follow_end(kept - 1);
         }
         let scrolled = if kept == 0 {
@@ -6554,6 +6815,27 @@ impl DebugPanel {
                 cx,
             )
         }
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                window.focus(&this.focus, cx);
+                this.console_pressed(
+                    event.position,
+                    event.modifiers.shift,
+                    event.click_count,
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.console_released(cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| this.console_released(cx)),
+        )
         .flex_1()
         .min_h_0();
         let tools = debug_console_tools(self, &theme, cx);
@@ -6569,6 +6851,7 @@ impl DebugPanel {
         // however far the output above has scrolled.
         let mut body = div()
             .debug_selector(|| "debug-console-body".to_owned())
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -6576,7 +6859,8 @@ impl DebugPanel {
             .child(tools)
             .children(search)
             .children(filter)
-            .child(scrolled);
+            .child(scrolled)
+            .child(console_pointer_layer(cx.entity()));
         if self.takes_input() {
             body = body.child(
                 div()
@@ -6622,6 +6906,7 @@ impl DebugPanel {
                 let linked = console_links::looks_like_link(&text);
                 let ranges = self.console_search.ranges(index).to_vec();
                 let parsed = ansi::parse_line(&line.text, false);
+                let span = self.console_span(index, parsed.text.len());
                 let mut element = div()
                     .id(("debug-console-line", index))
                     .debug_selector(move || format!("debug-console-line-{index}"))
@@ -6631,7 +6916,7 @@ impl DebugPanel {
                     .font_family(MONO_FONT)
                     .text_size(px(CODE_SIZE))
                     .text_color(color)
-                    .child(ansi::highlighted(&parsed, theme, &ranges));
+                    .child(ansi::highlighted(&parsed, theme, &ranges, span));
                 if linked {
                     element = element
                         .cursor_pointer()
@@ -8728,6 +9013,47 @@ fn thread_entry(panel: WeakEntity<DebugPanel>, thread: &Thread) -> MenuEntry {
     })
 }
 
+/// The layer that hears the pointer of a console drag anywhere in the window: a drag that
+/// leaves the console still extends its selection, the console scrolls while the pointer
+/// waits past an edge, and a release outside ends the drag.
+fn console_pointer_layer(view: Entity<DebugPanel>) -> AnyElement {
+    canvas(
+        |_, _, _| {},
+        move |_, _, window, _| {
+            let moved = view.clone();
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                moved.update(cx, |this, cx| {
+                    if !this.console_selection.is_dragging() {
+                        return;
+                    }
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        this.console_dragged(event.position, window, cx);
+                    } else {
+                        this.console_released(cx);
+                    }
+                });
+            });
+            let released = view.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                    return;
+                }
+                released.update(cx, |this, cx| {
+                    if this.console_selection.is_dragging() {
+                        this.console_released(cx);
+                    }
+                });
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .into_any_element()
+}
+
 impl Render for DebugPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
@@ -8943,6 +9269,26 @@ impl Render for DebugPanel {
             .h_full()
             .on_click(cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)))
             .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &crate::run::CopyConsole, window, cx| {
+                    if this.search_focus.is_focused(window) || this.filter_focus.is_focused(window)
+                    {
+                        cx.propagate();
+                        return;
+                    }
+                    this.copy_console_action(cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &crate::run::SelectAllConsole, window, cx| {
+                    if this.search_focus.is_focused(window) || this.filter_focus.is_focused(window)
+                    {
+                        cx.propagate();
+                        return;
+                    }
+                    this.select_all_action(cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &NewWatch, _, cx| this.start_watch(cx)))
             .on_action(cx.listener(|this, _: &DeleteWatch, _, cx| this.delete_watch(cx)))
             .on_action(cx.listener(|this, _: &SetValue, _, cx| this.start_value_edit(cx)))
@@ -10959,6 +11305,7 @@ mod tests {
         DebugService, Debugger, FunctionBreakpointSetting, OutputBuffers, RunPlan, SavedState,
         Snapshot,
     };
+    use crate::console_selection::ConsoleSelection;
 
     /// Counts the launches; a start after Stop would be a failure of the panel.
     struct NeverStarted {
@@ -11066,6 +11413,7 @@ mod tests {
                 title: "Debug".into(),
                 scroll_tree: ScrollHandle::new(),
                 console_scroll: ConsoleFollow::new(),
+                console_selection: ConsoleSelection::default(),
                 scroll_variables: ScrollHandle::new(),
                 scroll_watch: ScrollHandle::new(),
                 tests_run: None,

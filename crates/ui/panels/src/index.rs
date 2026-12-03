@@ -29,6 +29,9 @@ pub struct SearchSetup {
     pub excludes: Vec<PathBuf>,
     pub symbols_for: fn(&Path) -> Option<&'static dyn SymbolProvider>,
     pub extra_sources: Vec<Arc<SymbolSource>>,
+    /// The icons the application reads from the text of the files of one extension. The
+    /// index fills them in the background, so a window never reads a file to draw an icon.
+    pub content_icons: Option<workspace::ContentIcons>,
 }
 
 impl Default for SearchSetup {
@@ -37,6 +40,7 @@ impl Default for SearchSetup {
             excludes: Vec::new(),
             symbols_for: |_| None,
             extra_sources: Vec::new(),
+            content_icons: None,
         }
     }
 }
@@ -54,6 +58,9 @@ pub enum IndexEvent {
     /// The repository metadata under `.git` changed, or the working tree did: the Git
     /// status the window shows is stale. No batch comes with it; the status is one read.
     Repository,
+    /// The icons the application reads from the text of files are new, after the scan or
+    /// after changes: the tabs and the trees take the icons of their types again.
+    Icons,
     /// The keymap file of the settings folder changed on disk.
     Settings,
 }
@@ -305,6 +312,10 @@ fn run(
         perf::set_memory("index.symbols", index.memory_bytes() as u64);
     }
     symbols_generation.fetch_add(1, Ordering::Release);
+    if let Some(content) = &setup.content_icons {
+        read_icons(&table, content);
+        let _ = events.unbounded_send(IndexEvent::Icons);
+    }
 
     while let Ok(command) = inbox.recv() {
         // The table drops everything under `.git`, so the raw batch is the only thing that
@@ -348,6 +359,18 @@ fn run(
             continue;
         }
         refresh_symbols(&changes, &symbols, setup.symbols_for);
+        let icons_touched = setup.content_icons.as_ref().is_some_and(|content| {
+            changes.iter().any(|change| match change {
+                FsChange::Created(path) | FsChange::Changed(path) | FsChange::Removed(path) => {
+                    content.is_for(path)
+                }
+                FsChange::Rescan => false,
+            })
+        });
+        if icons_touched && let Some(content) = &setup.content_icons {
+            refresh_icons(&changes, content, &root);
+            let _ = events.unbounded_send(IndexEvent::Icons);
+        }
         {
             let index = symbols.read().unwrap_or_else(|poison| poison.into_inner());
             perf::set_memory("index.symbols", index.memory_bytes() as u64);
@@ -388,6 +411,39 @@ fn is_repository_change(change: &FsChange) -> bool {
         FsChange::Rescan => true,
         FsChange::Created(path) | FsChange::Changed(path) | FsChange::Removed(path) => {
             path.components().any(|part| part.as_os_str() == GIT_FOLDER)
+        }
+    }
+}
+
+/// Reads the icon of the files the application names by their text, once at the start:
+/// the read runs on this thread, never in a frame.
+fn read_icons(table: &FileTable, content: &workspace::ContentIcons) {
+    for entry in table.files() {
+        if !content.is_for(&entry.path) {
+            continue;
+        }
+        match text_core::read_file(&entry.path) {
+            Ok(file) => content.set(table.root(), &entry.path, &file.text),
+            Err(_) => content.remove(table.root(), &entry.path),
+        }
+    }
+}
+
+/// Reads the icons of the files that changed and forgets the ones that left.
+fn refresh_icons(changes: &[FsChange], content: &workspace::ContentIcons, root: &Path) {
+    for change in changes {
+        match change {
+            FsChange::Created(path) | FsChange::Changed(path) => {
+                if !content.is_for(path) {
+                    continue;
+                }
+                match text_core::read_file(path) {
+                    Ok(file) => content.set(root, path, &file.text),
+                    Err(_) => content.remove(root, path),
+                }
+            }
+            FsChange::Removed(path) => content.remove(root, path),
+            FsChange::Rescan => {}
         }
     }
 }

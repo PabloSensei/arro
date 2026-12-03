@@ -172,6 +172,9 @@ pub struct EditorState {
     /// Semantic tokens of the language server, over the syntax spans.
     tokens: Vec<TokenSpan>,
     opened_folds: bool,
+    /// Whether the folds a language marks collapse when the text is first parsed. A pane of a
+    /// comparison keeps them open, so a change never hides in a fold.
+    collapse_on_open: bool,
     /// Column the caret tries to return to on vertical moves, in characters.
     goal: Option<usize>,
     /// Selections before each Ctrl+W, for Ctrl+Shift+W.
@@ -341,6 +344,7 @@ impl EditorState {
             spans: Vec::new(),
             tokens: Vec::new(),
             opened_folds: false,
+            collapse_on_open: true,
             goal: None,
             grown: Vec::new(),
             marked: None,
@@ -365,6 +369,11 @@ impl EditorState {
         }
     }
 
+    /// Leaves every fold open when the text is parsed, as a pane of a comparison does.
+    pub fn keep_folds_open(&mut self) {
+        self.collapse_on_open = false;
+    }
+
     /// Another view of the same document: the text and its undo history are shared, while
     /// the carets, folds, scroll and selections belong to this view alone.
     pub fn fork(&self) -> Self {
@@ -383,6 +392,7 @@ impl EditorState {
             spans: self.spans.clone(),
             tokens: self.tokens.clone(),
             opened_folds: false,
+            collapse_on_open: true,
             goal: None,
             grown: Vec::new(),
             marked: None,
@@ -927,11 +937,12 @@ impl EditorState {
             .collect();
         if !self.opened_folds {
             self.opened_folds = true;
+            let collapse_on_open = self.collapse_on_open;
             let collapsed = snapshot
                 .folds
                 .iter()
                 .zip(&folds)
-                .filter(|(fold, _)| fold.collapsed_on_open);
+                .filter(|(fold, _)| collapse_on_open && fold.collapsed_on_open);
             for (_, fold) in collapsed {
                 self.map.folds.collapse(fold.clone());
             }

@@ -140,7 +140,34 @@ pub fn register(
         });
     }
 
-    workspace.register_command(keys::RUN_CLASS, "Run Test at Caret", marks::run_at_caret);
+    workspace.register_command(
+        keys::RUN_CLASS,
+        "Run Context Configuration",
+        marks::run_at_caret,
+    );
+    workspace.register_command(
+        "workspace.debug_class",
+        "Debug Context Configuration",
+        marks::debug_at_caret,
+    );
+    // The rows of the Run menu in Find Action. Their ids are the names of the window
+    // actions, so Find Action shows the keys the window binds to them.
+    workspace.register_command("workspace::Run", "Run", |workspace, window, cx| {
+        workspace.run_selected(window, cx)
+    });
+    workspace.register_command("workspace::Debug", "Debug", |workspace, window, cx| {
+        workspace.debug_selected(window, cx)
+    });
+    workspace.register_command(
+        "workspace::ChooseRunConfiguration",
+        "Run...",
+        |workspace, window, cx| workspace.choose_config(false, window, cx),
+    );
+    workspace.register_command(
+        "workspace::ChooseDebugConfiguration",
+        "Debug...",
+        |workspace, window, cx| workspace.choose_config(true, window, cx),
+    );
     workspace.register_command(
         keys::RUN_IN_TERMINAL,
         "Run Selection in Terminal",

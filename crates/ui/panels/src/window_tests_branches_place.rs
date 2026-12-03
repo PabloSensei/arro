@@ -48,14 +48,17 @@ fn rows_on_screen(cx: &mut TestAppContext, window: WindowHandle<Workspace>) -> V
 fn assert_under_title(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
     let title = bounds_of(cx, window, "t-branch");
     let popup = bounds_of(cx, window, "branches-popup");
-    assert_eq!(
-        popup.left(),
-        title.left(),
+    // The title bar lays its names out in fractions of a pixel where the fonts of the system
+    // measure so; the popup stands on whole pixels.
+    let near = |a: ui_kit::gpui::Pixels, b: ui_kit::gpui::Pixels| {
+        (f32::from(a) - f32::from(b)).abs() <= 1.
+    };
+    assert!(
+        near(popup.left(), title.left()),
         "the popup starts at the branch name: {popup:?} under {title:?}"
     );
-    assert_eq!(
-        popup.top(),
-        title.bottom() + px(SPACE_XS),
+    assert!(
+        near(popup.top(), title.bottom() + px(SPACE_XS)),
         "the popup stands under the branch name: {popup:?} under {title:?}"
     );
 }
