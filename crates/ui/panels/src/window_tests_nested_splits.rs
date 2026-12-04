@@ -201,6 +201,93 @@ fn split_down_in_the_right_group_makes_a_column_beside_the_left_one(cx: &mut Tes
 }
 
 #[ui_kit::gpui::test]
+fn a_split_right_leaves_both_groups_half_of_the_editor_area(cx: &mut TestAppContext) {
+    let (root, window) = open_sample_window(cx, "splits-half-empty");
+    open_path(cx, window, &root.join("src").join("main.txt"));
+    split(cx, window, false);
+
+    let left = bounds_of(cx, window, "editor-body-0");
+    let right = bounds_of(cx, window, "editor-body-1");
+    let divider = bounds_of(cx, window, "split-divider-0");
+    let area = left.size.width + divider.size.width + right.size.width;
+    assert!(
+        left.size.width >= area * 0.1,
+        "the group with the file keeps a readable width: {} of {area}",
+        left.size.width
+    );
+    assert!(
+        (left.size.width - right.size.width).abs() < px(2.),
+        "the new empty group takes half, not the whole area: {} and {}",
+        left.size.width,
+        right.size.width
+    );
+}
+
+#[ui_kit::gpui::test]
+fn the_width_of_a_group_follows_the_split_not_its_text(cx: &mut TestAppContext) {
+    let (root, window) = open_sample_window(cx, "splits-half-long");
+    let main = root.join("src").join("main.txt");
+    let long = root.join("src").join("long.txt");
+    fs::write(&long, format!("{}\n", "x".repeat(4000))).unwrap();
+    open_path(cx, window, &main);
+    open_path(cx, window, &long);
+    // The selected tab moves to the new group: the long line sits on the right.
+    split(cx, window, false);
+
+    let left = bounds_of(cx, window, "editor-body-0");
+    let right = bounds_of(cx, window, "editor-body-1");
+    assert!(
+        (left.size.width - right.size.width).abs() < px(2.),
+        "a long line does not widen its group: {} and {}",
+        left.size.width,
+        right.size.width
+    );
+}
+
+#[ui_kit::gpui::test]
+fn a_split_down_leaves_both_groups_half_of_the_editor_area(cx: &mut TestAppContext) {
+    let (root, window) = open_sample_window(cx, "splits-half-down");
+    open_path(cx, window, &root.join("src").join("main.txt"));
+    split(cx, window, true);
+
+    let upper = bounds_of(cx, window, "editor-body-0");
+    let lower = bounds_of(cx, window, "editor-body-1");
+    let divider = bounds_of(cx, window, "split-divider-0");
+    let area = upper.size.height + divider.size.height + lower.size.height;
+    assert!(
+        upper.size.height >= area * 0.1,
+        "the group with the file keeps a readable height: {} of {area}",
+        upper.size.height
+    );
+    assert!(
+        (upper.size.height - lower.size.height).abs() < px(2.),
+        "the new empty group takes half, not the whole area: {} and {}",
+        upper.size.height,
+        lower.size.height
+    );
+}
+
+#[ui_kit::gpui::test]
+fn nested_groups_stay_half_of_their_own_split(cx: &mut TestAppContext) {
+    let (_root, window, _, _, _) = three_groups(cx, "nested-splits-half");
+    let left = bounds_of(cx, window, "editor-body-0");
+    let upper = bounds_of(cx, window, "editor-body-1");
+    let lower = bounds_of(cx, window, "editor-body-2");
+    assert!(
+        (left.size.width - upper.size.width).abs() < px(2.),
+        "the left group and the column on the right take the same width: {} and {}",
+        left.size.width,
+        upper.size.width
+    );
+    assert!(
+        (upper.size.height - lower.size.height).abs() < px(2.),
+        "the two groups of the column take the same height: {} and {}",
+        upper.size.height,
+        lower.size.height
+    );
+}
+
+#[ui_kit::gpui::test]
 fn dragging_a_divider_changes_only_the_pair_it_belongs_to(cx: &mut TestAppContext) {
     let (_root, window, _, _, _) = three_groups(cx, "nested-splits-drag");
     assert_eq!(ratio(cx, window, &[]), Some(0.5));
@@ -264,6 +351,13 @@ fn the_saved_layout_keeps_the_nested_tree_the_sizes_and_the_tabs(cx: &mut TestAp
     assert!(
         (restored - saved_ratio).abs() < 0.001,
         "the saved sizes come back: {restored} and {saved_ratio}"
+    );
+    let left = bounds_of(cx, second, "editor-body-0");
+    let upper = bounds_of(cx, second, "editor-body-1");
+    let shown = f32::from(left.size.width) / f32::from(left.size.width + upper.size.width);
+    assert!(
+        (shown - saved_ratio).abs() < 0.02,
+        "the restored window draws the saved sizes: {shown} and {saved_ratio}"
     );
     assert!(
         ratio(cx, second, &[1]).is_some(),

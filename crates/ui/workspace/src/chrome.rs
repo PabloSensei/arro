@@ -3213,6 +3213,7 @@ impl Workspace {
         let selection = theme.selection;
         let body = div()
             .id(("editor-body", pane))
+            .debug_selector(move || format!("editor-body-{pane}"))
             .relative()
             .flex_1()
             .min_h_0()
@@ -3236,7 +3237,6 @@ impl Workspace {
                 .child(
                     div()
                         .id(("editor-view", pane))
-                        .debug_selector(move || format!("editor-body-{pane}"))
                         .size_full()
                         .child(tab.editor.view.clone())
                         .with_animation(
@@ -3325,9 +3325,12 @@ impl Workspace {
                     }
                 }),
             )
+            // An empty basis makes the share depend on the ratio of the split, not
+            // on what a group holds: a long line or the welcome page.
             .child(
                 div()
                     .flex()
+                    .flex_basis(relative(0.))
                     .flex_grow(ratio)
                     .min_w_0()
                     .min_h_0()
@@ -3337,6 +3340,7 @@ impl Workspace {
             .child(
                 div()
                     .flex()
+                    .flex_basis(relative(0.))
                     .flex_grow(1. - ratio)
                     .min_w_0()
                     .min_h_0()
