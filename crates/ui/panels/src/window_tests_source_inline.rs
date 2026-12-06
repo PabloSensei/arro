@@ -33,7 +33,7 @@ use crate::{AgentOptions, LanguageServer, connect, install};
 const SOURCE: SourceId = SourceId::new("source-inline");
 const TEXT: &str = "problem\n";
 /// The declaration of a class of a library, as the server names it.
-const LIBRARY: &str = "jdt://contents/lib.jar/pkg/Page.class";
+const LIBRARY: &str = "lib://contents/lib.jar/pkg/Page.class";
 
 unsafe extern "C" fn no_grammar() -> *const () {
     std::ptr::null()

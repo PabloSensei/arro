@@ -1,7 +1,7 @@
 # Builds and tests Arro on Linux and macOS. No secrets, no publishing. The release
 # workflow calls it and publishes a release only when it passes, so a push of a
-# release snapshot does not run it a second time. Windows is tested on the
-# maintainer's machine (`xtask ci` in team/release.sh) before every release.
+# release snapshot does not run it a second time. Windows is tested before every
+# release.
 name: build
 
 on:
@@ -20,10 +20,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # Each system runs in five jobs side by side: Clippy, the tests of every crate but
-  # panels, and the tests of panels in three parts. The tests of panels take most of the
-  # time, and every part runs a third of them, balanced by weight: a window test counts
-  # five times a plain one.
+  # Each system runs in several jobs side by side, split by the time the tests take,
+  # so a failure names the part that broke and the whole suite runs in parallel.
   build:
     name: ${{ matrix.system }} ${{ matrix.part }}
     runs-on: ${{ matrix.os }}

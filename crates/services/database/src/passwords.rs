@@ -4,15 +4,14 @@
 
 use crate::sources::{Secret, SourceId};
 
-/// The product part of the service names of these entries.
-const APPLICATION: &str = "Arro";
 /// The group part of the service names of these entries.
 const GROUP: &str = "database";
 
-/// The name of the password of one source: `Arro/database/<id>`, the service every
-/// platform stores it under.
+/// The name of the password of one source: `<product>/database/<id>`, the service every
+/// platform stores it under. The product is the title of the product of this process, so
+/// the passwords of another product are not the ones of the Arro IDE.
 pub fn service_of(id: &SourceId) -> String {
-    platform::secrets::service_name(APPLICATION, GROUP, id.as_str())
+    platform::secrets::service_name(base::app::product_title(), GROUP, id.as_str())
 }
 
 /// The store of passwords of the machine.

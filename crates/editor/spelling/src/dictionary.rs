@@ -342,4 +342,23 @@ mod tests {
             "the dictionary of names of people stays out"
         );
     }
+
+    #[test]
+    fn the_builtin_list_knows_the_common_technical_words() {
+        let dictionary = Dictionary::builtin();
+        for word in [
+            "etc",
+            "Etc",
+            "ETC",
+            "jenkins",
+            "Jenkins",
+            "deserializable",
+            "Deserializable",
+        ] {
+            assert!(
+                dictionary.contains(word),
+                "{word} is a word of the built-in list"
+            );
+        }
+    }
 }

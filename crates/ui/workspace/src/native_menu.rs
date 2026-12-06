@@ -25,13 +25,14 @@ pub struct ScreenMenus {
 
 /// The menus of the screen: the menu of the application in front of the sections of the
 /// window menu, in IDEA's order. The rows the application menu has in the native place of
-/// macOS do not appear a second time in File and Help.
-pub fn menus(application: &str, sections: &[MenuEntry]) -> ScreenMenus {
+/// macOS do not appear a second time in File and Help. `updates` is whether the product asks
+/// for releases: a product without updates has no row for them, here or in Help.
+pub fn menus(application: &str, sections: &[MenuEntry], updates: bool) -> ScreenMenus {
     let mut hints = Vec::new();
     let mut menus = Vec::with_capacity(sections.len() + 1);
-    menus.push(application_menu(application));
+    menus.push(application_menu(application, updates));
     for (index, section) in sections.iter().enumerate() {
-        let keep = |entry: &MenuEntry| !duplicate(&section.label, &entry.label);
+        let keep = |entry: &MenuEntry| !duplicate(application, &section.label, &entry.label);
         let mut rows = items(&section.submenu, &[index], &mut hints, &keep);
         // The window list itself is added by the system to the menu it is given as the
         // windows menu of the application.
@@ -45,11 +46,15 @@ pub fn menus(application: &str, sections: &[MenuEntry]) -> ScreenMenus {
 
 /// The menu of the application: what macOS puts in front of every other menu, in the
 /// order of a native program.
-fn application_menu(application: &str) -> Menu {
-    Menu::new(application.to_string()).items(vec![
+fn application_menu(application: &str, updates: bool) -> Menu {
+    let mut rows = vec![
         MenuItem::action(format!("About {application}"), AboutApp),
         MenuItem::action("Settings…", ShowSettings),
-        MenuItem::action("Check for Updates…", CheckForUpdatesApp),
+    ];
+    if updates {
+        rows.push(MenuItem::action("Check for Updates…", CheckForUpdatesApp));
+    }
+    rows.extend([
         MenuItem::separator(),
         MenuItem::os_submenu("Services", SystemMenuType::Services),
         MenuItem::separator(),
@@ -58,7 +63,8 @@ fn application_menu(application: &str) -> Menu {
         MenuItem::action("Show All", ShowAllApps),
         MenuItem::separator(),
         MenuItem::action(format!("Quit {application}"), QuitApp),
-    ])
+    ]);
+    Menu::new(application.to_string()).items(rows)
 }
 
 /// The end of the menu of the screen that the system fills with the windows of the
@@ -72,15 +78,13 @@ fn window_rows() -> Vec<MenuItem> {
     ]
 }
 
-/// A row of a section that has its own place in the menu of the application.
-fn duplicate(section: &str, label: &str) -> bool {
+/// A row of a section that has its own place in the menu of the application: About of the
+/// product is named after the product, so it is found by the name of `application`.
+fn duplicate(application: &str, section: &str, label: &str) -> bool {
     matches!(
         (section, label),
-        ("File", "Settings...")
-            | ("File", "Exit")
-            | ("Help", "About Arro")
-            | ("Help", "Check for Updates…")
-    )
+        ("File", "Settings...") | ("File", "Exit") | ("Help", "Check for Updates…")
+    ) || (section == "Help" && label == format!("About {application}"))
 }
 
 /// The rows of one menu, with the path of each through the menu of the window. `keep`
@@ -207,7 +211,7 @@ mod tests {
             MenuEntry::submenu("Edit", vec![leaf("Copy")]),
         ];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
         let menus = &screen.menus;
 
         assert_eq!(menus.len(), 3);
@@ -231,7 +235,7 @@ mod tests {
             vec![MenuEntry::disabled("Paste"), leaf("Copy")],
         )];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
 
         assert!(screen.menus[1].items[0].is_disabled());
         assert!(!screen.menus[1].items[1].is_disabled());
@@ -254,7 +258,7 @@ mod tests {
             ),
         ];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
 
         let hints: Vec<(&[usize], &str)> = screen
             .hints
@@ -290,7 +294,7 @@ mod tests {
     fn a_hint_is_the_action_of_its_own_row() {
         let sections = vec![MenuEntry::submenu("Edit", vec![keyed("Copy", "ctrl-c")])];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
 
         let row = row_of(&screen.menus[1].items[0]);
         assert_eq!(row.path, [0, 0]);
@@ -311,7 +315,7 @@ mod tests {
     /// The menu of the application holds what a native macOS program has there.
     #[test]
     fn the_application_menu_has_the_rows_of_a_native_program() {
-        let screen = menus("Arro", &[]);
+        let screen = menus("Arro", &[], true);
 
         let application = &screen.menus[0];
         assert_eq!(application.name.as_ref(), "Arro");
@@ -361,10 +365,38 @@ mod tests {
             ),
         ];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
 
         assert_eq!(labels(&screen.menus[1].items), ["Open..."]);
         assert_eq!(labels(&screen.menus[2].items), ["Support Arro…"]);
+    }
+
+    /// A product names its own About row, and a product without updates has no row that asks
+    /// for a release, neither in the application menu nor in Help.
+    #[test]
+    fn a_product_names_its_rows_and_has_no_update_rows_without_updates() {
+        let sections = vec![MenuEntry::submenu(
+            "Help",
+            vec![
+                leaf("About Arro Data"),
+                leaf("Check for Updates…"),
+                leaf("Support Arro Data…"),
+            ],
+        )];
+
+        let screen = menus("Arro Data", &sections, false);
+
+        let application = labels(&screen.menus[0].items);
+        assert!(application.iter().any(|name| name == "About Arro Data"));
+        assert!(!application.iter().any(|name| name.contains("Updates")));
+        assert_eq!(labels(&screen.menus[1].items), ["Support Arro Data…"]);
+
+        let with_updates = menus("Arro Data", &[], true);
+        assert!(
+            labels(&with_updates.menus[0].items)
+                .iter()
+                .any(|name| name == "Check for Updates…")
+        );
     }
 
     /// The system fills the menu it is given as the windows menu with the window list;
@@ -376,7 +408,7 @@ mod tests {
             vec![leaf("Reopen Closed Tab")],
         )];
 
-        let screen = menus("Arro", &sections);
+        let screen = menus("Arro", &sections, true);
 
         let names = labels(&screen.menus[1].items);
         assert_eq!(

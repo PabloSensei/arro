@@ -5773,7 +5773,7 @@ impl DebugPanel {
         let Some(path) = frame.source.clone() else {
             return;
         };
-        if path.to_string_lossy().starts_with("jdt://") {
+        if library_address(&path.to_string_lossy()).is_some() {
             self.open_class_frame(frame, window, cx);
             return;
         }
@@ -5788,7 +5788,7 @@ impl DebugPanel {
             .ok();
     }
 
-    /// Opens the class of a `jdt://` frame through the language, as a jump into a class of
+    /// Opens the class of a library frame through the language, as a jump into a class of
     /// a library does. A language without the text of the class does nothing: the frame
     /// still names its place in the list.
     fn open_class_frame(&mut self, frame: &Frame, window: &mut Window, cx: &mut App) {
@@ -7359,12 +7359,29 @@ impl DebugPanel {
     }
 
     /// Alt+F8: the Evaluate window, with the selected text of the editor as the first
-    /// expression, or without a selection the expression under the caret. The text is selected,
-    /// so typing replaces it.
+    /// expression, or without a selection the expression under the caret. Without either,
+    /// the variable picked in the tree, and then the last expression of the session start
+    /// the field. The text is selected, so typing replaces it.
     fn ask_evaluate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.entity();
         let workspace = self.workspace.clone();
         let handle = window.window_handle();
+        // The variable of the tree names its value in the frame, and the history keeps the
+        // last expression. The editor still wins when it has a selection or a word.
+        let fallback = self
+            .selected_variable
+            .as_ref()
+            .map(|target| {
+                target
+                    .evaluate_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(target.name.as_str())
+                    .to_owned()
+            })
+            .or_else(|| self.evaluate_history.last().cloned())
+            .unwrap_or_default();
         // Alt+F8 comes through the window while it is being updated, so the text of the
         // editor and the overlay wait for that update to end.
         cx.defer(move |cx| {
@@ -7385,7 +7402,7 @@ impl DebugPanel {
                                 text.get(range).map(str::to_owned)
                             }
                         })
-                        .unwrap_or_default();
+                        .unwrap_or(fallback);
                     let view = cx.new(|cx| {
                         EvaluateView::new(panel.clone(), workspace.clone(), selected, cx)
                     });
@@ -7963,7 +7980,7 @@ impl Render for EvaluateView {
             .border_1()
             .border_color(theme.control_border)
             .text_color(theme.text)
-            .children(text_field_lines_named(
+            .children(text_field_lines_hinted(
                 FieldMouse::new(cx, |this| Some(&mut this.field)),
                 "evaluate-field",
                 &self.field,
@@ -7973,6 +7990,10 @@ impl Render for EvaluateView {
                 theme.caret,
                 CODE_LINE_HEIGHT,
                 true,
+                FieldHint {
+                    text: "Expression",
+                    color: theme.text_secondary,
+                },
             ));
         let history_rows: Vec<AnyElement> = history
             .iter()
@@ -8300,7 +8321,7 @@ fn name_place(name: &str) -> (String, Option<String>, Option<String>) {
 }
 
 /// The class and the package a source names, when it names them: a class of a runtime
-/// image, of an archive or of a `jdt://` buffer, or a file below one of the source roots.
+/// image, of an archive or of a library buffer, or a file below one of the source roots.
 #[derive(Default)]
 struct SourcePlace {
     class: Option<String>,
@@ -8309,7 +8330,7 @@ struct SourcePlace {
 
 fn source_place(source: &Path, source_roots: &[PathBuf]) -> SourcePlace {
     let text = decode_uri(&source.to_string_lossy());
-    if let Some(rest) = text.strip_prefix("jdt://contents/") {
+    if let Some(rest) = library_contents(&text) {
         let path = rest.split(['?', '#']).next().unwrap_or(rest);
         let segments: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
         // The first segment names the container: a module of the runtime image or the
@@ -8428,12 +8449,29 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Whether a source is a runtime image, an archive or a `jdt://` buffer: it holds classes
+/// The part after the scheme of a library address, `<scheme>://<rest>` for a scheme other
+/// than `file`: a class of a library has an address of that shape. A file path has no
+/// `://`, and a one-letter scheme is the drive of a Windows path, so neither is one.
+fn library_address(text: &str) -> Option<&str> {
+    let (scheme, rest) = text.split_once("://")?;
+    if scheme.len() < 2 || scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    Some(rest)
+}
+
+/// The part of a library address after its scheme and `contents/`, the shape
+/// `<scheme>://contents/<container>/<package>/<Class>.class` that names a class.
+fn library_contents(text: &str) -> Option<&str> {
+    library_address(text)?.strip_prefix("contents/")
+}
+
+/// Whether a source is a runtime image, an archive or a library buffer: it holds classes
 /// and no files of the project.
 fn archive_or_image(source: &Path) -> bool {
     let path = decode_uri(&source.to_string_lossy());
     path.starts_with("jrt:/")
-        || path.starts_with("jdt://")
+        || library_address(&path).is_some()
         || path.contains(".jar!")
         || path.contains(".zip!")
         || path.ends_with(".jar")
@@ -8505,7 +8543,7 @@ fn library_group_name(frame: &Frame) -> String {
             .unwrap_or_default()
             .to_owned();
     }
-    if let Some(rest) = path.strip_prefix("jdt://contents/") {
+    if let Some(rest) = library_contents(&path) {
         let container = rest.split('/').next().unwrap_or_default();
         let file = Path::new(container)
             .file_name()

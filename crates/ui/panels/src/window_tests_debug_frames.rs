@@ -1,6 +1,6 @@
 //! The list of frames of the Debugger: a frame of the project is bright, a frame of a
 //! class of a library is grey, its whole place is in the tooltip, and the eye folds the
-//! library frames of a `jdt://` buffer as it folds the other ones.
+//! library frames of a library buffer as it folds the other ones.
 //!
 //! `cargo test -p panels window_tests_debug_frames`
 
@@ -20,7 +20,7 @@ use crate::window_tests_tooltips::hover;
 
 /// The source of a class of a library as the server names it: a module and a package in
 /// the path, percent escapes in both, and no file of the project.
-const CLASS_SOURCE: &str = "jdt://contents/runtime.base/runtime.lang.reflect/Method.sample\
+const CLASS_SOURCE: &str = "lib://contents/runtime.base/runtime.lang.reflect/Method.sample\
                            ?=runtime.base%2Fruntime.lang.reflect%2FMethod.sample";
 
 fn stack(root: &Path) -> Snapshot {

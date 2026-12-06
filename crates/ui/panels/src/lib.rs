@@ -33,6 +33,7 @@ mod console_selection;
 mod copy_class;
 mod coverage;
 mod create_test;
+mod data_window;
 mod database_console;
 pub mod database_data;
 pub mod database_panel;
@@ -787,6 +788,7 @@ use crate::navigation::Navigator;
 pub use agent_tools::AgentTools;
 pub use agents::{AgentLanguages, AgentOptions};
 pub use coverage::{ActiveCoverage, CoverageColumn};
+pub use data_window::{RuntimeCheck, run_data};
 pub use database_data::DatabaseDataView;
 pub use database_panel::{
     ActiveDatabase, ActiveMigrations, ActivePasswords, DatabasePanel, migration_support,
@@ -2799,3 +2801,12 @@ mod debug_values_size_tests;
 
 #[cfg(test)]
 mod window_tests_t0547;
+
+#[cfg(all(test, windows))]
+mod window_tests_t0550;
+
+#[cfg(all(test, windows))]
+mod window_tests_t0553;
+
+#[cfg(all(test, windows))]
+mod window_tests_data;

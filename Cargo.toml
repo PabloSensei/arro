@@ -11,7 +11,7 @@ members = [
 exclude = ["spikes", "vendor"]
 
 [workspace.package]
-version = "0.1.35"
+version = "0.1.36"
 edition = "2024"
 publish = false
 
@@ -89,6 +89,7 @@ vcs = { path = "crates/services/vcs" }
 workspace-core = { path = "crates/services/workspace-core" }
 http-client = { path = "crates/services/http-client" }
 kube = { path = "crates/services/kube" }
+database-support = { path = "crates/data/database-support" }
 
 [patch.crates-io]
 gpui-pre-linux = { path = "vendor/gpui-pre-linux" }

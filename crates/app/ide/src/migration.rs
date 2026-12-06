@@ -1,5 +1,5 @@
 //! The data folders of the old product names: settings and plugins from `%APPDATA%`,
-//! state and caches from `%LOCALAPPDATA%`. The new name is `base::app::FOLDER`.
+//! state and caches from `%LOCALAPPDATA%`. The new name is `base::app::product_folder()`.
 
 /// The profile variable and the old folder names under it, in the order they are tried.
 const LEGACY: &[(&str, &[&str])] = &[

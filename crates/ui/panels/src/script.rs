@@ -510,18 +510,23 @@ fn report(workspace: &Workspace, cx: &App) -> String {
             lines.push(format!("{label} {} @ {}", item.label, item.hint));
         }
     };
-    let problems = cx.global::<ActiveProblems>().0.read(cx);
-    list("problem", problems.panel(), &mut lines);
-    list("todo", &cx.global::<ActiveTodo>().0, &mut lines);
-    let settings = cx.global::<workspace::Settings>();
-    lines.push(format!(
-        "setting font_size {} autosave {} soft_wrap {} show_whitespace {} runtime_home {}",
-        settings.font_size,
-        settings.autosave,
-        settings.soft_wrap,
-        settings.show_whitespace,
-        settings.runtime_home
-    ));
+    if let Some(problems) = cx.try_global::<ActiveProblems>() {
+        let problems = problems.0.read(cx);
+        list("problem", problems.panel(), &mut lines);
+    }
+    if let Some(todo) = cx.try_global::<ActiveTodo>() {
+        list("todo", &todo.0, &mut lines);
+    }
+    if let Some(settings) = cx.try_global::<workspace::Settings>() {
+        lines.push(format!(
+            "setting font_size {} autosave {} soft_wrap {} show_whitespace {} runtime_home {}",
+            settings.font_size,
+            settings.autosave,
+            settings.soft_wrap,
+            settings.show_whitespace,
+            settings.runtime_home
+        ));
+    }
     lines.push(format!("pinned {}", named(workspace.pinned_tabs())));
     lines.push(format!(
         "closed {}",
@@ -535,9 +540,10 @@ fn report(workspace: &Workspace, cx: &App) -> String {
             tabs.collect::<Vec<_>>().join(" ")
         ));
     }
-    let panel = &cx.global::<ActiveProjectPanel>().0;
-    for row in panel.read(cx).tree().rows() {
-        lines.push(format!("row {} {}", row.depth, row.name));
+    if let Some(panel) = cx.try_global::<ActiveProjectPanel>() {
+        for row in panel.0.read(cx).tree().rows() {
+            lines.push(format!("row {} {}", row.depth, row.name));
+        }
     }
     let first_line = workspace.active_editor().and_then(|(_, view)| {
         let view = view.downcast::<editor_view::EditorView>().ok()?;
@@ -579,61 +585,77 @@ fn report(workspace: &Workspace, cx: &App) -> String {
         "tool structure {}",
         workspace.tool_open(workspace::STRUCTURE_TOOL)
     ));
-    for row in cx.global::<ActiveStructure>().0.read(cx).lines(cx) {
-        lines.push(format!("structure {row}"));
-    }
-    let git = cx.global::<ActiveGit>().0.read(cx);
-    if let Some(branch) = &git.status().branch {
-        lines.push(format!("git branch {branch}"));
-    }
-    lines.push(format!("git busy {}", git.busy().unwrap_or("no")));
-    if let Some(error) = git.last_error() {
-        lines.push(format!("git error {}", error.replace('\n', " | ")));
-    }
-    for file in &git.status().files {
-        let side = |change: vcs::Change| format!("{change:?}");
-        lines.push(format!(
-            "git file {} index {} worktree {}",
-            file.path,
-            side(file.index),
-            side(file.worktree)
-        ));
-    }
-    let commit = cx.global::<ActiveCommitPanel>().0.read(cx);
-    lines.push(format!(
-        "commit message {}",
-        commit.message().replace('\n', " | ")
-    ));
-    let run = cx.global::<ActiveRunPanel>().0.read(cx);
-    let state = run.state();
-    lines.push(format!("run {} running {}", state.label(), state.running));
-    for config in &state.configs {
-        lines.push(format!("config {config}"));
-    }
-    for problem in run.problems() {
-        lines.push(format!("problem {}", problem.replace('\n', " | ")));
-    }
-    lines.extend(run.test_report());
-    let view = workspace.active_view();
-    if let Some(view) = view.and_then(|view| view.downcast::<editor_view::EditorView>().ok()) {
-        for mark in view.read(cx).run_marks() {
-            lines.push(format!("mark {} {:?}", mark.line + 1, mark.state));
+    if let Some(structure) = cx.try_global::<ActiveStructure>() {
+        for row in structure.0.read(cx).lines(cx) {
+            lines.push(format!("structure {row}"));
         }
     }
-    let text = run.text();
-    let skip = text.len().saturating_sub(REPORT_LINES);
-    for line in &text[skip..] {
-        lines.push(format!("console {line}"));
+    if let Some(git) = cx.try_global::<ActiveGit>() {
+        let git = git.0.read(cx);
+        if let Some(branch) = &git.status().branch {
+            lines.push(format!("git branch {branch}"));
+        }
+        lines.push(format!("git busy {}", git.busy().unwrap_or("no")));
+        if let Some(error) = git.last_error() {
+            lines.push(format!("git error {}", error.replace('\n', " | ")));
+        }
+        for file in &git.status().files {
+            let side = |change: vcs::Change| format!("{change:?}");
+            lines.push(format!(
+                "git file {} index {} worktree {}",
+                file.path,
+                side(file.index),
+                side(file.worktree)
+            ));
+        }
     }
-    let terminal = cx.global::<ActiveTerminal>().0.read(cx);
-    if let Some(session) = terminal.session() {
-        let screen = session.screen();
-        let shown = screen.lines().into_iter().filter(|line| !line.is_empty());
-        lines.extend(shown.map(|line| format!("terminal {line}")));
+    if let Some(commit) = cx.try_global::<ActiveCommitPanel>() {
+        let commit = commit.0.read(cx);
+        lines.push(format!(
+            "commit message {}",
+            commit.message().replace('\n', " | ")
+        ));
     }
-    lines.extend(cx.global::<ActiveAgents>().0.read(cx).report(cx));
-    lines.extend(cx.global::<ActivePlugins>().0.read(cx).report());
-    lines.extend(cx.global::<ActiveDocker>().0.read(cx).report());
+    if let Some(run) = cx.try_global::<ActiveRunPanel>() {
+        let run = run.0.read(cx);
+        let state = run.state();
+        lines.push(format!("run {} running {}", state.label(), state.running));
+        for config in &state.configs {
+            lines.push(format!("config {config}"));
+        }
+        for problem in run.problems() {
+            lines.push(format!("problem {}", problem.replace('\n', " | ")));
+        }
+        lines.extend(run.test_report());
+        let view = workspace.active_view();
+        if let Some(view) = view.and_then(|view| view.downcast::<editor_view::EditorView>().ok()) {
+            for mark in view.read(cx).run_marks() {
+                lines.push(format!("mark {} {:?}", mark.line + 1, mark.state));
+            }
+        }
+        let text = run.text();
+        let skip = text.len().saturating_sub(REPORT_LINES);
+        for line in &text[skip..] {
+            lines.push(format!("console {line}"));
+        }
+    }
+    if let Some(terminal) = cx.try_global::<ActiveTerminal>() {
+        let terminal = terminal.0.read(cx);
+        if let Some(session) = terminal.session() {
+            let screen = session.screen();
+            let shown = screen.lines().into_iter().filter(|line| !line.is_empty());
+            lines.extend(shown.map(|line| format!("terminal {line}")));
+        }
+    }
+    if let Some(agents) = cx.try_global::<ActiveAgents>() {
+        lines.extend(agents.0.read(cx).report(cx));
+    }
+    if let Some(plugins) = cx.try_global::<ActivePlugins>() {
+        lines.extend(plugins.0.read(cx).report());
+    }
+    if let Some(docker) = cx.try_global::<ActiveDocker>() {
+        lines.extend(docker.0.read(cx).report());
+    }
     lines.extend(crate::history_view::report(cx));
     lines.join("\n") + "\n"
 }

@@ -28,8 +28,8 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-    PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FlushFileBuffers,
+    OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Pipes::{
@@ -126,10 +126,12 @@ impl Instance {
                         let mut reader = BufReader::new(PipeStream {
                             handle: raw(&pipe),
                             timeout: REQUEST_WAIT,
+                            waits_for_reader: false,
                         });
                         let mut writer = PipeStream {
                             handle: raw(&pipe),
                             timeout: WAIT,
+                            waits_for_reader: true,
                         };
                         let _ = serve(&mut reader, &mut writer, &mut on_request);
                     }
@@ -410,6 +412,9 @@ fn write(handle: HANDLE, buffer: &[u8], timeout: Duration) -> io::Result<usize> 
 struct PipeStream {
     handle: HANDLE,
     timeout: Duration,
+    /// The writer of the acknowledgement waits until the client has read it: a disconnect
+    /// of the listener would drop the bytes that the client has not taken yet.
+    waits_for_reader: bool,
 }
 
 impl Read for PipeStream {
@@ -424,6 +429,13 @@ impl Write for PipeStream {
     }
 
     fn flush(&mut self) -> io::Result<()> {
+        if !self.waits_for_reader {
+            return Ok(());
+        }
+        // For a pipe this blocks until the other end has read everything written.
+        if unsafe { FlushFileBuffers(self.handle) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 }
@@ -505,12 +517,14 @@ pub fn send(state_dir: &Path, request: &Request) -> io::Result<bool> {
         &mut PipeStream {
             handle,
             timeout: WAIT,
+            waits_for_reader: false,
         },
         request,
     )?;
     let mut reader = BufReader::new(PipeStream {
         handle,
         timeout: WAIT,
+        waits_for_reader: false,
     });
     read_ack(&mut reader)?;
     Ok(true)
@@ -566,6 +580,45 @@ mod tests {
             PIPE_MODE & PIPE_REJECT_REMOTE_CLIENTS,
             PIPE_REJECT_REMOTE_CLIENTS
         );
+    }
+
+    /// A client that comes to reading the acknowledgement a little later still finds it:
+    /// the listener waits with the answer instead of closing the pipe and dropping it.
+    #[test]
+    fn an_acknowledgement_waits_for_a_client_that_reads_it_later() {
+        let folder = TempDir::new("i-late-ack");
+        let (sender, receiver) = mpsc::channel();
+        let instance = Instance::listen(folder.path(), move |request| {
+            sender.send(request).ok();
+        })
+        .unwrap();
+        let pipe = connect(&pipe_name(folder.path()).unwrap())
+            .unwrap()
+            .expect("the instance listens");
+        let handle = raw(&pipe);
+        write_request(
+            &mut PipeStream {
+                handle,
+                timeout: WAIT,
+                waits_for_reader: false,
+            },
+            &Request::Focus,
+        )
+        .unwrap();
+        // The listener took the request and answered while this side has not read yet.
+        assert_eq!(
+            receiver.recv_timeout(Duration::from_secs(10)).unwrap(),
+            Request::Focus
+        );
+        std::thread::sleep(Duration::from_millis(200));
+        let mut reader = BufReader::new(PipeStream {
+            handle,
+            timeout: WAIT,
+            waits_for_reader: false,
+        });
+        read_ack(&mut reader).unwrap();
+        drop(pipe);
+        drop(instance);
     }
 
     #[test]

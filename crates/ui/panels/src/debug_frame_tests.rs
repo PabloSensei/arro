@@ -1,6 +1,6 @@
 //! The unit tests of the place of a frame in the frames list: the percent escapes of a
 //! frame path and the `method:line, Class (package)` form of every frame, whether its
-//! class comes from the name, from a runtime image, an archive or a `jdt://` buffer.
+//! class comes from the name, from a runtime image, an archive or a library buffer.
 
 use std::path::{Path, PathBuf};
 
@@ -45,9 +45,9 @@ fn uri_escapes_of_a_frame_place_are_decoded() {
 }
 
 #[test]
-fn a_class_frame_of_a_jdt_buffer_shows_its_idea_place() {
+fn a_class_frame_of_a_library_buffer_shows_its_idea_place() {
     let encoded = format!(
-        "jdt://contents/runtime.base/runtime.lang.reflect/Method.{0}?=runtime.base%2F\
+        "lib://contents/runtime.base/runtime.lang.reflect/Method.{0}?=runtime.base%2F\
          runtime.lang.reflect%2FMethod.{0}%3D%3Cruntime.lang.reflect%28Method.{0}",
         extension()
     );
@@ -59,7 +59,7 @@ fn a_class_frame_of_a_jdt_buffer_shows_its_idea_place() {
 
     // The package may come with its separators encoded as well.
     let encoded = format!(
-        "jdt://contents/lib-1.0.jar/demo%2Futil/Items.{}?=lib-1.0.jar",
+        "lib://contents/lib-1.0.jar/demo%2Futil/Items.{}?=lib-1.0.jar",
         extension()
     );
     let place = frame("Items.add(Object)", Some(&encoded), 12);
@@ -68,7 +68,7 @@ fn a_class_frame_of_a_jdt_buffer_shows_its_idea_place() {
     // A name that carries the package of its own keeps it.
     let place = frame(
         "runtime.lang.reflect.Method.invoke",
-        Some("jdt://contents/runtime.base"),
+        Some("lib://contents/runtime.base"),
         7,
     );
     assert_eq!(

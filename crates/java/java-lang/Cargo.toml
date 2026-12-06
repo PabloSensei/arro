@@ -8,6 +8,7 @@ publish.workspace = true
 base.workspace = true
 dap-client.workspace = true
 database.workspace = true
+database-support.workspace = true
 futures-util = "0.3"
 java-exec.workspace = true
 java-project.workspace = true
@@ -31,12 +32,6 @@ tree-sitter.workspace = true
 tree-sitter-java-orchard.workspace = true
 tree-sitter-language = "0.1"
 file-syntax = { path = "../../editor/file-syntax" }
-ring = "0.17"
-ureq = { version = "3", default-features = false, features = [
-    "rustls-no-provider",
-    "_ring",
-    "platform-verifier",
-] }
 zip = { version = "9", default-features = false }
 
 [dev-dependencies]

@@ -5,6 +5,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+base.workspace = true
 tokio = { version = "1.54.1", features = ["sync"] }
 
 [dependencies.windows-sys]

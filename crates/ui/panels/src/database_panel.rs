@@ -33,7 +33,7 @@ use tool_gateway::{
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
-use workspace::{DATABASE_TOOL, Settings, Stop, TabTitles, Workspace};
+use workspace::{DATABASE_RESULTS_TOOL, DATABASE_TOOL, Settings, Stop, TabTitles, Workspace};
 
 use crate::database_data::DatabaseDataView;
 use crate::database_password;
@@ -875,6 +875,9 @@ pub struct DatabasePanel {
     export: Option<ExportJob>,
     /// The window of the tab: a console closes itself once its transaction is decided.
     window: Option<WindowHandle<Workspace>>,
+    /// The dock that shows the results of the console, when the product gives them a dock
+    /// of their own. `None` keeps the results beside the tree, as the IDE does.
+    results_dock: Option<&'static str>,
     /// The quote of each connected driver, from its `connected` answer.
     quotes: HashMap<SourceId, String>,
     sessions: HashMap<SourceId, Session>,
@@ -1008,6 +1011,7 @@ impl DatabasePanel {
                 export_dialog: None,
                 export: None,
                 window: None,
+                results_dock: None,
                 quotes: HashMap::new(),
                 sessions: HashMap::new(),
                 query_ids: HashMap::new(),
@@ -1088,6 +1092,17 @@ impl DatabasePanel {
 
     pub fn focus(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// Sends the results of the console to a dock of their own, leaving the tree alone in
+    /// the dock of the window. `None` keeps them beside the tree.
+    pub(crate) fn set_results_dock(&mut self, dock: Option<&'static str>) {
+        self.results_dock = dock;
+    }
+
+    /// The dock of the results, for the places that open them on a statement.
+    pub(crate) fn results_dock(&self) -> Option<&'static str> {
+        self.results_dock
     }
 
     /// The sources of the project, as the tree shows them.
@@ -6577,7 +6592,12 @@ impl DatabasePanel {
                 let panel = panel.clone();
                 let source = source.clone();
                 let run = sql.clone();
-                MenuEntry::new(sql, move |_, cx| {
+                MenuEntry::new(sql, move |window, cx| {
+                    let workspace = panel.read(cx).workspace.clone();
+                    let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+                    workspace
+                        .update(cx, |workspace, cx| workspace.show_tool(dock, window, cx))
+                        .ok();
                     panel.update(cx, |panel, cx| {
                         panel.run_sql(source.clone(), run.clone(), Some(rows), cx)
                     });
@@ -7457,7 +7477,10 @@ impl DatabasePanel {
             }
             bar = bar.child(button);
         }
-        if let Some(status) = &self.status {
+        // A dock of its own shows the status in its header, so the row does not repeat it.
+        if self.results_dock.is_none()
+            && let Some(status) = &self.status
+        {
             bar = bar.child(
                 div()
                     .text_size(px(TEXT_SMALL))
@@ -7520,15 +7543,7 @@ impl Render for DatabasePanel {
                 })
                 .ok();
         };
-        let toolbar = self.toolbar(&theme, window, cx);
         let tree = self.tree(&theme, window, cx);
-        let question = self.transaction_band(&theme, cx);
-        let parameters = self.params_band(&theme, cx);
-        let export = self.export_band(&theme, cx);
-        let console = self.console_toolbar(&theme, window, cx);
-        let tabs = self.result_tabs(&theme, cx);
-        let result = self.result_table(&theme, window, cx);
-        let notice = self.notice(&theme, cx);
         let clean = self.clean_dialog(&theme, cx);
         let tree_bar = self.tree_toolbar(&theme, cx);
         let tree_filter = self.tree_filter_row(&theme, cx);
@@ -7542,48 +7557,61 @@ impl Render for DatabasePanel {
             .debug_selector(|| "database-tree-pane".to_owned())
             .flex()
             .flex_col()
-            .flex_none()
-            .w(px(width))
             .h_full()
             .child(tree_bar)
             .children(tree_filter)
             .child(div().flex_1().min_h_0().child(tree));
-        // The divider between the tree and the console: a drag of it sets the width of the tree.
-        let divider = div()
-            .id("database-tree-split")
-            .debug_selector(|| "database-tree-split".to_owned())
-            .flex_none()
-            .w(px(TREE_SPLIT))
-            .h_full()
-            .flex()
-            .justify_center()
-            .occlude()
-            .cursor_col_resize()
-            .child(div().w(px(1.)).h_full().bg(theme.border))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    this.tree_drag = Some(TreeDrag {
-                        start: f32::from(event.position.x),
-                        value: width,
-                    });
-                    cx.stop_propagation();
-                    cx.notify();
-                }),
-            );
-        let right = div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .children(notice)
-            .child(question)
-            .child(parameters)
-            .child(export)
-            .child(console)
-            .child(tabs)
-            .child(result);
+        // A product that gives the results a dock of their own leaves the tree alone in the
+        // dock of the window, at its whole width.
+        let docked = self.results_dock.is_some();
+        let tree = if docked {
+            tree.flex_1().w_full()
+        } else {
+            tree.flex_none().w(px(width))
+        };
+        let toolbar = (!docked).then(|| self.toolbar(&theme, window, cx));
+        let content = if docked {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(tree)
+                .into_any_element()
+        } else {
+            // The divider between the tree and the console: a drag of it sets the width of
+            // the tree.
+            let divider = div()
+                .id("database-tree-split")
+                .debug_selector(|| "database-tree-split".to_owned())
+                .flex_none()
+                .w(px(TREE_SPLIT))
+                .h_full()
+                .flex()
+                .justify_center()
+                .occlude()
+                .cursor_col_resize()
+                .child(div().w(px(1.)).h_full().bg(theme.border))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                        this.tree_drag = Some(TreeDrag {
+                            start: f32::from(event.position.x),
+                            value: width,
+                        });
+                        cx.stop_propagation();
+                        cx.notify();
+                    }),
+                );
+            let right = self.render_results_body(&theme, window, cx);
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .child(tree)
+                .child(divider)
+                .child(right)
+                .into_any_element()
+        };
         // The group of the header: its Options and actions show under the pointer over the window.
         island(&theme)
             .group("bottom-panel")
@@ -7657,17 +7685,150 @@ impl Render for DatabasePanel {
                 )
                 .debug_selector(|| "database-header".to_owned()),
             )
-            .child(toolbar)
+            .children(toolbar)
             .child(clean)
+            .child(content)
+    }
+}
+
+/// The results of the console alone: the body of the window when the product gives it a
+/// dock of its own, and the right side of the window beside the tree otherwise.
+impl DatabasePanel {
+    pub(crate) fn render_results_body(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let notice = self.notice(theme, cx);
+        let question = self.transaction_band(theme, cx);
+        let parameters = self.params_band(theme, cx);
+        let export = self.export_band(theme, cx);
+        let console = self.console_toolbar(theme, window, cx);
+        let tabs = self.result_tabs(theme, cx);
+        let result = self.result_table(theme, window, cx);
+        let mut body = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        // A dock of its own has no row of its own for the actions and the copy buttons, so
+        // the results take the row the tree left behind.
+        if self.results_dock.is_some() {
+            body = body.child(self.toolbar(theme, window, cx));
+        }
+        body.children(notice)
+            .child(question)
+            .child(parameters)
+            .child(export)
+            .child(console)
+            .child(tabs)
+            .child(result)
+            .into_any_element()
+    }
+}
+
+/// The results of the console in a dock of their own, under the editor. The panel draws
+/// what [`DatabasePanel`] keeps, and follows it: a statement that ends, a tab that opens or
+/// a notice that appears in the Database window redraws this panel in the same frame.
+pub(crate) struct DatabaseResultsPanel {
+    database: Entity<DatabasePanel>,
+    workspace: WeakEntity<Workspace>,
+    focus: FocusHandle,
+}
+
+impl DatabaseResultsPanel {
+    pub(crate) fn create(
+        database: Entity<DatabasePanel>,
+        workspace: WeakEntity<Workspace>,
+        cx: &mut App,
+    ) -> Entity<Self> {
+        let observed = database.clone();
+        cx.new(move |cx| {
+            cx.observe(&observed, |_, _, cx| cx.notify()).detach();
+            Self {
+                database,
+                workspace,
+                focus: cx.focus_handle(),
+            }
+        })
+    }
+
+    pub(crate) fn focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for DatabaseResultsPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let status = self.database.read(cx).status.clone();
+        let workspace = self.workspace.clone();
+        let hide = move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.toggle_tool(DATABASE_RESULTS_TOOL, window, cx)
+                })
+                .ok();
+        };
+        let mut head = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_S))
+            .min_w_0()
+            .child(
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Results"),
+            );
+        if let Some(status) = status {
+            head = head.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(TEXT_SMALL))
+                    .text_color(theme.text_muted)
+                    .child(status),
+            );
+        }
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .flex_none()
+            .h(px(CONTROL_HEIGHT))
+            .pl(px(SPACE_M))
+            .pr(px(SPACE_S))
+            .text_size(px(UI_SIZE))
+            .child(head)
             .child(
                 div()
                     .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(tree)
-                    .child(divider)
-                    .child(right),
-            )
+                    .items_center()
+                    .gap(px(SPACE_XS))
+                    .flex_none()
+                    .child(
+                        toolbar_button(
+                            "database-results-hide",
+                            "general/hide",
+                            "Hide",
+                            Some("Shift+Escape".into()),
+                            &theme,
+                        )
+                        .debug_selector(|| "database-results-hide".to_owned())
+                        .on_click(hide),
+                    ),
+            );
+        let body = self.database.update(cx, |database, cx| {
+            database.render_results_body(&theme, window, cx)
+        });
+        island(&theme)
+            .group("bottom-panel")
+            .id("database-results-panel")
+            .debug_selector(|| "database-results-panel".to_owned())
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .h_full()
+            .child(header)
+            .child(body)
     }
 }
 
@@ -7713,7 +7874,8 @@ pub(crate) fn explain_plan(
     else {
         return;
     };
-    workspace.show_tool(DATABASE_TOOL, window, cx);
+    let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+    workspace.show_tool(dock, window, cx);
     panel.update(cx, |panel, cx| panel.explain(source, text, cx));
 }
 
@@ -7832,10 +7994,9 @@ fn sql_file_bar(
             let target = target.clone();
             execute.on_click(move |_, window, cx: &mut App| {
                 let workspace = panel.read(cx).workspace.clone();
+                let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
                 workspace
-                    .update(cx, |workspace, cx| {
-                        workspace.show_tool(DATABASE_TOOL, window, cx)
-                    })
+                    .update(cx, |workspace, cx| workspace.show_tool(dock, window, cx))
                     .ok();
                 panel.update(cx, |panel, cx| {
                     panel.execute_file(source.clone(), target.clone(), cx)
@@ -8015,7 +8176,8 @@ pub(crate) fn run_line(
             .text()
             .and_then(|text| database::statement_at(&text, line))
     });
-    workspace.show_tool(DATABASE_TOOL, window, cx);
+    let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+    workspace.show_tool(dock, window, cx);
     // The console keeps the focus: the next statement is typed where the last one was
     // written, as in a console that runs what its editor holds.
     let focus = view.read(cx).focus_handle(cx);
@@ -8066,7 +8228,8 @@ pub(crate) fn run_script(
     let Some(text) = view.read(cx).text() else {
         return;
     };
-    workspace.show_tool(DATABASE_TOOL, window, cx);
+    let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+    workspace.show_tool(dock, window, cx);
     panel.update(cx, |panel, cx| panel.run_script(source, text, cx));
 }
 

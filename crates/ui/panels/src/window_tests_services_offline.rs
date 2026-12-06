@@ -9,9 +9,11 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use ui_kit::gpui;
-use ui_kit::gpui::{TestAppContext, WindowHandle};
+use ui_kit::gpui::{Modifiers, TestAppContext, VisualTestContext, WindowHandle};
+use ui_kit::{TOOLTIP_DELAY, clear_shown_tooltips, shown_tooltips};
 use workspace::{SERVICES_TOOL, Workspace};
 
 use crate::docker::{ActiveDocker, DockerPanel};
@@ -97,25 +99,65 @@ fn open_offline(
     (window, panel)
 }
 
-/// Hovers a row until its tooltip says `wanted`. Under the load of the whole suite a row
-/// can still move while the services answer, and the tooltip of the warm-up hover stays
-/// on screen; the row is hovered again from the toolbar once it stands still.
+/// The tooltips the window shows after the pointer moves to the middle of `selector`. The
+/// recorded list is cleared first and the delay of a tooltip is let to pass, so the list
+/// belongs to this move. Under the load of the whole suite the last tooltip can still be
+/// the one of a warm-up hover, so the caller reads every tooltip of the move.
+fn tooltips_at(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    selector: &'static str,
+) -> Vec<String> {
+    clear_shown_tooltips();
+    let bounds = bounds_of(cx, window, selector);
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_mouse_move(bounds.center(), None, Modifiers::default());
+    drop(visual);
+    cx.executor()
+        .advance_clock(TOOLTIP_DELAY + Duration::from_millis(100));
+    cx.run_until_parked();
+    draw(cx, window);
+    shown_tooltips().into_iter().map(|(text, _)| text).collect()
+}
+
+/// Moves the pointer off the rows of the tree and draws a frame, so the tooltip of a row
+/// hovered before does not stay over the next one and does not hide it.
+fn leave_rows(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    let viewport = visual.update(|window, _| window.viewport_size());
+    visual.simulate_mouse_move(
+        gpui::point(
+            viewport.width - gpui::px(4.),
+            viewport.height - gpui::px(4.),
+        ),
+        None,
+        Modifiers::default(),
+    );
+    drop(visual);
+    cx.run_until_parked();
+    draw(cx, window);
+}
+
+/// Hovers a row until the tooltips of the move name `wanted` and returns that tooltip. Under
+/// the load of the whole suite the row can still move while the services answer, and the
+/// tooltip of an earlier hover stays recorded; the row is hovered again once it stands still
+/// and the pointer has left the rows.
 fn hover_row(
     cx: &mut TestAppContext,
     window: WindowHandle<Workspace>,
     selector: &'static str,
     wanted: &str,
 ) -> String {
-    let mut shown = String::new();
-    for _ in 0..5 {
+    let mut shown = Vec::new();
+    for _ in 0..8 {
         wait_for_settled_bounds(cx, window, selector);
-        shown = hover(cx, window, selector).0;
-        if shown.contains(wanted) {
-            break;
+        shown = tooltips_at(cx, window, selector);
+        if let Some(text) = shown.iter().find(|text| text.contains(wanted)) {
+            return text.clone();
         }
-        hover(cx, window, "docker-toolbar-collapse");
+        leave_rows(cx, window);
     }
-    shown
+    shown.join(", ")
 }
 
 #[ui_kit::gpui::test]
@@ -156,7 +198,7 @@ fn an_unreachable_cluster_has_no_branches_and_names_its_reason_in_a_tooltip(
     let problem = panel.read_with(cx, |panel, _| panel.kube.problem());
     assert_eq!(problem.as_deref(), Some(CLUSTER_REASON));
     bounds_of(cx, window, "services-problem");
-    let (label, _) = hover(cx, window, "kube-action-refresh");
+    let label = hover_row(cx, window, "kube-action-refresh", "Retry");
     assert_eq!(label, "Retry");
 }
 
@@ -183,7 +225,7 @@ fn a_stopped_docker_names_its_reason_on_the_right_with_a_retry(cx: &mut TestAppC
     bounds_of(cx, window, "services-problem");
     let shown = panel.read_with(cx, |panel, _| panel.placeholder_text());
     assert_eq!(shown, DOCKER_REASON);
-    let (label, _) = hover(cx, window, "docker-action-retry");
+    let label = hover_row(cx, window, "docker-action-retry", "Retry");
     assert_eq!(label, "Retry");
 
     // Retry asks Docker again; the reason stays while the daemon does not run.

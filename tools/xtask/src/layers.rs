@@ -30,11 +30,12 @@ const WORD_EXCEPTIONS: &[(&str, &str)] = &[
     // not the build tool.
     ("file-syntax", "gradle"),
     ("panels", "gradle"),
-    // Library addresses of the Java server: the debugger's frames and their window tests, and
-    // the AI tool text and read path that name them. Listed in the report of T-0446 as open
-    // debt; move them into the language hook and drop these pairs.
-    ("panels", "jdt"),
-    ("tool-gateway", "jdt"),
+    // The database support of a product without a project starts the JDBC helper on a JDK
+    // of the machine, writes the classpath of the helper and downloads the drivers from
+    // Maven Central. These are the names of that work, and the crate has no language.
+    ("database-support", "classpath"),
+    ("database-support", "java"),
+    ("database-support", "maven"),
 ];
 
 /// The only crates outside `crates/java` that may know a language. The application

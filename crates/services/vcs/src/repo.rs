@@ -1170,6 +1170,8 @@ impl Repository {
     /// apply cleanly and still wait there.
     pub fn finish(&self, message: &str) -> io::Result<Option<Stash>> {
         let autostash = self.autostash_id()?;
+        // A continue asks for the editor of the user. The runner answers with `true` in the
+        // environment, which wins over both `-c core.editor=true` and the inherited variable.
         match self.operation()? {
             Operation::Merge => {
                 let message = message.trim();

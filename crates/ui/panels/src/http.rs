@@ -16,6 +16,7 @@ use ::http_client::{
 use editor_view::{
     EditorStyle, EditorView, FileBar, HighlightKind, HighlightSpan, PasteText, PlainSyntax,
 };
+use futures_channel::oneshot;
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
@@ -146,6 +147,20 @@ struct RunOutcome {
     /// The variables the scripts set and the next requests use.
     globals: BTreeMap<String, String>,
     script: ScriptOutput,
+}
+
+impl RunOutcome {
+    /// The outcome of a run whose thread ended without an answer, such as one that
+    /// panicked: the window shows the error instead of waiting for the answer forever.
+    fn failed(error: Error) -> Self {
+        Self {
+            last: None,
+            entries: Vec::new(),
+            failure: Some(error),
+            globals: BTreeMap::new(),
+            script: ScriptOutput::default(),
+        }
+    }
 }
 
 /// The source of the handler of a request: the text between `{%` and `%}`, or the file
@@ -430,6 +445,18 @@ impl HttpPanel {
         self.shown.as_ref().is_some_and(|shown| shown.pretty)
     }
 
+    /// Whether a request is in flight, for the tests.
+    #[cfg(test)]
+    pub fn is_running(&self) -> bool {
+        self.running
+    }
+
+    /// The error the window shows, for the tests.
+    #[cfg(test)]
+    pub fn error_text(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
     #[cfg(test)]
     pub fn history(&self) -> &[HistoryEntry] {
         &self.history
@@ -507,7 +534,10 @@ impl HttpPanel {
         let globals = self.globals.clone();
         let timeout = timeout_of(cx);
         let cancel = Cancel::new();
-        self.cancel = Some(cancel.clone());
+        // A run that is still in flight ends: only the last one reaches the window.
+        if let Some(previous) = self.cancel.replace(cancel.clone()) {
+            previous.cancel();
+        }
         self.running = true;
         self.error = None;
         self.serial += 1;
@@ -516,77 +546,92 @@ impl HttpPanel {
             .parent()
             .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
         let state_dir = self.state_dir.clone();
-        let job = cx.background_executor().spawn(async move {
-            let environments = known.unwrap_or_else(|| load_environments(&path));
-            let name = match selected.as_deref() {
-                Some("") => None,
-                Some(name) => Some(name.to_owned()),
-                None => environments.default_name().map(str::to_owned),
-            };
-            let values = name
-                .as_deref()
-                .map(|name| environments.values(name))
-                .unwrap_or_default();
-            let mut globals = globals;
-            let mut last = None;
-            let mut entries = Vec::new();
-            let mut failure = None;
-            let mut tests = Vec::new();
-            let mut logs = Vec::new();
-            let mut script_error = None;
-            for request in requests {
-                if cancel.is_cancelled() {
-                    failure = Some(Error::Cancelled);
-                    break;
-                }
-                let mut known = values.clone();
-                known.extend(globals.clone());
-                let variables = Variables::for_request(known);
-                let outcome = prepare(&request, &base, &variables).and_then(|prepared| {
-                    execute(&prepared, timeout, &cancel).map(|response| (prepared, response))
-                });
-                match outcome {
-                    Ok((prepared, response)) => {
-                        if let Ok(entry) = save_response(&state_dir, &prepared, &response) {
-                            entries.push(entry);
-                        }
-                        if let Some(handler) = &request.handler {
-                            match handler_source(handler, &base) {
-                                Ok(source) => {
-                                    let output = run_script(&source, &response, &mut globals);
-                                    tests.extend(output.tests);
-                                    logs.extend(output.logs);
-                                    if output.error.is_some() {
-                                        script_error = output.error;
-                                    }
-                                }
-                                Err(message) => {
-                                    script_error = Some(ScriptError { line: 1, message });
-                                }
-                            }
-                        }
-                        last = Some((prepared, response));
-                    }
-                    Err(error) => {
-                        failure = Some(error);
+        // The requests block a thread of their own, not the pool of the window: a slow
+        // server holds nothing but this thread, and Stop still ends the run.
+        let (results, answer) = oneshot::channel();
+        let spawned = std::thread::Builder::new()
+            .name("http-request".into())
+            .spawn(move || {
+                let environments = known.unwrap_or_else(|| load_environments(&path));
+                let name = match selected.as_deref() {
+                    Some("") => None,
+                    Some(name) => Some(name.to_owned()),
+                    None => environments.default_name().map(str::to_owned),
+                };
+                let values = name
+                    .as_deref()
+                    .map(|name| environments.values(name))
+                    .unwrap_or_default();
+                let mut globals = globals;
+                let mut last = None;
+                let mut entries = Vec::new();
+                let mut failure = None;
+                let mut tests = Vec::new();
+                let mut logs = Vec::new();
+                let mut script_error = None;
+                for request in requests {
+                    if cancel.is_cancelled() {
+                        failure = Some(Error::Cancelled);
                         break;
                     }
+                    let mut known = values.clone();
+                    known.extend(globals.clone());
+                    let variables = Variables::for_request(known);
+                    let outcome = prepare(&request, &base, &variables).and_then(|prepared| {
+                        execute(&prepared, timeout, &cancel).map(|response| (prepared, response))
+                    });
+                    match outcome {
+                        Ok((prepared, response)) => {
+                            if let Ok(entry) = save_response(&state_dir, &prepared, &response) {
+                                entries.push(entry);
+                            }
+                            if let Some(handler) = &request.handler {
+                                match handler_source(handler, &base) {
+                                    Ok(source) => {
+                                        let output = run_script(&source, &response, &mut globals);
+                                        tests.extend(output.tests);
+                                        logs.extend(output.logs);
+                                        if output.error.is_some() {
+                                            script_error = output.error;
+                                        }
+                                    }
+                                    Err(message) => {
+                                        script_error = Some(ScriptError { line: 1, message });
+                                    }
+                                }
+                            }
+                            last = Some((prepared, response));
+                        }
+                        Err(error) => {
+                            failure = Some(error);
+                            break;
+                        }
+                    }
                 }
-            }
-            RunOutcome {
-                last,
-                entries,
-                failure,
-                globals,
-                script: ScriptOutput {
-                    tests,
-                    logs,
-                    error: script_error,
-                },
-            }
-        });
+                // The window stops waiting for a run it left; the answer is dropped then.
+                let _ = results.send(RunOutcome {
+                    last,
+                    entries,
+                    failure,
+                    globals,
+                    script: ScriptOutput {
+                        tests,
+                        logs,
+                        error: script_error,
+                    },
+                });
+            });
+        if let Err(error) = spawned {
+            self.running = false;
+            self.cancel = None;
+            self.error = Some(format!("The request did not start: {error}"));
+            cx.notify();
+            return;
+        }
         cx.spawn(async move |this, cx| {
-            let outcome = job.await;
+            let outcome = answer.await.unwrap_or_else(|_| {
+                RunOutcome::failed(Error::Network("The request worker stopped".to_owned()))
+            });
             this.update(cx, |this, cx| this.finish(serial, outcome, cx))
                 .ok();
         })
@@ -835,6 +880,7 @@ impl HttpPanel {
         if self.running {
             toolbar = toolbar.child(
                 icon_button("http-stop", "run/stop", "Stop Request", None, theme)
+                    .debug_selector(|| "http-stop".to_owned())
                     .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
             );
         }

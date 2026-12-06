@@ -309,14 +309,14 @@ pub fn run(
             window_bounds: Some(bounds),
             display_id,
             focus: !background,
-            app_id: Some("arro".into()),
+            app_id: Some(workspace::app_id(::base::app::product_title())),
             ..Default::default()
         };
         let recent = context.recent;
         let settings_dir = context.settings_dir;
         let window = cx
             .open_window(options, move |window, cx| {
-                window.set_window_title("Welcome to Arro");
+                window.set_window_title(&format!("Welcome to {}", ::base::app::product_title()));
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     window.focus(&focus, cx);
@@ -1463,7 +1463,7 @@ impl StartScreen {
                 div()
                     .text_size(px(18.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Arro"),
+                    .child(::base::app::product_title()),
             )
             .child(
                 div()
@@ -1646,7 +1646,7 @@ impl StartScreen {
                 div()
                     .text_size(px(22.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Welcome to Arro"),
+                    .child(format!("Welcome to {}", ::base::app::product_title())),
             )
             .child(
                 div()
