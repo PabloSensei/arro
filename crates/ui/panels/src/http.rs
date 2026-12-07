@@ -446,13 +446,13 @@ impl HttpPanel {
     }
 
     /// Whether a request is in flight, for the tests.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn is_running(&self) -> bool {
         self.running
     }
 
     /// The error the window shows, for the tests.
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub fn error_text(&self) -> Option<&str> {
         self.error.as_deref()
     }
