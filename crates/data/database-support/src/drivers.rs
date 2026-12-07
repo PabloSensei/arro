@@ -10,13 +10,14 @@ use std::cmp::Ordering;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base::Cancel;
 use database::{DownloadProgress, DriverKind, DriverPackage};
 use ring::digest;
 
 /// The official channel of the drivers below: the central repository of the Java
-/// ecosystem, the same one the build tools of the project read.
+/// ecosystem, the same one the build tools of a project read.
 const REPOSITORY: &str = "https://repo1.maven.org/maven2";
 const REPOSITORY_TITLE: &str = "Maven Central";
 const USER_AGENT: &str = "Arro";
@@ -24,6 +25,11 @@ const USER_AGENT: &str = "Arro";
 const DRIVERS: &str = "drivers";
 /// The most a metadata or checksum file may be; a larger answer is not one of them.
 const SMALL_LIMIT: usize = 1024 * 1024;
+/// How long the repository may take to accept a connection, to answer and to send the
+/// next piece of a body. A server that stays silent longer is the one that fails.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const RESPONSE_TIMEOUT: Duration = Duration::from_secs(60);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The artifact of one driver and the license the user reads next to its button.
 struct Package {
@@ -79,7 +85,7 @@ const PACKAGES: &[Package] = &[
 ];
 
 /// What the window shows of every driver the user may download.
-pub(crate) fn packages() -> Vec<DriverPackage> {
+pub fn packages() -> Vec<DriverPackage> {
     PACKAGES
         .iter()
         .map(|package| DriverPackage {
@@ -92,7 +98,7 @@ pub(crate) fn packages() -> Vec<DriverPackage> {
 }
 
 /// The stable versions of the driver of `kind`, the newest first.
-pub(crate) fn versions(kind: DriverKind) -> Result<Vec<String>, String> {
+pub fn versions(kind: DriverKind) -> Result<Vec<String>, String> {
     let package =
         package(kind).ok_or_else(|| "No driver can be downloaded for this source.".to_owned())?;
     versions_from(REPOSITORY, package).map_err(|error| error.to_string())
@@ -101,7 +107,7 @@ pub(crate) fn versions(kind: DriverKind) -> Result<Vec<String>, String> {
 /// Downloads the driver of `kind` at `version`, or the newest stable one when the version
 /// is empty, and returns the jar. A driver already in `data_dir` is returned without the
 /// network.
-pub(crate) fn download(
+pub fn download(
     kind: DriverKind,
     version: Option<&str>,
     data_dir: &Path,
@@ -328,7 +334,7 @@ fn installed_driver(data_dir: &Path, package: &Package) -> Option<PathBuf> {
 
 /// The jar of each product that an earlier download left in the data folder, the newest
 /// version of each. Reads the folder only: no request is made.
-pub(crate) fn installed(data_dir: &Path) -> Vec<(DriverKind, PathBuf)> {
+pub fn installed(data_dir: &Path) -> Vec<(DriverKind, PathBuf)> {
     PACKAGES
         .iter()
         .filter_map(|package| installed_driver(data_dir, package).map(|jar| (package.kind, jar)))
@@ -362,10 +368,22 @@ fn is_jar(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
 }
 
-/// The agent of the repository: the same limits as every other download of the IDE, so a
-/// body has no total limit and only a silent server fails.
+/// The agent of the repository: a body has no total limit, and only a server that stays
+/// silent for one of the timeouts fails.
 fn agent() -> ureq::Agent {
-    java_project::download_agent()
+    ureq::Agent::config_builder()
+        .timeout_global(None)
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .timeout_recv_response(Some(RESPONSE_TIMEOUT))
+        .timeout_per_read(Some(READ_TIMEOUT))
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .build()
+        .into()
 }
 
 fn get(url: &str) -> Result<ureq::http::Response<ureq::Body>, Error> {

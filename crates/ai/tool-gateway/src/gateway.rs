@@ -2739,9 +2739,13 @@ fn parse_command(text: &str) -> Result<(String, Value), ToolError> {
     Ok((name.to_string(), Value::Object(arguments)))
 }
 
-/// Whether a read path is an address of a class the language service can show.
+/// Whether a read path is an address of a class the language service can show rather than
+/// a file of the disk: any `<scheme>://` address whose scheme is not `file`.
 fn is_decompiled_address(path: &str) -> bool {
-    path.starts_with("jdt://") || path.starts_with("jar://") || path.starts_with("jrt://")
+    match path.split_once("://") {
+        Some((scheme, _)) => scheme.len() >= 2 && !scheme.eq_ignore_ascii_case("file"),
+        None => false,
+    }
 }
 
 /// Keeps only the matches inside `paths`, and says how many were left.
@@ -3415,6 +3419,25 @@ mod tests {
             )
             .expect("calls");
         assert!(calls.contains("5 levels"), "{calls}");
+    }
+
+    #[test]
+    fn a_library_address_is_read_through_the_language_and_a_file_is_not() {
+        for address in [
+            "lib://contents/demo-1.0.jar/com/example/Demo.class",
+            "jar://C:/libs/demo.jar!/com/example/Demo.class",
+            "jrt://runtime.base/runtime/lang/String.class",
+        ] {
+            assert!(is_decompiled_address(address), "{address}");
+        }
+        for path in [
+            "file:///c:/work/Main.txt",
+            "C:/work/Main.txt",
+            "C:\\work\\Main.txt",
+            "docs/key.txt",
+        ] {
+            assert!(!is_decompiled_address(path), "{path}");
+        }
     }
 
     #[test]

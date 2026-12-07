@@ -36,6 +36,7 @@ covariant
 crud
 dao
 deref
+deserializable
 deserialize
 deserialized
 deserializer
@@ -46,6 +47,7 @@ enums
 env
 errno
 escaping
+etc
 expr
 factory
 frontend
@@ -194,6 +196,7 @@ helm
 hibernate
 hikari
 jackson
+jenkins
 jetty
 kafka
 kotlin

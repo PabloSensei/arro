@@ -1,13 +1,53 @@
 //! The folder of the product under the user profile: one name, not copies of the string.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
-/// The name of the folder in `%APPDATA%` and `%LOCALAPPDATA%`.
+/// The name of the folder in `%APPDATA%` and `%LOCALAPPDATA%` of the Arro IDE, the default
+/// of [`product_folder`].
 pub const FOLDER: &str = "Arro";
 
-/// `base/FOLDER`.
+/// The name the program shows, the default of [`product_title`].
+const TITLE: &str = "Arro";
+
+/// The names of the product of this process, set by [`set_product`].
+struct Product {
+    folder: &'static str,
+    title: &'static str,
+}
+
+static PRODUCT: OnceLock<Product> = OnceLock::new();
+
+fn product() -> &'static Product {
+    PRODUCT.get_or_init(|| Product {
+        folder: FOLDER,
+        title: TITLE,
+    })
+}
+
+/// Names the product of this process: its folder under the profile and the title the windows
+/// and the passwords show. A program other than the Arro IDE calls it once, at the start,
+/// before it reads any path. The first read keeps the default, so a call after it panics:
+/// a program must not quietly read the settings or the passwords of another product.
+pub fn set_product(folder: &'static str, title: &'static str) {
+    if PRODUCT.set(Product { folder, title }).is_err() {
+        panic!("the product name is set once, before the first read of it");
+    }
+}
+
+/// The folder of the product under the profile, `Arro` unless [`set_product`] names another.
+pub fn product_folder() -> &'static str {
+    product().folder
+}
+
+/// The name of the product as the windows and the passwords show it.
+pub fn product_title() -> &'static str {
+    product().title
+}
+
+/// `base/<product folder>`.
 pub fn folder_under(base: &Path) -> PathBuf {
-    base.join(FOLDER)
+    base.join(product_folder())
 }
 
 /// `FOLDER` under the profile variable, the temporary folder when the variable is missing.
@@ -116,6 +156,24 @@ pub fn take_over_old_folders(legacy: &[(&str, &[&str])]) -> Vec<String> {
         }
     }
     failed
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::*;
+
+    /// The unit tests of this crate never call `set_product`: the name of a process is
+    /// set once, so a test that names another product lives in `tests/` with a process
+    /// of its own.
+    #[test]
+    fn the_product_is_arro_until_it_is_named() {
+        assert_eq!(product_folder(), "Arro");
+        assert_eq!(product_title(), "Arro");
+        assert_eq!(
+            folder_under(Path::new("profile")),
+            Path::new("profile").join("Arro")
+        );
+    }
 }
 
 #[cfg(all(test, unix, not(target_os = "macos")))]

@@ -232,7 +232,7 @@ fn settings_folder() -> PathBuf {
 
 /// `%LOCALAPPDATA%/Arro`, where the state and the caches live.
 fn state_folder() -> PathBuf {
-    store::state_dir(base::app::FOLDER)
+    store::state_dir(base::app::product_folder())
 }
 
 /// Records why an old folder could not be taken over. The window has no console in release.
@@ -288,6 +288,9 @@ fn launch(mut args: Args) -> Result<(Launch, ProjectSetup, Args), String> {
             commit: env!("IDE_COMMIT"),
             date: env!("IDE_BUILD_DATE"),
             channel: env!("IDE_CHANNEL"),
+            updates: true,
+            logo: "brand/arro.svg",
+            report_problem_url: Some("https://github.com/PabloSensei/arro/issues/new"),
         },
     };
     // File > Invalidate Caches leaves its folders for this start, before the language

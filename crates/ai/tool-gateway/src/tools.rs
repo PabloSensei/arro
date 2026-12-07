@@ -485,9 +485,9 @@ pub(crate) static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
             description: "The text of a file with numbered lines. With `mode` it reads a slice, \
                           chosen lines, columns, offsets or an indentation block; without it, the \
                           old `path` and `start_line`/`end_line` range. The editor text wins over \
-                          the disk, so unsaved edits are read. A `jar://`, `jrt://` or `jdt://` \
-                          address, and a `.class` the language service can decompile, answer \
-                          through the decompiler of the language.",
+                          the disk, so unsaved edits are read. A library address such as \
+                          `jar://` or `jrt://`, and a `.class` the language service can \
+                          decompile, answer through the decompiler of the language.",
             class: ToolClass::Read,
             input_schema: json!({
                 "type": "object",

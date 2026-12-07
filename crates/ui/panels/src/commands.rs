@@ -669,20 +669,29 @@ pub fn register(
             cx.defer(move |cx| git.update(cx, |git, cx| git.quick_list(position, cx)));
         },
     );
-    workspace.register_command("app.about", "About Arro", |workspace, window, cx| {
-        workspace.show_about(window, cx)
-    });
+    // The rows about the product carry its name; a product without updates has no command
+    // that asks for a release.
+    let name = workspace.info().name;
     workspace.register_command(
-        "app.check_updates",
-        "Check for Updates",
-        |workspace, _, cx| workspace.check_updates(cx),
+        "app.about",
+        format!("About {name}"),
+        |workspace, window, cx| workspace.show_about(window, cx),
     );
-    workspace.register_command("app.support", "Support Arro", |_, _, _| {
+    if workspace.info().updates {
+        workspace.register_command(
+            "app.check_updates",
+            "Check for Updates",
+            |workspace, _, cx| workspace.check_updates(cx),
+        );
+    }
+    workspace.register_command("app.support", format!("Support {name}"), |_, _, _| {
         ::platform::open_url("https://github.com/sponsors/PabloSensei");
     });
-    workspace.register_command("app.report_problem", "Report a Problem", |_, _, _| {
-        ::platform::open_url("https://github.com/PabloSensei/arro/issues/new");
-    });
+    if let Some(url) = workspace.info().report_problem_url {
+        workspace.register_command("app.report_problem", "Report a Problem", move |_, _, _| {
+            ::platform::open_url(url);
+        });
+    }
     workspace.register_hidden_command(
         "editor.save_as_utf8",
         "Save as UTF-8",

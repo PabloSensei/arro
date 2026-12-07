@@ -28,6 +28,14 @@ pub struct AppInfo {
     pub commit: &'static str,
     pub date: &'static str,
     pub channel: &'static str,
+    /// Whether the program looks for its own updates. A product that updates some other way
+    /// turns this off: no update task starts and no menu row asks for a release.
+    pub updates: bool,
+    /// The logo of the product in the assets, shown by the About window.
+    pub logo: &'static str,
+    /// The page a bug report goes to. A product without a tracker of its own has none, and
+    /// then neither the Help menu nor the commands offer a report.
+    pub report_problem_url: Option<&'static str>,
 }
 
 impl Default for AppInfo {
@@ -38,11 +46,25 @@ impl Default for AppInfo {
             commit: "unknown",
             date: "unknown",
             channel: "dev",
+            updates: true,
+            logo: "brand/arro.svg",
+            report_problem_url: Some("https://github.com/PabloSensei/arro/issues/new"),
         }
     }
 }
 
+/// The application id of the windows: the name of the product in lower case without spaces,
+/// `arro` for the Arro IDE and `arrodata` for Arro Data.
+pub fn app_id(name: &str) -> String {
+    name.split_whitespace().collect::<String>().to_lowercase()
+}
+
 impl AppInfo {
+    /// Whether this product asks for updates of itself at all.
+    pub fn offers_updates(&self) -> bool {
+        self.updates
+    }
+
     /// The short label next to the project name.
     pub fn channel_label(&self) -> &'static str {
         if self.channel == "dev" {
@@ -386,6 +408,8 @@ pub fn run(
     requests: OpenRequests,
     setup: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
 ) {
+    // The name of the product in the title and the application id of the windows.
+    let product = launch.info.name;
     // The mark stays while the application runs: Close Project of another window reads it.
     let _registration = crate::open_windows::register(&launch.state_dir)
         .inspect_err(|error| eprintln!("the window is not marked as open: {error}"))
@@ -443,9 +467,9 @@ pub fn run(
             |(bounds, display)| (bounds, Some(display)),
         );
         #[cfg(target_os = "macos")]
-        let (title, decorations) = (Some("Arro".into()), None);
+        let (title, decorations) = (Some(product.into()), None);
         #[cfg(all(unix, not(target_os = "macos")))]
-        let (title, decorations) = (Some("Arro".into()), Some(WindowDecorations::Client));
+        let (title, decorations) = (Some(product.into()), Some(WindowDecorations::Client));
         #[cfg(windows)]
         let (title, decorations) = (None, None);
         let options = WindowOptions {
@@ -461,7 +485,7 @@ pub fn run(
             // toolbar of the application as its titlebar. The identifier groups the
             // windows under the icon of the desktop entry in the panel and the switcher.
             window_decorations: decorations,
-            app_id: Some("arro".into()),
+            app_id: Some(app_id(product)),
             #[cfg(unix)]
             app_owns_titlebar_drag: true,
             ..Default::default()
@@ -478,6 +502,38 @@ pub fn run(
         })
         .expect("open window");
     });
+}
+
+#[cfg(test)]
+mod product_tests {
+    use super::{AppInfo, app_id};
+
+    #[test]
+    fn the_app_id_is_the_name_in_lower_case_without_spaces() {
+        assert_eq!(app_id("Arro"), "arro");
+        assert_eq!(app_id("Arro Data"), "arrodata");
+    }
+
+    #[test]
+    fn a_product_without_updates_offers_none() {
+        assert!(AppInfo::default().offers_updates());
+        let data = AppInfo {
+            name: "Arro Data",
+            updates: false,
+            ..AppInfo::default()
+        };
+        assert!(!data.offers_updates());
+    }
+
+    #[test]
+    fn the_default_product_has_the_arro_logo_and_a_report_page() {
+        let info = AppInfo::default();
+        assert_eq!(info.logo, "brand/arro.svg");
+        assert_eq!(
+            info.report_problem_url,
+            Some("https://github.com/PabloSensei/arro/issues/new")
+        );
+    }
 }
 
 #[cfg(test)]

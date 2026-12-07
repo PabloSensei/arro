@@ -2,6 +2,7 @@
 //! temporary directory. Every remote is a bare folder, and the identity of a commit lives
 //! in its repository, so the git configuration of the machine is neither read nor written.
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -10,6 +11,17 @@ use vcs::{Change, CommitRequest, ConflictSide, GitRunner, Operation, Repository,
 
 fn git() -> GitRunner {
     GitRunner::from_env().expect("git in PATH")
+}
+
+/// A runner whose environment names an editor that always fails, as a window started from a
+/// shell with `GIT_EDITOR=false` gets one. A test does not set the variable for the whole
+/// process: the tests beside it run at the same time.
+fn git_with_a_failing_editor() -> GitRunner {
+    git().with_env([
+        (OsString::from("GIT_EDITOR"), OsString::from("false")),
+        (OsString::from("VISUAL"), OsString::from("false")),
+        (OsString::from("EDITOR"), OsString::from("false")),
+    ])
 }
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -203,6 +215,34 @@ fn a_diverged_branch_merges_without_a_conflict() {
     assert_eq!(read(&work.join("local.txt")), "local\n");
 }
 
+/// A merge commit takes its message from an editor. The variable of the environment names an
+/// editor that fails here, and the update must not call it: a merge of the window has to end.
+#[test]
+fn a_merge_ignores_the_editor_of_the_environment() {
+    let (root, bare, work, repo) = repository_with_origin("merge-editor");
+
+    let other = root.join("other");
+    clone(&bare, &other, "Other", "other@example.invalid");
+    fs::write(other.join("remote.txt"), "remote\n").unwrap();
+    plain_ok(&other, &["add", "remote.txt"]);
+    plain_ok(&other, &["commit", "-q", "-m", "remote change"]);
+    plain_ok(&other, &["push", "-q"]);
+
+    fs::write(work.join("local.txt"), "local\n").unwrap();
+    commit(&repo, "local change", &[]);
+
+    let repo = Repository::open(git_with_a_failing_editor(), &work).unwrap();
+    let report = repo.update_with(UpdateMode::Merge).unwrap();
+
+    assert_eq!(report.operation, Operation::None);
+    assert!(report.conflicts.is_empty());
+    assert_eq!(
+        repo.log(1, 0).unwrap()[0].parents.len(),
+        2,
+        "the update made the merge commit itself"
+    );
+}
+
 #[test]
 fn uncommitted_changes_are_stashed_around_the_update_and_come_back() {
     let (root, bare, work, repo) = repository_with_origin("auto-stash");
@@ -287,6 +327,52 @@ fn a_rebase_conflict_continues_after_a_side_is_taken() {
     );
     assert_eq!(log[0].parents.len(), 1);
     assert_eq!(read(&work.join("main.txt")), "local\n");
+}
+
+/// A continue of a rebase asks for the editor of the user. The runner answers `true` in the
+/// environment of git, so an editor that fails there must not stop the rebase.
+#[test]
+fn a_rebase_conflict_continues_without_the_editor_of_the_environment() {
+    let (_root, _bare, work, repo) = repository_with_a_conflict_and_a_local_change("rebase-editor");
+
+    let report = repo.update_with(UpdateMode::Rebase).unwrap();
+    assert_eq!(report.operation, Operation::Rebase);
+    repo.accept_side("main.txt", ConflictSide::Theirs).unwrap();
+
+    let repo = Repository::open(git_with_a_failing_editor(), &work).unwrap();
+    let stash = repo.finish("").unwrap();
+
+    assert!(stash.is_none(), "the autostash applied cleanly");
+    assert_eq!(repo.operation().unwrap(), Operation::None);
+}
+
+/// A continue of a cherry-pick asks for the editor too. The editor of the environment fails,
+/// and the runner replaces it, so the cherry-pick ends.
+#[test]
+fn a_cherry_pick_continues_without_the_editor_of_the_environment() {
+    let root = temp_dir("cherry-pick-editor");
+    init(&root);
+    fs::write(root.join("a.txt"), "base\n").unwrap();
+    let repo = open(&root);
+    commit(&repo, "base", &[]);
+
+    plain_ok(&root, &["switch", "-q", "-c", "side"]);
+    fs::write(root.join("a.txt"), "side\n").unwrap();
+    commit(&repo, "side change", &[]);
+    let side = plain_ok(&root, &["rev-parse", "HEAD"]).trim().to_owned();
+    plain_ok(&root, &["switch", "-q", "main"]);
+    fs::write(root.join("a.txt"), "main\n").unwrap();
+    commit(&repo, "main change", &[]);
+
+    let report = repo.cherry_pick(&[side]).unwrap();
+    assert_eq!(report.operation, Operation::CherryPick);
+    repo.accept_side("a.txt", ConflictSide::Theirs).unwrap();
+
+    let repo = Repository::open(git_with_a_failing_editor(), &root).unwrap();
+    repo.finish("").unwrap();
+
+    assert_eq!(repo.operation().unwrap(), Operation::None);
+    assert_eq!(repo.log(1, 0).unwrap()[0].subject, "side change");
 }
 
 #[test]

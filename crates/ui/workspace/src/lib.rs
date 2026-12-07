@@ -44,7 +44,7 @@ pub use inspections::{inspections_file, load_inspections, save_inspections};
 pub use invalidate::{apply_pending_invalidation, pending_invalidation, schedule_invalidation};
 pub use keys::KeyRow;
 pub use launch::{
-    AppInfo, Launch, STATE_DATABASE, StartContext, bounds_near, choose_platform_keymap,
+    AppInfo, Launch, STATE_DATABASE, StartContext, app_id, bounds_near, choose_platform_keymap,
     interface_scale, run, spawn_path, spawn_path_taking_over, spawn_project, spawn_start_screen,
     start_context, window_center,
 };
@@ -70,6 +70,7 @@ pub use settings::{
 };
 pub use settings_file::{resume_settings_writes, save_settings_changes, stop_settings_writes};
 pub use split::SplitLayout;
+pub use window::DATABASE_RESULTS_TOOL;
 pub use window::{
     AI_CLIENTS, AI_TOOL, AddToVcs, BEANS_TOOL, BOOKMARKS_POPUP, BOOKMARKS_TOOL, BUILD_TOOL,
     CALL_HIERARCHY_TOOL, CHECK_LANGUAGE_SETUP, COMMIT_TOOL, COVERAGE_TOOL, CloseTab, CommandFn,

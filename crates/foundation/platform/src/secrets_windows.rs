@@ -11,7 +11,7 @@ use windows_sys::Win32::Security::Credentials::{
     CredWriteW,
 };
 
-use super::{Secret, secret_from_bytes};
+use super::{Secret, application, secret_from_bytes};
 
 /// The target name of one entry. The account is a part of it, so two users of one
 /// database get two entries rather than one.
@@ -34,7 +34,7 @@ pub fn available() -> Result<(), String> {
 pub fn store(service: &str, account: &str, secret: &Secret) -> Result<(), String> {
     let target = wide(&target(service, account));
     let user = wide(account);
-    let comment = wide("Arro");
+    let comment = wide(application());
     let mut blob = secret.expose().as_bytes().to_vec();
     let credential = CREDENTIALW {
         Type: CRED_TYPE_GENERIC,

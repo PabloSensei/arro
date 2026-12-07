@@ -107,7 +107,7 @@ fn notice_files() -> Vec<PathBuf> {
         .collect()
 }
 
-fn action(id: &'static str, label: &'static str, theme: &Theme) -> Stateful<Div> {
+fn action(id: &'static str, label: &str, theme: &Theme) -> Stateful<Div> {
     dialog_button(id, format!("about-{id}"), label, false, true, theme)
 }
 
@@ -144,7 +144,7 @@ impl Render for AboutView {
             .p(px(DIALOG_PADDING))
             .gap(px(DIALOG_GAP))
             .child(
-                img("brand/arro.svg")
+                img(self.info.logo)
                     .size(px(64.))
                     .flex_none()
                     .debug_selector(|| "about-logo".to_owned()),
@@ -171,11 +171,10 @@ impl Render for AboutView {
                         )))
                         .extra(notices)
                         .extra(
-                            action("support", "Support Arro", &theme).on_click(cx.listener(
-                                |_, _, _, _| {
+                            action("support", &format!("Support {}", self.info.name), &theme)
+                                .on_click(cx.listener(|_, _, _, _| {
                                     open_url(SUPPORT_URL);
-                                },
-                            )),
+                                })),
                         )
                         .primary(
                             dialog_button(

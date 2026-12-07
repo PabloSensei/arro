@@ -5,7 +5,6 @@ mod beans;
 mod build_scripts;
 mod change_signature;
 mod database;
-mod database_drivers;
 mod debug;
 mod diagram;
 mod doc;

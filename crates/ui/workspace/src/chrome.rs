@@ -44,8 +44,8 @@ use crate::window::{
     UpdateProject, VcsQuickList, ViewBreakpoints, Workspace, ZoomWindow,
 };
 use crate::window::{
-    ENDPOINTS_TOOL, RunWithProfiler, TODO_TOOL, ToggleEndpoints, ToggleHttp, ToggleProblems,
-    ToggleTodo,
+    DATABASE_RESULTS_TOOL, ENDPOINTS_TOOL, RunWithProfiler, TODO_TOOL, ToggleEndpoints, ToggleHttp,
+    ToggleProblems, ToggleTodo,
 };
 
 /// Wider than the gap itself so that the edge is easy to catch.
@@ -84,6 +84,12 @@ const TOOLBAR_RIGHT_FIXED: f32 = ICON_BUTTON * 2.
     + WINDOW_BUTTON_WIDTH * 3.;
 /// What the left side keeps for its padding and gaps, apart from the labels.
 const TOOLBAR_LEFT_FIXED: f32 = SPACE_M + SPACE_L + SPACE_XS + SPACE_L;
+/// What the right side of the toolbar keeps without the chrome of a project: the tools
+/// and the window buttons, without the run group and the divider.
+const TOOLBAR_RIGHT_FIXED_NO_PROJECT: f32 =
+    ICON_BUTTON * 2. + SPACE_XS + TOOLBAR_WINDOW_GAP_IDLE + WINDOW_BUTTON_WIDTH * 3.;
+/// What the left side keeps without the chrome of a project: the padding of the bar.
+const TOOLBAR_LEFT_FIXED_NO_PROJECT: f32 = SPACE_M;
 /// What the project button keeps apart from its name and badge.
 const TOOLBAR_PROJECT_FIXED: f32 = SPACE_S * 2. + PROJECT_BADGE + SPACE_XS * 2. + TEXT_SMALL;
 /// What the branch button keeps apart from its name.
@@ -101,8 +107,25 @@ const TOOLBAR_PROJECT_MAX: f32 = 220.;
 const TOOLBAR_CHANNEL_FIXED: f32 = SPACE_S * 2.;
 /// Space left free before the section that does not fit goes to the overflow row.
 const TOOLBAR_SLACK: f32 = SPACE_M;
-/// The mnemonics of the menu bar, in the order of `main_menu`.
-const MENU_MNEMONICS: [char; 11] = ['F', 'E', 'V', 'N', 'C', 'R', 'B', 'U', 'G', 'W', 'H'];
+/// The mnemonic of a section of the menu bar, by the label of the section: IDEA's letters,
+/// where Run keeps U after the R of Refactor. A product without a project shows fewer
+/// sections, and their letters keep their meaning.
+fn menu_mnemonic(label: &str) -> Option<char> {
+    match label {
+        "File" => Some('F'),
+        "Edit" => Some('E'),
+        "View" => Some('V'),
+        "Navigate" => Some('N'),
+        "Code" => Some('C'),
+        "Refactor" => Some('R'),
+        "Build" => Some('B'),
+        "Run" => Some('U'),
+        "Git" | "VCS" => Some('G'),
+        "Window" => Some('W'),
+        "Help" => Some('H'),
+        _ => None,
+    }
+}
 /// The bar item of the sections that did not fit, in `MenuEntry` paths.
 const MENU_OVERFLOW: usize = usize::MAX;
 /// What the left side of the toolbar keeps for the traffic lights of a macOS window.
@@ -365,8 +388,8 @@ fn tab_id(pane: usize, index: usize) -> usize {
 
 /// The label of a bar section, with the letter of its mnemonic underlined while Alt is
 /// held.
-fn menu_bar_label(label: &SharedString, index: usize, alt: bool) -> Div {
-    let Some(mnemonic) = MENU_MNEMONICS.get(index).copied() else {
+fn menu_bar_label(label: &SharedString, alt: bool) -> Div {
+    let Some(mnemonic) = menu_mnemonic(label) else {
         return div().child(label.clone());
     };
     if !alt {
@@ -762,6 +785,47 @@ impl Workspace {
                 this.toggle_tool(id, window, cx)
             })
         };
+        // A product without a project has only the Database tool and its results in the
+        // stripe: the other buttons would open panels the product does not install.
+        if !self.project_chrome {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .flex_none()
+                .w(px(STRIPE_WIDTH))
+                .h_full()
+                .py(px(SPACE_S))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(
+                            button(
+                                "s-database",
+                                "toolwindows/database",
+                                "Database",
+                                Some("workspace::ToggleDatabase"),
+                                self.tool_open(DATABASE_TOOL),
+                                theme,
+                            )
+                            .on_click(toggle(DATABASE_TOOL)),
+                        )
+                        .child(
+                            button(
+                                "s-database-results",
+                                "toolwindows/services",
+                                "Results",
+                                None,
+                                self.tool_open(DATABASE_RESULTS_TOOL),
+                                theme,
+                            )
+                            .on_click(toggle(DATABASE_RESULTS_TOOL)),
+                        ),
+                );
+        }
         let separator = || div().w(px(ICON)).h(px(DIVIDER_WIDTH)).bg(theme.border);
         let project_open = self.tool_open(PROJECT_TOOL);
         let run_open = self.tool_open(RUN_TOOL);
@@ -963,6 +1027,43 @@ impl Workspace {
                 .relative()
                 .child(kept_spot(scripted, view, format!("stripe-{id}")))
         };
+        // A product without a project keeps the panels that do not need one: the
+        // notifications and the bookmarks. The other buttons would open project tools.
+        if !self.project_chrome {
+            return div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(SPACE_XS))
+                .flex_none()
+                .w(px(RIGHT_STRIPE_WIDTH))
+                .h_full()
+                .py(px(SPACE_S))
+                .child(
+                    button(
+                        "s-notifications",
+                        "toolwindows/notifications",
+                        "Notifications",
+                        None,
+                        self.balloon_visible,
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_balloon(cx))),
+                )
+                .child(
+                    button(
+                        "s-bookmarks",
+                        "toolwindows/bookmarks",
+                        "Bookmarks",
+                        Some("workspace::ToggleBookmarks"),
+                        self.tool_open(BOOKMARKS_TOOL),
+                        theme,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_tool(BOOKMARKS_TOOL, window, cx)
+                    })),
+                );
+        }
         let separator = div().w(px(ICON)).h(px(DIVIDER_WIDTH)).bg(theme.border);
         let build_tool = self
             .run_state(cx)
@@ -1348,6 +1449,10 @@ impl Workspace {
             .child(search)
             .child(settings);
         let controls = toolbar_controls_shown(cx);
+        let tools_shown = controls;
+        // Without the chrome of a project the title bar keeps the menu, the tools and the
+        // window buttons, and hides the project, the branch and the run group.
+        let controls = controls && self.project_chrome;
         let right = div()
             .relative()
             .flex()
@@ -1362,7 +1467,7 @@ impl Workspace {
                     .mx(px((SPACE_L - DIVIDER_WIDTH) / 2.))
                     .bg(theme.border)
             }))
-            .children(controls.then_some(tools))
+            .children(tools_shown.then_some(tools))
             .children(own_chrome().then_some(window_buttons));
 
         // The empty space of the toolbar moves the window. Interactive elements stand
@@ -1871,7 +1976,8 @@ impl Workspace {
     /// of the menu of the window. The window list is added to Window by the system.
     pub fn screen_menus(&self, cx: &mut Context<Self>) -> crate::native_menu::ScreenMenus {
         let sections = self.main_menu(cx);
-        crate::native_menu::menus(self.info().name, &sections)
+        let info = self.info();
+        crate::native_menu::menus(info.name, &sections, info.updates)
     }
 
     /// The sections of the main menu, in IDEA's order, with the rows the window can run. A
@@ -2547,23 +2653,33 @@ impl Workspace {
             ],
         );
 
-        let help = MenuEntry::submenu(
-            "Help",
-            vec![
-                command(workspace_keys::FIND_ACTION, "Find Action..."),
-                MenuEntry::separator(),
-                command("app.about", "About Arro"),
-                command("app.check_updates", "Check for Updates…"),
-                command("app.support", "Support Arro…"),
-                command("app.report_problem", "Report a Problem…"),
-            ],
-        );
+        // The rows about the product carry its name, and the update row is there only for a
+        // product that updates itself.
+        let name = self.info().name;
+        let mut help_rows = vec![
+            command(workspace_keys::FIND_ACTION, "Find Action..."),
+            MenuEntry::separator(),
+            self.command_row_named(&weak, "app.about", format!("About {name}")),
+        ];
+        if self.info().updates {
+            help_rows.push(command("app.check_updates", "Check for Updates…"));
+        }
+        help_rows.push(self.command_row_named(&weak, "app.support", format!("Support {name}…")));
+        if self.info().report_problem_url.is_some() {
+            help_rows.push(command("app.report_problem", "Report a Problem…"));
+        }
+        let help = MenuEntry::submenu("Help", help_rows);
 
         // The rows carry their icons here as well as when a menu is shown, so the sections
         // that the native menus and the tests read hold the rows the screen draws.
-        let mut sections = vec![
-            file, edit, view, navigate, code, refactor, build, run, git, window, help,
-        ];
+        let mut sections = if self.project_chrome {
+            vec![
+                file, edit, view, navigate, code, refactor, build, run, git, window, help,
+            ]
+        } else {
+            // A product without a project keeps the sections that do not need one.
+            vec![file, edit, view, navigate, window, help]
+        };
         with_menu_icons(&mut sections);
         sections
     }
@@ -2593,6 +2709,10 @@ impl Workspace {
     /// overflow row; only when even that is not enough does the configuration shrink, down to
     /// the same width.
     fn title_caps(&self, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> (f32, f32) {
+        // Without the chrome of a project there is no branch and no run widget to fit.
+        if !self.project_chrome {
+            return (0., 0.);
+        }
         let font_size = px(UI_SIZE);
         let width = |text: &str| Self::text_width(window, text, font_size, theme.text);
         let branch = self.branch.as_ref().map_or(0., |branch| {
@@ -2649,25 +2769,39 @@ impl Workspace {
             .collect();
         let total =
             widths.iter().sum::<f32>() + MENU_ITEM_GAP * widths.len().saturating_sub(1) as f32;
-        let state = self.run_state(cx);
-        let right = TOOLBAR_RIGHT_FIXED
-            + Self::text_width(window, &state.label(), font_size, theme.text)
-                .min(TOOLBAR_CONFIG_MAX - TOOLBAR_CONFIG_FIXED);
-        let project = (Self::text_width(window, &self.name, font_size, theme.text)
-            + TOOLBAR_PROJECT_FIXED)
-            .min(TOOLBAR_PROJECT_MAX);
-        let channel = Self::text_width(window, self.info().channel_label(), font_size, theme.text)
-            + TOOLBAR_CHANNEL_FIXED;
-        let branch = self.branch.as_ref().map_or(0., |branch| {
-            (Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED)
-                .min(self.title_caps(window, theme, cx).0)
-        });
+        let (right, project, channel, branch, left) = if self.project_chrome {
+            let state = self.run_state(cx);
+            let right = TOOLBAR_RIGHT_FIXED
+                + Self::text_width(window, &state.label(), font_size, theme.text)
+                    .min(TOOLBAR_CONFIG_MAX - TOOLBAR_CONFIG_FIXED);
+            let project = (Self::text_width(window, &self.name, font_size, theme.text)
+                + TOOLBAR_PROJECT_FIXED)
+                .min(TOOLBAR_PROJECT_MAX);
+            let channel =
+                Self::text_width(window, self.info().channel_label(), font_size, theme.text)
+                    + TOOLBAR_CHANNEL_FIXED;
+            let branch = self.branch.as_ref().map_or(0., |branch| {
+                (Self::text_width(window, branch, font_size, theme.text) + TOOLBAR_BRANCH_FIXED)
+                    .min(self.title_caps(window, theme, cx).0)
+            });
+            (right, project, channel, branch, TOOLBAR_LEFT_FIXED)
+        } else {
+            // The menu keeps the tools and the window buttons beside it, with nothing that
+            // the chrome of a project adds.
+            (
+                TOOLBAR_RIGHT_FIXED_NO_PROJECT,
+                0.,
+                0.,
+                0.,
+                TOOLBAR_LEFT_FIXED_NO_PROJECT,
+            )
+        };
         let available = f32::from(window.viewport_size().width)
             - right
             - project
             - channel
             - branch
-            - TOOLBAR_LEFT_FIXED
+            - left
             - TOOLBAR_SLACK;
         if total <= available {
             return sections.len();
@@ -2734,7 +2868,7 @@ impl Workspace {
         .left_0()
         .size_full();
         let hover = theme.hover;
-        let label = menu_bar_label(label, index, self.menu_bar_alt.get());
+        let label = menu_bar_label(label, self.menu_bar_alt.get());
         div()
             .id(ElementId::named_usize("menu-bar", index))
             .debug_selector(move || format!("menu-bar-{index}"))
@@ -2885,14 +3019,12 @@ impl Workspace {
     }
 
     /// Alt+letter of a section, when the keymap does not take the combination first.
-    fn menu_bar_mnemonic(&self, key: &str, alt: bool) -> Option<usize> {
-        if !alt {
-            return None;
-        }
+    fn menu_bar_mnemonic(&self, key: &str, sections: &[MenuEntry]) -> Option<usize> {
         let key = key.to_ascii_lowercase();
-        let index = MENU_MNEMONICS
-            .iter()
-            .position(|letter| letter.to_ascii_lowercase().to_string() == key)?;
+        let index = sections.iter().position(|section| {
+            menu_mnemonic(&section.label)
+                .is_some_and(|letter| letter.to_ascii_lowercase().to_string() == key)
+        })?;
         (!self.alt_letter_is_bound(&key)).then_some(index)
     }
 
@@ -2937,11 +3069,14 @@ impl Workspace {
         {
             return false;
         }
-        if (self.overlay.is_none() || self.menu_bar_section().is_some())
-            && let Some(index) = self.menu_bar_mnemonic(key, modifiers.alt)
-        {
-            self.open_menu_bar_section(index, window, cx);
-            return true;
+        if modifiers.alt && (self.overlay.is_none() || self.menu_bar_section().is_some()) {
+            // The sections are built only for a letter of the bar: the rows of the menu
+            // are not free, and most keys never ask for them.
+            let sections = self.main_menu(cx);
+            if let Some(index) = self.menu_bar_mnemonic(key, &sections) {
+                self.open_menu_bar_section(index, window, cx);
+                return true;
+            }
         }
         if modifiers.alt {
             return false;
@@ -3190,17 +3325,25 @@ impl Workspace {
                 .child(label)
                 .child(div().text_color(theme.link).child(shortcut))
         };
-        div()
+        let pane = div()
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
             .gap(px(8.))
             .size_full()
-            .text_color(theme.text_secondary)
-            .child(line("Search Everywhere", "Double Shift"))
-            .child(line("Project View", "Alt+1"))
-            .child(line("Terminal", "Alt+F12"))
+            .text_color(theme.text_secondary);
+        if self.project_chrome {
+            pane.child(line("Search Everywhere", "Double Shift"))
+                .child(line("Project View", "Alt+1"))
+                .child(line("Terminal", "Alt+F12"))
+        } else {
+            // A window without a project has no project tree and no terminal: its empty
+            // editor hints at the work the product does, on the database.
+            pane.child(line("Search Everywhere", "Double Shift"))
+                .child(line("Create Data Source", "Alt+Insert"))
+                .child(line("Open SQL Console", "Ctrl+Shift+F10"))
+        }
     }
 
     fn pane_view(

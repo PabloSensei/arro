@@ -399,12 +399,15 @@ fn the_real_server_takes_the_unused_import_setting(cx: &mut TestAppContext) {
             && unused_imports(&runtime, &language, &path).contains(&Severity::Warning)
     });
 
+    let unused_import = language
+        .support()
+        .inspections()
+        .into_iter()
+        .find(|info| info.id.ends_with("unusedImport"))
+        .map(|info| info.id)
+        .expect("the language lists the unused import check");
     let mut settings = InspectionSettings::default();
-    settings.set(
-        "org.eclipse.jdt.core.compiler.problem.unusedImport",
-        false,
-        None,
-    );
+    settings.set(&unused_import, false, None);
     window
         .update(cx, |workspace, _, cx| {
             crate::inspection::apply(workspace, &settings, cx)
@@ -417,11 +420,7 @@ fn the_real_server_takes_the_unused_import_setting(cx: &mut TestAppContext) {
         marks(cx, window, &path).is_empty() && unused_imports(&runtime, &language, &path).is_empty()
     });
 
-    settings.set(
-        "org.eclipse.jdt.core.compiler.problem.unusedImport",
-        true,
-        Some(InspectionLevel::Error),
-    );
+    settings.set(&unused_import, true, Some(InspectionLevel::Error));
     window
         .update(cx, |workspace, _, cx| {
             crate::inspection::apply(workspace, &settings, cx)
@@ -434,11 +433,7 @@ fn the_real_server_takes_the_unused_import_setting(cx: &mut TestAppContext) {
             && unused_imports(&runtime, &language, &path).contains(&Severity::Error)
     });
 
-    settings.set(
-        "org.eclipse.jdt.core.compiler.problem.unusedImport",
-        true,
-        None,
-    );
+    settings.set(&unused_import, true, None);
     window
         .update(cx, |workspace, _, cx| {
             crate::inspection::apply(workspace, &settings, cx)

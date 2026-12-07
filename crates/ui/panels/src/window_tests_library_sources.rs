@@ -32,7 +32,7 @@ use crate::window_tests_real::wait_for;
 use crate::{AgentOptions, LanguageServer, connect, install};
 
 const SOURCE: SourceId = SourceId::new("stand-in");
-const URI: &str = "jdt://contents/demo-1.0.jar/com/example/Demo.class";
+const URI: &str = "lib://contents/demo-1.0.jar/com/example/Demo.class";
 const SIGNATURE: &str = "public class Demo {\n  public int answer();\n}\n";
 const SOURCES: &str = "package com.example;\n\n/** SOURCE-MARKER */\npublic class Demo {\n  public int answer() { return 42; }\n}\n";
 

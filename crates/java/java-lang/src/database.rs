@@ -16,7 +16,6 @@ use database::{
 use project_model::{BuildSystem, Module, ProjectModel, open_project};
 
 use crate::BuildEnv;
-use crate::database_drivers;
 use crate::spring;
 
 /// How often the support looks at the model the build tool is reading.
@@ -249,57 +248,7 @@ fn module_of<'a>(file: &Path, root: &Path, model: &'a ProjectModel) -> Option<&'
 
 impl Support for DatabaseSupport {
     fn vendors(&self) -> Vec<VendorTemplate> {
-        vec![
-            VendorTemplate {
-                kind: DriverKind::H2,
-                title: "H2".into(),
-                url_template: "jdbc:h2:{file}".into(),
-                host: String::new(),
-                port: None,
-            },
-            VendorTemplate {
-                kind: DriverKind::PostgreSql,
-                title: "PostgreSQL".into(),
-                url_template: "jdbc:postgresql://{host}:{port}/{database}".into(),
-                host: "localhost".into(),
-                port: Some(5432),
-            },
-            VendorTemplate {
-                kind: DriverKind::MySql,
-                title: "MySQL".into(),
-                url_template: "jdbc:mysql://{host}:{port}/{database}".into(),
-                host: "localhost".into(),
-                port: Some(3306),
-            },
-            VendorTemplate {
-                kind: DriverKind::MariaDb,
-                title: "MariaDB".into(),
-                url_template: "jdbc:mariadb://{host}:{port}/{database}".into(),
-                host: "localhost".into(),
-                port: Some(3306),
-            },
-            VendorTemplate {
-                kind: DriverKind::Sqlite,
-                title: "SQLite".into(),
-                url_template: "jdbc:sqlite:{file}".into(),
-                host: String::new(),
-                port: None,
-            },
-            VendorTemplate {
-                kind: DriverKind::Oracle,
-                title: "Oracle".into(),
-                url_template: "jdbc:oracle:thin:@//{host}:{port}/{database}".into(),
-                host: "localhost".into(),
-                port: Some(1521),
-            },
-            VendorTemplate {
-                kind: DriverKind::SqlServer,
-                title: "SQL Server".into(),
-                url_template: "jdbc:sqlserver://{host}:{port};databaseName={database}".into(),
-                host: "localhost".into(),
-                port: Some(1433),
-            },
-        ]
+        database_support::vendors()
     }
 
     fn drivers(&self) -> Vec<Driver> {
@@ -311,7 +260,7 @@ impl Support for DatabaseSupport {
         // drivers of the project win: a product that the project carries takes no downloaded
         // jar, so one product gives one driver to the helper.
         if let Some(data_dir) = self.data_dir.as_deref() {
-            for (kind, jar) in database_drivers::installed(data_dir) {
+            for (kind, jar) in database_support::installed(data_dir) {
                 if found.iter().any(|driver| driver.kind == kind) {
                     continue;
                 }
@@ -361,11 +310,11 @@ impl Support for DatabaseSupport {
     }
 
     fn packages(&self) -> Vec<DriverPackage> {
-        database_drivers::packages()
+        database_support::packages()
     }
 
     fn versions(&self, kind: DriverKind) -> Result<Vec<String>, String> {
-        database_drivers::versions(kind)
+        database_support::versions(kind)
     }
 
     fn download(
@@ -379,7 +328,7 @@ impl Support for DatabaseSupport {
             .data_dir
             .as_deref()
             .ok_or_else(|| "The data folder of the IDE is unknown.".to_owned())?;
-        database_drivers::download(kind, version, data_dir, progress, cancel)
+        database_support::download(kind, version, data_dir, progress, cancel)
     }
 }
 

@@ -1,0 +1,20 @@
+[package]
+name = "database-support"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+base.workspace = true
+database.workspace = true
+platform.workspace = true
+ring = "0.17"
+ureq = { version = "3", default-features = false, features = [
+    "rustls-no-provider",
+    "_ring",
+    "platform-verifier",
+] }
+zip = { version = "9", default-features = false }
+
+[dev-dependencies]
+test-support = { path = "../../../tools/test-support" }

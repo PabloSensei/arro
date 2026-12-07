@@ -511,6 +511,9 @@ pub const COVERAGE_TOOL: &str = "coverage";
 pub const PROFILER_TOOL: &str = "profiler";
 pub const HTTP_TOOL: &str = "http-response";
 pub const DATABASE_TOOL: &str = "database";
+/// The results of the console of the Database window, in a dock of their own so that the
+/// tree of the sources keeps the left dock.
+pub const DATABASE_RESULTS_TOOL: &str = "database-results";
 pub const JSHELL_TOOL: &str = "jshell";
 pub const ENDPOINTS_TOOL: &str = "endpoints";
 pub const BEANS_TOOL: &str = "beans";
@@ -688,6 +691,10 @@ pub struct Workspace {
     pub(crate) branch: Option<SharedString>,
     /// The project is known to be outside any Git repository, see [`Workspace::set_no_repository`].
     pub(crate) no_repository: bool,
+    /// The window shows the chrome of a project: the sections of the menu, the buttons of
+    /// the stripes and the title bar controls that need one. A product without a project
+    /// turns it off, see [`Workspace::set_project_chrome`].
+    pub(crate) project_chrome: bool,
     pub(crate) focus_handle: FocusHandle,
     /// The signal that editor events go through to the status bar and the tabs.
     pub(crate) chrome_signal: Entity<EditorChromeSignal>,
@@ -1030,7 +1037,7 @@ impl Workspace {
                 |name| name.to_string_lossy().into_owned(),
             )
             .into();
-        window.set_window_title(&format!("{name} - Arro"));
+        window.set_window_title(&format!("{name} - {}", info.name));
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |window, cx| {
@@ -1153,6 +1160,7 @@ impl Workspace {
             name,
             branch: None,
             no_repository: false,
+            project_chrome: true,
             focus_handle,
             chrome_signal,
             status_view,
@@ -1324,6 +1332,10 @@ impl Workspace {
     /// version once the window has been open for a while. The request never runs on the
     /// interface thread.
     fn start_update_tasks(&mut self, cx: &mut Context<Self>) {
+        // A product without updates starts none of these, not even the cleanup of old files.
+        if !self.info.offers_updates() {
+            return;
+        }
         if let Ok(folder) = updater::install_dir() {
             let cleanup = cx
                 .background_executor()
@@ -1396,6 +1408,10 @@ impl Workspace {
     }
 
     fn start_update_check(&mut self, automatic: bool, cx: &mut Context<Self>) {
+        // A product without updates of its own asks nobody: no request leaves the machine.
+        if !self.info.offers_updates() {
+            return;
+        }
         // A system without a release has nothing to fetch: a manual check only says so,
         // and no request leaves the machine.
         if let Some(notice) = updater::manual_check_notice(updater::Platform::current()) {
@@ -1917,6 +1933,23 @@ impl Workspace {
     /// Whether the project is known to be outside any Git repository.
     pub fn no_repository(&self) -> bool {
         self.no_repository
+    }
+
+    /// Shows or hides the chrome of a project: the sections of the menu, the stripe
+    /// buttons and the title bar controls that need a project. A window with a project
+    /// keeps it on; a product without one turns it off, as the rows would open panels
+    /// the product does not install.
+    pub fn set_project_chrome(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.project_chrome != enabled {
+            self.project_chrome = enabled;
+            self.refresh_platform_menus(cx);
+            cx.notify();
+        }
+    }
+
+    /// Whether the window shows the chrome of a project.
+    pub fn has_project_chrome(&self) -> bool {
+        self.project_chrome
     }
 
     /// The open editors with their paths, for panels that decorate them.

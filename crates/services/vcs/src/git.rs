@@ -63,7 +63,8 @@ impl GitRunner {
         Self::find(&std::env::var_os("PATH")?)
     }
 
-    /// Added to the environment of every call, like the askpass variables.
+    /// Added to the environment of every call, like the askpass variables. `GIT_EDITOR` is
+    /// not one of them: the runner sets it itself, see [`GitRunner::command`].
     pub fn with_env(mut self, vars: impl IntoIterator<Item = (OsString, OsString)>) -> Self {
         self.env.extend(vars);
         self
@@ -83,6 +84,11 @@ impl GitRunner {
         for (name, value) in &self.env {
             command.env(name, value);
         }
+        // No call may wait for the editor of the user: `rebase --continue` and the rest ask
+        // for one, and the variable of the environment beats `-c core.editor=true`. It goes
+        // last, so the calls that really need an editor, like the interactive rebase, replace
+        // it on the command they get back.
+        command.env("GIT_EDITOR", "true");
         command
     }
 

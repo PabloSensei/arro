@@ -18,9 +18,11 @@ mod imp;
 #[path = "secrets_unix.rs"]
 mod imp;
 
-/// The product part of every service name, which keeps the entries of the IDE apart from
-/// the entries of other programs in the one store of the system.
-pub const APPLICATION: &str = "Arro";
+/// The product part of every service name, which keeps the entries of the product apart from
+/// the entries of other programs in the one store of the system: the title of the product.
+pub fn application() -> &'static str {
+    base::app::product_title()
+}
 
 /// The name of a secret: `<application>/<group>/<id>`, as every platform stores it.
 pub fn service_name(application: &str, group: &str, id: &str) -> String {
@@ -231,8 +233,10 @@ mod tests {
 
     #[test]
     fn a_service_names_the_product_its_group_and_its_source() {
+        // The unit tests of this crate never name a product: the default is Arro.
+        assert_eq!(application(), "Arro");
         assert_eq!(
-            service_name(APPLICATION, "database", "owners"),
+            service_name(application(), "database", "owners"),
             "Arro/database/owners"
         );
         assert_eq!(service_name("Other", "group", "id"), "Other/group/id");
