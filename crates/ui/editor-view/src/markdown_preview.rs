@@ -488,14 +488,16 @@ impl EditorView {
                 preview.pictures.insert(image.url, DocPicture::Loading);
                 let asked = url.clone();
                 let folder = cache.clone();
-                let job = cx.background_executor().spawn(async move {
-                    let bytes = crate::markdown_images::fetch(&asked, folder.as_deref())?;
-                    let format = crate::markdown_images::format_of(&bytes, &asked)
-                        .ok_or_else(|| "the address is not a picture".to_owned())?;
-                    Ok::<_, String>(Arc::new(Image::from_bytes(format, bytes)))
-                });
+                // The picture waits in the download queue: the window and its
+                // background executor keep their threads while the server answers.
                 cx.spawn(async move |this, cx| {
-                    let answer = job.await;
+                    let answer = match crate::markdown_images::request(asked.clone(), folder).await
+                    {
+                        Ok(bytes) => crate::markdown_images::format_of(&bytes, &asked)
+                            .ok_or_else(|| "the address is not a picture".to_owned())
+                            .map(|format| Arc::new(Image::from_bytes(format, bytes))),
+                        Err(reason) => Err(reason),
+                    };
                     this.update(cx, |this, cx| this.picture_arrived(url, answer, cx))
                         .ok();
                 })
