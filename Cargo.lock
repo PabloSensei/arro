@@ -111,7 +111,7 @@ dependencies = [
 
 [[package]]
 name = "agent-acp"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-core",
  "agent-testkit",
@@ -125,7 +125,7 @@ dependencies = [
 
 [[package]]
 name = "agent-core"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "crossbeam-channel",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "agent-pty"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-core",
  "agent-testkit",
@@ -152,7 +152,7 @@ dependencies = [
 
 [[package]]
 name = "agent-testkit"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "serde_json",
  "terminal",
@@ -161,7 +161,7 @@ dependencies = [
 
 [[package]]
 name = "agent-try"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-core",
  "agent-pty",
@@ -690,7 +690,7 @@ dependencies = [
 
 [[package]]
 name = "base"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "arc-swap",
 ]
@@ -1032,7 +1032,7 @@ dependencies = [
 
 [[package]]
 name = "change-tracker"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-core",
  "base",
@@ -1131,7 +1131,7 @@ checksum = "1c133bc6a41be0d194c306b5506d15e6feeea7b1d6604bd3f8310dfb2ca96486"
 
 [[package]]
 name = "claude-bridge"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.3.4",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "container"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "platform",
@@ -1561,7 +1561,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dap-client"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "lang-fixture",
  "platform",
@@ -1579,7 +1579,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "database"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "platform",
@@ -1591,7 +1591,7 @@ dependencies = [
 
 [[package]]
 name = "database-support"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "database",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "display-map"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "proptest",
  "text-core",
@@ -1741,7 +1741,7 @@ dependencies = [
 
 [[package]]
 name = "dockerfile-syntax"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "syntax",
  "tree-sitter",
@@ -1789,7 +1789,7 @@ checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
 name = "editor-view"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "display-map",
@@ -2045,7 +2045,7 @@ dependencies = [
 
 [[package]]
 name = "file-syntax"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "syntax",
  "text-core",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "fs-watch"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "ignore",
  "notify 9.0.0-rc.7",
@@ -3449,7 +3449,7 @@ dependencies = [
 
 [[package]]
 name = "http-client"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "serde",
  "serde_json",
@@ -3692,7 +3692,7 @@ checksum = "913a7d294ad056474749152107309fdee3ec17d2482d1ab70fdc61a81c64b9a3"
 
 [[package]]
 name = "ide"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "backtrace",
  "base",
@@ -3715,14 +3715,14 @@ dependencies = [
 
 [[package]]
 name = "ide-askpass"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "vcs",
 ]
 
 [[package]]
 name = "ide-ctrl"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "platform",
  "proc-sup",
@@ -3730,7 +3730,7 @@ dependencies = [
 
 [[package]]
 name = "ide-mcp"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-testkit",
  "mcp-discovery",
@@ -3981,7 +3981,7 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "java-exec"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "java-project",
@@ -4002,7 +4002,7 @@ dependencies = [
 
 [[package]]
 name = "java-lang"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "dap-client",
@@ -4044,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "java-project"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "database",
@@ -4065,7 +4065,7 @@ dependencies = [
 
 [[package]]
 name = "java-syntax"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "lang-api",
  "regex",
@@ -4077,7 +4077,7 @@ dependencies = [
 
 [[package]]
 name = "jdtls-adapter"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "lsp-client",
@@ -4171,7 +4171,7 @@ dependencies = [
 
 [[package]]
 name = "keymap"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "serde_json",
  "test-support",
@@ -4216,7 +4216,7 @@ dependencies = [
 
 [[package]]
 name = "kube"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "proc-sup",
@@ -4251,7 +4251,7 @@ dependencies = [
 
 [[package]]
 name = "lang-api"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "futures-channel",
@@ -4264,7 +4264,7 @@ dependencies = [
 
 [[package]]
 name = "lang-fixture"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "serde_json",
 ]
@@ -4371,7 +4371,7 @@ checksum = "4744e383959f0db86ede514b809b1c53251889093803c05267acc7d4e7030d70"
 
 [[package]]
 name = "local-history"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "flate2",
  "test-support",
@@ -4414,7 +4414,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lsp-client"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "lsp-types",
  "platform",
@@ -4584,7 +4584,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-discovery"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "platform",
@@ -4595,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-server"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "axum",
  "futures-core",
@@ -5486,7 +5486,7 @@ dependencies = [
 
 [[package]]
 name = "panels"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "agent-acp",
  "agent-core",
@@ -5813,7 +5813,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "libc",
@@ -5852,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "plugin-host"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "keymap",
@@ -6013,7 +6013,7 @@ dependencies = [
 
 [[package]]
 name = "proc-sup"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "platform",
@@ -6041,7 +6041,7 @@ dependencies = [
 
 [[package]]
 name = "project-model"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "lang-api",
@@ -6552,7 +6552,7 @@ checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
 name = "repl"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "platform",
  "proc-sup",
@@ -6685,7 +6685,7 @@ dependencies = [
 
 [[package]]
 name = "runner"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "lang-api",
@@ -7068,7 +7068,7 @@ checksum = "1c107b6f4780854c8b126e228ea8869f4d7b71260f962fefb57b996b8959ba6b"
 
 [[package]]
 name = "search"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "futures-executor",
@@ -7115,7 +7115,7 @@ checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
 
 [[package]]
 name = "semantic-router"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "futures-util",
@@ -7207,9 +7207,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "foldhash 0.2.0",
  "indexmap",
@@ -7306,7 +7306,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sidecar"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "lsp-client",
  "platform",
@@ -7470,7 +7470,7 @@ dependencies = [
 
 [[package]]
 name = "spelling"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "platform",
  "test-support",
@@ -7542,7 +7542,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "rusqlite",
  "serde",
@@ -7705,7 +7705,7 @@ dependencies = [
 
 [[package]]
 name = "syntax"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "lang-api",
  "streaming-iterator",
@@ -7806,7 +7806,7 @@ dependencies = [
 
 [[package]]
 name = "templates"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "serde",
  "serde_json",
@@ -7837,7 +7837,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "alacritty_terminal",
  "base",
@@ -7851,11 +7851,11 @@ dependencies = [
 
 [[package]]
 name = "test-support"
-version = "0.1.36"
+version = "0.1.37"
 
 [[package]]
 name = "text-core"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -7869,7 +7869,7 @@ dependencies = [
 
 [[package]]
 name = "theme"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "roxmltree 0.21.2",
  "serde",
@@ -8180,7 +8180,7 @@ checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "tool-gateway"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "dap-client",
@@ -8652,7 +8652,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "gpui-kit",
  "gpui-pre-linux",
@@ -8749,7 +8749,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "updater"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "flate2",
  "platform",
@@ -8916,7 +8916,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "vcs"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "imara-diff",
@@ -9453,7 +9453,7 @@ checksum = "712e227841d057c1ee1cd2fb22fa7e5a5461ae8e48fa2ca79ec42cfc1931183f"
 
 [[package]]
 name = "window-language"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "dap-client",
@@ -10110,7 +10110,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workspace"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "futures-channel",
  "keymap",
@@ -10129,7 +10129,7 @@ dependencies = [
 
 [[package]]
 name = "workspace-core"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "base",
  "encoding_rs",
@@ -10257,7 +10257,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.36"
+version = "0.1.37"
 dependencies = [
  "keymap",
  "pdb-addr2line",

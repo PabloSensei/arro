@@ -361,6 +361,23 @@ fn find_toolchain() -> thread::JoinHandle<Result<Toolchain, Missing>> {
         .expect("the java-setup thread starts")
 }
 
+/// The `os` the Adoptium download page takes for this machine.
+fn jdk_download_os() -> &'static str {
+    if cfg!(target_os = "windows") {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "mac"
+    } else {
+        "linux"
+    }
+}
+
+/// The download page of JDK 25 for one system: Adoptium names the systems `windows`,
+/// `linux` and `mac`, and a link of another system offers a build the machine cannot run.
+fn jdk_download_url_for(os: &str) -> String {
+    format!("https://adoptium.net/temurin/releases/?version=25&os={os}&arch=x64&package=jdk")
+}
+
 /// What the application starts for the window: the session while it lives, the server the
 /// window talks to, the hint of a missing tool, and the starter Safe Mode keeps for the
 /// moment the user trusts the project.
@@ -415,8 +432,7 @@ fn language_server(
                 download: (missing == Missing::Jdk).then(|| {
                     (
                         "Download JDK 25".into(),
-                        "https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk"
-                            .to_owned(),
+                        jdk_download_url_for(jdk_download_os()),
                     )
                 }),
                 check: Some(Box::new(JavaSetupCheck {
@@ -1092,5 +1108,37 @@ mod tests {
             .collect();
         assert!(keywords.contains(&"class"), "{keywords:?}");
         assert!(keywords.contains(&"int"), "{keywords:?}");
+    }
+
+    #[test]
+    fn the_jdk_download_link_takes_the_system() {
+        for (os, expected) in [
+            (
+                "windows",
+                "https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk",
+            ),
+            (
+                "linux",
+                "https://adoptium.net/temurin/releases/?version=25&os=linux&arch=x64&package=jdk",
+            ),
+            (
+                "mac",
+                "https://adoptium.net/temurin/releases/?version=25&os=mac&arch=x64&package=jdk",
+            ),
+        ] {
+            assert_eq!(jdk_download_url_for(os), expected, "{os}");
+        }
+    }
+
+    #[test]
+    fn the_download_link_of_this_machine_names_its_system() {
+        let expected = if cfg!(target_os = "windows") {
+            "windows"
+        } else if cfg!(target_os = "macos") {
+            "mac"
+        } else {
+            "linux"
+        };
+        assert_eq!(jdk_download_os(), expected);
     }
 }

@@ -1,10 +1,12 @@
 // Adds the IDE test listener to every Test task and tells it where the IDE listens.
-//   gradlew --init-script ide-test.init.gradle --no-configuration-cache --no-scan \
+//   gradlew --init-script ide-test.init.gradle [--no-scan] [--no-configuration-cache] \
 //       -Pide.test.listener=JAR -Pide.test.port=PORT -Pide.test.token=TOKEN :test --tests X
 //
 // The port and token go as system properties of the test JVM. The environment of the run
 // reached the test JVM under a running server too (S8, Gradle 9.5), but a property does not
 // depend on how the server passes it on.
+
+import org.gradle.util.GradleVersion
 
 def properties = gradle.startParameter.projectProperties
 def listener = properties['ide.test.listener']
@@ -12,41 +14,65 @@ def port = properties['ide.test.port']
 def token = properties['ide.test.token']
 def debugAgent = properties['ide.debug.agent']
 def coverageAgent = properties['ide.coverage.agent']
+def profileFlag = properties['ide.profile.flag']
+
+// `configureEach` came with Gradle 4.9; `all` is the eager form of the same wish. The IDE
+// runs the tests of projects that pin an old wrapper, Gradle 3.3 among them.
+def lazyTasks = GradleVersion.current() >= GradleVersion.version('4.9')
+
+def configureTest = { test ->
+    if (port != null) {
+        test.systemProperty 'ide.test.port', port
+        test.systemProperty 'ide.test.token', token
+    }
+    if (debugAgent != null) {
+        test.jvmArgs debugAgent
+        // Gradle keeps the output of a test JVM to itself until the test ends.
+        // The agent names its port before the tests start and the debugger waits
+        // for that line, so the output must flow at once.
+        test.testLogging.showStandardStreams = true
+    }
+    if (coverageAgent != null) {
+        test.jvmArgs coverageAgent
+    }
+    // The IDE asked for a run: an up-to-date or cached result sends no events.
+    test.outputs.upToDateWhen { false }
+    // `cacheIf` came with Gradle 3.4, which also renamed `testRuntime`.
+    if (test.outputs.respondsTo('cacheIf')) {
+        test.outputs.cacheIf { false }
+    }
+}
 
 if (listener != null) {
     allprojects {
         // A dependency and not a classpath of its own: setting the classpath here would fix it
         // before the test suite plugin fills it in.
         plugins.withId('java') {
-            dependencies { testRuntimeOnly files(listener) }
+            // `testRuntimeOnly` came with Gradle 3.4; `testRuntime` is its name before that.
+            def testConfig = configurations.findByName('testRuntimeOnly') != null ? 'testRuntimeOnly' : 'testRuntime'
+            if (configurations.findByName(testConfig) != null) {
+                dependencies.add(testConfig, files(listener))
+            }
         }
-        tasks.withType(Test).configureEach { test ->
-            if (port != null) {
-                test.systemProperty 'ide.test.port', port
-                test.systemProperty 'ide.test.token', token
-            }
-            if (debugAgent != null) {
-                test.jvmArgs debugAgent
-                // Gradle keeps the output of a test JVM to itself until the test ends.
-                // The agent names its port before the tests start and the debugger waits
-                // for that line, so the output must flow at once.
-                test.testLogging.showStandardStreams = true
-            }
-            if (coverageAgent != null) {
-                test.jvmArgs coverageAgent
-            }
-            // The IDE asked for a run: an up-to-date or cached result sends no events.
-            test.outputs.upToDateWhen { false }
-            test.outputs.cacheIf { false }
+        def tests = tasks.withType(Test)
+        if (lazyTasks) {
+            tests.configureEach(configureTest)
+        } else {
+            tests.all(configureTest)
         }
     }
 }
 
 // A profile run of the tests: the recording flag reaches every test JVM, as the agent of
 // a debug or coverage run does.
-def profileFlag = properties['ide.profile.flag']
 if (profileFlag != null) {
+    def addProfileFlag = { test -> test.jvmArgs profileFlag }
     allprojects {
-        tasks.withType(Test).configureEach { test -> test.jvmArgs profileFlag }
+        def tests = tasks.withType(Test)
+        if (lazyTasks) {
+            tests.configureEach(addProfileFlag)
+        } else {
+            tests.all(addProfileFlag)
+        }
     }
 }

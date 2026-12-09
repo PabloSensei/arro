@@ -124,6 +124,110 @@ const GRADLE_IDLE_TIMEOUT_PROPERTY: &str = "org.gradle.daemon.idletimeout";
 /// A test asks for a shorter timeout through the environment of the server.
 const GRADLE_IDLE_TIMEOUT_ENV: &str = "IDE_GRADLE_IDLE_TIMEOUT_MS";
 
+/// `--no-scan` came with Gradle 4.3. An import of an older build fails on the unknown
+/// option (`UnsupportedBuildArgumentException`), so the flag is named only from there.
+const NO_SCAN_SINCE: (u32, u32) = (4, 3);
+const GRADLE_WRAPPER_PROPERTIES: &str = "gradle/wrapper/gradle-wrapper.properties";
+
+/// The files that make a folder a Gradle build on its own.
+const GRADLE_BUILD_FILES: &[&str] = &[
+    "build.gradle",
+    "build.gradle.kts",
+    "settings.gradle",
+    "settings.gradle.kts",
+];
+
+/// How far below the project root the search for a nested build goes. A build one keeps
+/// next to the main one is rare, and a deeper walk would cost a large repository on every
+/// settings question.
+const NESTED_BUILD_DEPTH: usize = 6;
+
+/// Folders a project walk never enters: version control, the state the IDE and Gradle
+/// keep, and the output of builds and package managers, where a build file or a wrapper
+/// belongs to something that is not the project.
+const SKIPPED_FOLDERS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    ".gradle",
+    ".arro",
+    ".idea",
+    "target",
+    "build",
+    "node_modules",
+    "out",
+];
+
+/// The Gradle version of the project: from the wrapper the project pins, in the root or
+/// in a nested build, or from the folder of the installation the settings choose. `None`
+/// when neither names one.
+fn gradle_version(config: &JdtlsConfig) -> Option<(u32, u32)> {
+    match &config.gradle_home {
+        Some(home) => version_in_name(home.file_name()?.to_str()?),
+        None => project_gradle_version(&config.project_root),
+    }
+}
+
+/// The smallest Gradle version a wrapper of the project pins, in the root or in a folder
+/// below it. A Maven repository may keep a Gradle build nested (`mobile/android/...`),
+/// which the server imports as well; the smallest version is the one whose limits the
+/// import has to respect.
+pub fn project_gradle_version(root: &Path) -> Option<(u32, u32)> {
+    let mut smallest: Option<(u32, u32)> = None;
+    walk_builds(root, NESTED_BUILD_DEPTH, &mut |folder| {
+        if let Some(version) = wrapper_version_in(folder) {
+            smallest = Some(smallest.map_or(version, |current| current.min(version)));
+        }
+        false
+    });
+    smallest
+}
+
+/// The version the wrapper of one folder pins, from its `distributionUrl`.
+fn wrapper_version_in(folder: &Path) -> Option<(u32, u32)> {
+    let text = fs::read_to_string(folder.join(GRADLE_WRAPPER_PROPERTIES)).ok()?;
+    let url = text
+        .lines()
+        .find_map(|line| line.strip_prefix("distributionUrl="))?;
+    version_in_name(url.rsplit('/').next()?)
+}
+
+/// Calls `visit` on `folder` and its subfolders down to `depth` levels, nearest first,
+/// leaving out the folders of [`SKIPPED_FOLDERS`]. `visit` returns true to stop the walk.
+fn walk_builds(folder: &Path, depth: usize, visit: &mut impl FnMut(&Path) -> bool) {
+    if depth == 0 || visit(folder) {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    let mut folders: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && !is_skipped_folder(path))
+        .collect();
+    // A fixed order keeps the walk of one project the same on every start.
+    folders.sort();
+    for folder in folders {
+        walk_builds(&folder, depth - 1, visit);
+    }
+}
+
+fn is_skipped_folder(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| SKIPPED_FOLDERS.contains(&name))
+}
+
+/// The version a distribution name carries: `gradle-8.5-bin.zip` gives `(8, 5)`.
+fn version_in_name(name: &str) -> Option<(u32, u32)> {
+    let version = name.strip_prefix("gradle-").unwrap_or(name);
+    let mut parts = version.split(['.', '-']);
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().and_then(|part| part.parse().ok()).unwrap_or(0);
+    Some((major, minor))
+}
+
 /// The daemon registry of the imports of the IDE, under its state folder. A registry of
 /// the machine may still name the JDK of a daemon whose folder was removed, and Gradle
 /// then fails to connect before it starts a daemon on the JVM the user chose. The server
@@ -811,8 +915,13 @@ fn settings(
             entry
         })
         .collect();
-    let mut arguments = vec!["--no-scan".to_owned()];
-    if is_gradle_project(config) && !gradle_idle_timeout_set(config) {
+    let mut arguments = Vec::new();
+    // dgs-framework and others ask for a build scan otherwise. A build that pins Gradle
+    // older than 4.3 fails on this flag, so it is passed only from that version.
+    if gradle_version(config).is_none_or(|version| version >= NO_SCAN_SINCE) {
+        arguments.push("--no-scan".to_owned());
+    }
+    if is_gradle_project(&config.project_root) && !gradle_idle_timeout_set(config) {
         arguments.push(format!(
             "-D{GRADLE_IDLE_TIMEOUT_PROPERTY}={}",
             gradle_idle_timeout_ms(config)
@@ -820,7 +929,6 @@ fn settings(
     }
     let mut gradle = json!({
         "enabled": true,
-        // dgs-framework and others ask for a build scan otherwise.
         "arguments": arguments.join(" "),
         "offline": {"enabled": config.offline},
         "wrapper": {"enabled": config.gradle_home.is_none()},
@@ -935,15 +1043,22 @@ fn formatter_url(formatter: &Path) -> String {
     )
 }
 
-fn is_gradle_project(config: &JdtlsConfig) -> bool {
-    [
-        "build.gradle",
-        "build.gradle.kts",
-        "settings.gradle",
-        "settings.gradle.kts",
-    ]
-    .iter()
-    .any(|name| config.project_root.join(name).is_file())
+/// Whether the project holds a Gradle build, in the root or in a folder below it: the
+/// server imports every nested build it finds, so the import arguments apply to it too.
+pub fn is_gradle_project(root: &Path) -> bool {
+    let mut found = false;
+    walk_builds(root, NESTED_BUILD_DEPTH, &mut |folder| {
+        found = has_gradle_build(folder);
+        found
+    });
+    found
+}
+
+fn has_gradle_build(folder: &Path) -> bool {
+    GRADLE_BUILD_FILES
+        .iter()
+        .any(|name| folder.join(name).is_file())
+        || folder.join(GRADLE_WRAPPER_PROPERTIES).is_file()
 }
 
 /// The project and the Gradle user home may already choose the daemon idle timeout.
@@ -1500,6 +1615,141 @@ mod tests {
             arguments().contains("-Dorg.gradle.daemon.idletimeout=600000"),
             "{}",
             arguments()
+        );
+    }
+
+    fn gradle_project(name: &str, distribution: Option<&str>) -> PathBuf {
+        let project = test_support::scratch(name);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("build.gradle"), "plugins { id 'java' }\n").unwrap();
+        if let Some(distribution) = distribution {
+            let directory = project.join("gradle/wrapper");
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(
+                directory.join("gradle-wrapper.properties"),
+                format!(
+                    "distributionUrl=https\\://services.gradle.org/distributions/{distribution}\n"
+                ),
+            )
+            .unwrap();
+        }
+        project
+    }
+
+    fn gradle_arguments(jdtls: &Jdtls) -> String {
+        jdtls.settings()["java"]["import"]["gradle"]["arguments"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    /// Gradle 3.3 fails on `--no-scan`, which came with 4.3: the import of a project that
+    /// pins it must not name the flag, while the daemon timeout still goes along.
+    #[test]
+    fn an_old_wrapper_does_not_get_the_flag_it_does_not_know() {
+        let project = gradle_project("jdtls-adapter-gradle-33", Some("gradle-3.3-all.zip"));
+        let (jdtls, _root) = jdtls_on(project);
+        let arguments = gradle_arguments(&jdtls);
+
+        assert!(!arguments.contains("--no-scan"), "{arguments}");
+        assert!(
+            arguments.contains("-Dorg.gradle.daemon.idletimeout=600000"),
+            "{arguments}"
+        );
+    }
+
+    #[test]
+    fn a_wrapper_that_knows_no_scan_gets_it() {
+        let project = gradle_project("jdtls-adapter-gradle-85", Some("gradle-8.5-bin.zip"));
+        let (jdtls, _root) = jdtls_on(project);
+
+        assert!(gradle_arguments(&jdtls).contains("--no-scan"));
+    }
+
+    #[test]
+    fn a_project_without_a_wrapper_keeps_no_scan() {
+        let project = gradle_project("jdtls-adapter-gradle-none", None);
+        let (jdtls, _root) = jdtls_on(project);
+
+        assert!(gradle_arguments(&jdtls).contains("--no-scan"));
+    }
+
+    /// A chosen installation names its version in the folder; an old one gets no flag.
+    #[test]
+    fn an_old_gradle_home_does_not_get_the_flag_it_does_not_know() {
+        let project = gradle_project("jdtls-adapter-gradle-home", None);
+        let (mut jdtls, _root) = jdtls_on(project);
+        jdtls.config.gradle_home = Some(PathBuf::from("tools").join("gradle-3.3"));
+
+        let arguments = gradle_arguments(&jdtls);
+
+        assert!(!arguments.contains("--no-scan"), "{arguments}");
+        assert_eq!(
+            jdtls.settings()["java"]["import"]["gradle"]["wrapper"]["enabled"],
+            json!(false)
+        );
+    }
+
+    /// A wrapper a nested build pins, written the way the wrapper task writes it.
+    fn wrapper_at(folder: &Path, distribution: &str) {
+        let directory = folder.join("gradle/wrapper");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("gradle-wrapper.properties"),
+            format!("distributionUrl=https\\://services.gradle.org/distributions/{distribution}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A Maven repository may keep a Gradle build in a nested folder, and the server
+    /// imports it: an old nested wrapper must not get `--no-scan` either.
+    #[test]
+    fn a_nested_old_wrapper_does_not_get_the_flag_it_does_not_know() {
+        let project = test_support::scratch("jdtls-adapter-nested-33");
+        fs::write(project.join("pom.xml"), "<project/>").unwrap();
+        wrapper_at(&project.join("mobile/android/app"), "gradle-3.3-all.zip");
+        let (jdtls, _root) = jdtls_on(project);
+
+        let arguments = gradle_arguments(&jdtls);
+        assert!(!arguments.contains("--no-scan"), "{arguments}");
+        assert!(
+            arguments.contains("-Dorg.gradle.daemon.idletimeout=600000"),
+            "{arguments}"
+        );
+    }
+
+    #[test]
+    fn the_smallest_of_the_wrappers_of_the_project_wins() {
+        let project = test_support::scratch("jdtls-adapter-nested-two");
+        fs::write(project.join("pom.xml"), "<project/>").unwrap();
+        wrapper_at(&project.join("mobile/android/app"), "gradle-8.5-bin.zip");
+        wrapper_at(
+            &project.join("mobile/android/REDCapDroid"),
+            "gradle-3.3-all.zip",
+        );
+        let (jdtls, _root) = jdtls_on(project);
+
+        assert_eq!(gradle_version(&jdtls.config), Some((3, 3)));
+        let arguments = gradle_arguments(&jdtls);
+        assert!(!arguments.contains("--no-scan"), "{arguments}");
+    }
+
+    /// The output of a build and the packages of a project are not the project itself.
+    #[test]
+    fn a_wrapper_of_the_output_or_the_dependencies_does_not_count() {
+        let project = test_support::scratch("jdtls-adapter-nested-skipped");
+        wrapper_at(&project.join("target"), "gradle-3.3-all.zip");
+        wrapper_at(
+            &project.join("node_modules/some/nested"),
+            "gradle-3.3-all.zip",
+        );
+        let (jdtls, _root) = jdtls_on(project);
+
+        let arguments = gradle_arguments(&jdtls);
+        assert!(arguments.contains("--no-scan"), "{arguments}");
+        assert!(
+            !arguments.contains("org.gradle.daemon.idletimeout"),
+            "nothing here is a Gradle build: {arguments}"
         );
     }
 

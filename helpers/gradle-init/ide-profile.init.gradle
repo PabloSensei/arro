@@ -3,11 +3,23 @@
 //
 // Only the task the IDE asked for runs, so every JavaExec and Test task may carry it.
 
+import org.gradle.util.GradleVersion
+
 def flag = gradle.startParameter.projectProperties['ide.profile.flag']
+// `configureEach` came with Gradle 4.9; `all` is the eager form of the same wish.
+def lazyTasks = GradleVersion.current() >= GradleVersion.version('4.9')
 
 if (flag != null) {
     allprojects {
-        tasks.withType(org.gradle.api.tasks.JavaExec).configureEach { task -> task.jvmArgs flag }
-        tasks.withType(Test).configureEach { task -> task.jvmArgs flag }
+        def addFlag = { task -> task.jvmArgs flag }
+        def javaExec = tasks.withType(org.gradle.api.tasks.JavaExec)
+        def tests = tasks.withType(Test)
+        if (lazyTasks) {
+            javaExec.configureEach(addFlag)
+            tests.configureEach(addFlag)
+        } else {
+            javaExec.all(addFlag)
+            tests.all(addFlag)
+        }
     }
 }

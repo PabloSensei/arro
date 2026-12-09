@@ -76,32 +76,19 @@ fn config_for(
     let environment = java_project::resolve_environment(root);
     let runtimes = runtimes_for(&environment, &toolchain.java_home);
     // Gradle runs on the project SDK only when the user chose one: Gradle 9 itself
-    // needs 17 or newer, and an old project may ask for 8.
-    let gradle_java_home = build_tools
-        .second
-        .runtime_home_path()
-        .map(PathBuf::from)
-        .or_else(|| {
-            (environment.reason == project_model::RuntimeReason::User)
-                .then(|| environment.selected.as_ref().map(|jdk| jdk.home.clone()))
-                .flatten()
-        });
+    // needs 17 or newer, and an old project may ask for 8. Without a choice of the user,
+    // a Gradle the server's JDK cannot run gets an installed JDK that it can.
+    let gradle_java_home =
+        choose_gradle_java_home(root, &toolchain.java_home, &environment, build_tools);
     let maven_settings = build_tools
         .first
         .settings_path()
         .map(PathBuf::from)
         .or_else(|| var(MAVEN_SETTINGS));
     // The offline flag of the page of the tool that imports this project. Maven wins
-    // when a project carries both builds, as `detect_build_system` does.
-    let gradle_project = [
-        "build.gradle",
-        "build.gradle.kts",
-        "settings.gradle",
-        "settings.gradle.kts",
-    ]
-    .iter()
-    .any(|name| root.join(name).is_file());
-    let offline = if gradle_project {
+    // when a project carries both builds, as `detect_build_system` does. The Gradle may
+    // be the build of a nested folder of a Maven repository.
+    let offline = if jdtls_adapter::is_gradle_project(root) {
         build_tools.second.offline
     } else {
         build_tools.first.offline
@@ -128,6 +115,38 @@ fn config_for(
         environment: HashMap::new(),
         max_heap_mb: None,
     }
+}
+
+/// The JDK that starts Gradle. The choice of the user wins: the JVM named on the page of
+/// the tool, then the project SDK the user picked. Without one, a Gradle the server's own
+/// JDK cannot run gets the newest installed JDK it can: a Maven repository may keep an
+/// old Gradle build nested (`mobile/android/...`), and Buildship would start it on the
+/// JVM of the server.
+fn choose_gradle_java_home(
+    root: &Path,
+    server_home: &Path,
+    environment: &java_project::ResolvedEnvironment,
+    build_tools: &project_model::BuildTools,
+) -> Option<PathBuf> {
+    if let Some(home) = build_tools.second.runtime_home_path() {
+        return Some(PathBuf::from(home));
+    }
+    if environment.reason == project_model::RuntimeReason::User
+        && let Some(selected) = &environment.selected
+    {
+        return Some(selected.home.clone());
+    }
+    let version = jdtls_adapter::project_gradle_version(root)?;
+    let server = Jdk::at(server_home)?;
+    if java_project::gradle_supports(version, server.feature) {
+        return None;
+    }
+    let mut jdks: Vec<Jdk> = environment.selected.iter().cloned().collect();
+    jdks.extend(environment.jdks());
+    jdks.into_iter()
+        .filter(|jdk| java_project::gradle_supports(version, jdk.feature))
+        .max_by_key(|jdk| jdk.feature)
+        .map(|jdk| jdk.home)
 }
 
 /// One folder per project under the IDE state, so two projects never share an index.
@@ -681,6 +700,94 @@ mod tests {
         let runtime = runtime_of(&home).unwrap();
         assert_eq!(runtime.name, "JavaSE-25");
         assert!(runtime.default);
+    }
+
+    /// A folder that reads as a JDK: the two programs every JDK has and its release file.
+    fn jdk_home(root: &Path, name: &str, version: &str) -> PathBuf {
+        let home = root.join(name);
+        fs::create_dir_all(home.join("bin")).unwrap();
+        fs::write(
+            home.join("bin").join(base::program::executable("javac")),
+            "",
+        )
+        .unwrap();
+        fs::write(home.join("bin").join(base::program::executable("java")), "").unwrap();
+        fs::write(
+            home.join("release"),
+            format!("JAVA_VERSION=\"{version}\"\n"),
+        )
+        .unwrap();
+        home
+    }
+
+    /// A Maven repository that keeps an old Gradle build in a nested folder.
+    fn nested_gradle(root: &Path, distribution: &str) {
+        fs::write(root.join("pom.xml"), "<project/>").unwrap();
+        let wrapper = root.join("mobile/android/app/gradle/wrapper");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::write(
+            wrapper.join("gradle-wrapper.properties"),
+            format!("distributionUrl=https\\://services.gradle.org/distributions/{distribution}\n"),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn an_old_gradle_of_a_nested_build_gets_the_newest_jdk_it_runs_on() {
+        let root = test_support::scratch("lang-gradle-old");
+        nested_gradle(&root, "gradle-3.3-all.zip");
+        let server = jdk_home(&root, "server", "25.0.1");
+        let eight = Jdk::at(&jdk_home(&root, "eight", "1.8.0_492")).unwrap();
+        let twenty_five = Jdk::at(&jdk_home(&root, "twenty-five", "25.0.1")).unwrap();
+        let environment = java_project::ResolvedEnvironment {
+            runtimes: vec![(eight.clone(), false), (twenty_five, false)],
+            ..Default::default()
+        };
+
+        let chosen = choose_gradle_java_home(
+            &root,
+            &server,
+            &environment,
+            &project_model::BuildTools::default(),
+        );
+
+        assert_eq!(chosen, Some(eight.home));
+    }
+
+    #[test]
+    fn without_a_compatible_jdk_gradle_keeps_the_server_jdk() {
+        let root = test_support::scratch("lang-gradle-no-jdk");
+        nested_gradle(&root, "gradle-3.3-all.zip");
+        let server = jdk_home(&root, "server", "25.0.1");
+        let twenty_five = Jdk::at(&jdk_home(&root, "twenty-five", "25.0.1")).unwrap();
+        let environment = java_project::ResolvedEnvironment {
+            runtimes: vec![(twenty_five, false)],
+            ..Default::default()
+        };
+
+        let chosen = choose_gradle_java_home(
+            &root,
+            &server,
+            &environment,
+            &project_model::BuildTools::default(),
+        );
+
+        assert_eq!(chosen, None);
+    }
+
+    #[test]
+    fn the_jdk_the_user_named_starts_gradle_even_when_it_cannot() {
+        let root = test_support::scratch("lang-gradle-user-jdk");
+        nested_gradle(&root, "gradle-3.3-all.zip");
+        let server = jdk_home(&root, "server", "25.0.1");
+        let user = root.join("user-jdk");
+        let environment = java_project::ResolvedEnvironment::default();
+        let mut build_tools = project_model::BuildTools::default();
+        build_tools.second.runtime_home = user.to_string_lossy().into_owned();
+
+        let chosen = choose_gradle_java_home(&root, &server, &environment, &build_tools);
+
+        assert_eq!(chosen, Some(user));
     }
 
     #[cfg(windows)]

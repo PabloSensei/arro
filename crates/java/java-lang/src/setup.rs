@@ -47,25 +47,53 @@ impl Missing {
     /// What to install and where, for the balloon that a click on the status line
     /// opens. The last sentence points at the README of the distribution.
     pub fn details(self) -> String {
-        let readme = "See README.txt next to arro.exe or https://github.com/PabloSensei/arro.";
+        self.details_for(Family::current())
+    }
+
+    /// The same text for one family of systems: the launcher is `arro.exe` on Windows and
+    /// `arro` elsewhere, and each system installs a JDK under folders of its own, so a
+    /// path of another system would only mislead.
+    fn details_for(self, family: Family) -> String {
+        let (exe, jdtls_tools, debug_tools, jdk_places) = match family {
+            Family::Windows => (
+                "arro.exe",
+                r"tools\jdtls-<version>\",
+                r"tools\vscode-java-debug-<version>\extension\server\",
+                "C:\\Program Files\\Amazon Corretto, C:\\Program Files\\Java, \
+                 C:\\Program Files\\Eclipse Adoptium or %LOCALAPPDATA%\\Programs",
+            ),
+            Family::MacOs => (
+                "arro",
+                "tools/jdtls-<version>/",
+                "tools/vscode-java-debug-<version>/extension/server/",
+                "/Library/Java/JavaVirtualMachines, ~/Library/Java/JavaVirtualMachines, \
+                 ~/.sdkman/candidates/java, ~/.jdks or /opt/homebrew/opt",
+            ),
+            Family::Unix => (
+                "arro",
+                "tools/jdtls-<version>/",
+                "tools/vscode-java-debug-<version>/extension/server/",
+                "/usr/lib/jvm, ~/.sdkman/candidates/java, ~/.jdks or ~/.jenv/versions",
+            ),
+        };
+        let readme =
+            format!("See README.txt next to {exe} or https://github.com/PabloSensei/arro.");
         match self {
             Missing::Jdtls => format!(
                 "jdtls is the Eclipse JDT Language Server, which gives Arro its Java semantics.\n\
-                 Put the unpacked release in tools\\jdtls-<version>\\ next to arro.exe, or set \
+                 Put the unpacked release in {jdtls_tools} next to {exe}, or set \
                  {JDTLS_HOME} to its folder.\n{readme}"
             ),
             Missing::Jdk => format!(
                 "jdtls needs JDK {min} or newer. The project builds on its own JDK, so this one \
                  only has to start the server.\nSet {JAVA_HOME} to a JDK {min} or newer, or \
-                 install one under C:\\Program Files\\Amazon Corretto, C:\\Program Files\\Java, \
-                 C:\\Program Files\\Eclipse Adoptium or %LOCALAPPDATA%\\Programs; JAVA_HOME is \
-                 read last.\n{readme}",
+                 install one under {jdk_places}; JAVA_HOME is read last.\n{readme}",
                 min = MIN_JAVA_VERSION
             ),
             Missing::Debug => format!(
                 "java-debug is the debugger of Java projects: \
                  com.microsoft.java.debug.plugin-*.jar from vscode-java-debug.\nPut it in \
-                 tools\\vscode-java-debug-<version>\\extension\\server\\ next to arro.exe, or set \
+                 {debug_tools} next to {exe}, or set \
                  {DEBUG_PLUGIN} to the jar.\n{readme}"
             ),
         }
@@ -493,16 +521,16 @@ mod tests {
 
     #[test]
     fn the_explanation_says_where_the_tool_goes_and_which_variable_sets_it() {
-        let jdtls = Missing::Jdtls.details();
+        let jdtls = Missing::Jdtls.details_for(Family::Windows);
         assert!(jdtls.contains(r"tools\jdtls-<version>\"), "{jdtls}");
         assert!(jdtls.contains("IDE_JDTLS_HOME"), "{jdtls}");
 
-        let jdk = Missing::Jdk.details();
+        let jdk = Missing::Jdk.details_for(Family::Windows);
         assert!(jdk.contains("IDE_JAVA_HOME"), "{jdk}");
         assert!(jdk.contains("Program Files\\Java"), "{jdk}");
         assert!(jdk.contains("JAVA_HOME"), "{jdk}");
 
-        let debug = Missing::Debug.details();
+        let debug = Missing::Debug.details_for(Family::Windows);
         assert!(debug.contains("IDE_JAVA_DEBUG_PLUGIN"), "{debug}");
         assert!(
             debug.contains(r"tools\vscode-java-debug-<version>\extension\server\"),
@@ -516,6 +544,42 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn the_explanation_follows_the_system() {
+        for missing in [Missing::Jdtls, Missing::Jdk, Missing::Debug] {
+            let windows = missing.details_for(Family::Windows);
+            assert!(windows.contains("arro.exe"), "{windows}");
+
+            for family in [Family::Unix, Family::MacOs] {
+                let text = missing.details_for(family);
+                assert!(!text.contains("arro.exe"), "{family:?}: {text}");
+                assert!(!text.contains('\\'), "{family:?}: {text}");
+                assert!(!text.contains("Program Files"), "{family:?}: {text}");
+            }
+        }
+
+        let jdtls = Missing::Jdtls.details_for(Family::Unix);
+        assert!(
+            jdtls.contains("tools/jdtls-<version>/ next to arro,"),
+            "{jdtls}"
+        );
+
+        let jdk = Missing::Jdk.details_for(Family::Unix);
+        assert!(jdk.contains("/usr/lib/jvm"), "{jdk}");
+        assert!(jdk.contains("~/.jenv/versions"), "{jdk}");
+
+        let debug = Missing::Debug.details_for(Family::Unix);
+        assert!(
+            debug.contains("tools/vscode-java-debug-<version>/extension/server/"),
+            "{debug}"
+        );
+
+        let mac = Missing::Jdk.details_for(Family::MacOs);
+        assert!(mac.contains("/Library/Java/JavaVirtualMachines"), "{mac}");
+        assert!(!mac.contains("/usr/lib/jvm"), "{mac}");
+        assert!(mac.contains("/opt/homebrew/opt"), "{mac}");
     }
 
     #[test]

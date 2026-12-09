@@ -9,9 +9,50 @@ import org.gradle.api.artifacts.component.ModuleComponentIdentifier
 import org.gradle.api.artifacts.component.ProjectComponentIdentifier
 import org.gradle.api.artifacts.result.ResolvedDependencyResult
 import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+import org.gradle.util.GradleVersion
 
 // How deep a tree may go before it is a cycle the build left in the graph.
 def MAX_DEPTH = 64
+
+// APIs the model uses came with later releases. A build may pin an old Gradle (3.3 was
+// found on a user's machine), so each newer API is used only where it exists.
+def currentGradle = GradleVersion.current()
+def canRegisterTasks = currentGradle >= GradleVersion.version('4.9')
+def canSkipTracking = currentGradle >= GradleVersion.version('6.1')
+def hasArtifactViews = currentGradle >= GradleVersion.version('3.4')
+
+// The configuration a source set takes the compilation classpath from. The names of the
+// classpath configurations came with Gradle 3.4; older releases keep compile and runtime.
+// The checks ask the objects themselves rather than trusting a version number.
+def compileConfigurationOf = { set ->
+    if (set.hasProperty('compileClasspathConfigurationName')) {
+        return set.compileClasspathConfigurationName
+    }
+    return set.compileConfigurationName
+}
+def runtimeConfigurationOf = { set ->
+    if (set.hasProperty('runtimeClasspathConfigurationName')) {
+        return set.runtimeClasspathConfigurationName
+    }
+    return set.runtimeConfigurationName
+}
+
+// The folders a source set writes its classes to. Before Gradle 4.0 a set has one folder;
+// from 4.0 on it may have one per language.
+def classesDirsOf = { set ->
+    if (set.output.hasProperty('classesDirs')) {
+        return set.output.classesDirs.files*.path.sort()
+    }
+    return [set.output.classesDir.path]
+}
+
+// The output folder of a project. `layout.buildDirectory` came with a later 4.x release.
+def buildDirOf = { project ->
+    if (project.hasProperty('layout') && project.layout.hasProperty('buildDirectory')) {
+        return project.layout.buildDirectory.get().asFile.path
+    }
+    return project.buildDir.path
+}
 
 // `group:module:version` of a component, its project path for a neighbour project.
 def coordinatesOf = { component ->
@@ -102,14 +143,47 @@ def dependencyTreesOf = { project, List sets, List problems ->
     def trees = [:]
     def main = byName['main']
     if (main != null) {
-        trees.compile = treeOf(project, main.compileClasspathConfigurationName, problems)
-        trees.runtime = treeOf(project, main.runtimeClasspathConfigurationName, problems)
+        trees.compile = treeOf(project, compileConfigurationOf(main), problems)
+        trees.runtime = treeOf(project, runtimeConfigurationOf(main), problems)
     }
     def test = byName['test']
     if (test != null) {
-        trees.test = treeOf(project, test.compileClasspathConfigurationName, problems)
+        trees.test = treeOf(project, compileConfigurationOf(test), problems)
     }
     trees
+}
+
+// One classpath entry of a resolved artifact: its file and the component behind it.
+// Gradle 3.3 names the component of an artifact differently, or not at all.
+def entryOf = { artifact ->
+    def entry = [path: artifact.file.path]
+    try {
+        def id = artifact.id.componentIdentifier
+        if (id instanceof ProjectComponentIdentifier) {
+            entry.kind = 'module'
+            entry.module = id.projectPath
+            entry.built = artifact.file.exists()
+            return entry
+        }
+        if (id instanceof ModuleComponentIdentifier) {
+            entry.kind = 'library'
+            entry.coordinates = id.displayName
+            return entry
+        }
+    } catch (Exception ignored) {
+        // The id of an old artifact carries no component.
+    }
+    try {
+        def version = artifact.moduleVersion
+        // `ResolvedModuleVersion` keeps the coordinates on `id`; the older
+        // `ModuleVersionIdentifier` has them on itself.
+        def mid = version.hasProperty('id') ? version.id : version
+        entry.kind = 'library'
+        entry.coordinates = "${mid.group}:${mid.name}:${mid.version}".toString()
+    } catch (Exception ignored) {
+        entry.kind = 'file'
+    }
+    return entry
 }
 
 def classpathOf = { project, String name, List problems ->
@@ -117,24 +191,28 @@ def classpathOf = { project, String name, List problems ->
     if (configuration == null) {
         return []
     }
-    // Lenient: a project dependency gives its output path without building anything.
-    def view = configuration.incoming.artifactView { lenient(true) }
-    def entries = view.artifacts.artifacts.collect { artifact ->
-        def id = artifact.id.componentIdentifier
-        def entry = [path: artifact.file.path]
-        if (id instanceof ProjectComponentIdentifier) {
-            entry.kind = 'module'
-            entry.module = id.projectPath
-            entry.built = artifact.file.exists()
-        } else if (id instanceof ModuleComponentIdentifier) {
-            entry.kind = 'library'
-            entry.coordinates = id.displayName
-        } else {
-            entry.kind = 'file'
+    def entries = []
+    if (hasArtifactViews) {
+        // Lenient: a project dependency gives its output path without building anything.
+        def view = configuration.incoming.artifactView { lenient(true) }
+        view.artifacts.artifacts.each { artifact ->
+            entries << entryOf(artifact)
         }
-        entry
+        view.artifacts.failures.each { problems << "${name}: ${it.message}".toString() }
+    } else {
+        // Gradle 3.3 has no artifact view; the lenient configuration is its older form.
+        try {
+            def lenient = configuration.resolvedConfiguration.lenientConfiguration
+            lenient.artifacts.each { artifact ->
+                entries << entryOf(artifact)
+            }
+            lenient.unresolvedModuleDependencies.each { problem ->
+                problems << "${name}: ${problem.selector}".toString()
+            }
+        } catch (Exception e) {
+            problems << "${name}: ${e.message}".toString()
+        }
     }
-    view.artifacts.failures.each { problems << "${name}: ${it.message}".toString() }
     entries
 }
 
@@ -157,8 +235,9 @@ def withFilesOf = { List entries, classpath, Set ownOutput, List problems ->
 def describe = { project ->
     def problems = []
     def sourceSets = project.extensions.findByName('sourceSets')
-    def sets = sourceSets == null ? [] : sourceSets.collect { set ->
-        def ownOutput = set.output.classesDirs.files*.path as Set
+    def sourceSetList = sourceSets == null ? [] : sourceSets.toList()
+    def sets = sourceSetList.collect { set ->
+        def ownOutput = classesDirsOf(set) as Set
         if (set.output.resourcesDir != null) {
             ownOutput << set.output.resourcesDir.path
         }
@@ -167,16 +246,16 @@ def describe = { project ->
             sourceRoots: set.allJava.srcDirs*.path.sort(),
             allSourceRoots: set.allSource.srcDirs*.path.sort(),
             resourceRoots: set.resources.srcDirs*.path.sort(),
-            classesDirs: set.output.classesDirs.files*.path.sort(),
+            classesDirs: classesDirsOf(set),
             resourcesDir: set.output.resourcesDir?.path,
             compileClasspath: withFilesOf(
-                classpathOf(project, set.compileClasspathConfigurationName, problems),
+                classpathOf(project, compileConfigurationOf(set), problems),
                 set.compileClasspath, ownOutput, problems),
             runtimeClasspath: withFilesOf(
-                classpathOf(project, set.runtimeClasspathConfigurationName, problems),
+                classpathOf(project, runtimeConfigurationOf(set), problems),
                 set.runtimeClasspath, ownOutput, problems),
-            compileClasspathConfigurationName: set.compileClasspathConfigurationName,
-            runtimeClasspathConfigurationName: set.runtimeClasspathConfigurationName,
+            compileClasspathConfigurationName: compileConfigurationOf(set),
+            runtimeClasspathConfigurationName: runtimeConfigurationOf(set),
         ]
     }
     [
@@ -184,34 +263,50 @@ def describe = { project ->
         name: project.name,
         projectDir: project.projectDir.path,
         buildFile: project.buildFile == null ? null : project.buildFile.path,
-        buildDir: project.layout.buildDirectory.get().asFile.path,
+        buildDir: buildDirOf(project),
         plugins: [
             java: project.plugins.hasPlugin('java'),
             kotlin: project.plugins.hasPlugin('org.jetbrains.kotlin.jvm'),
         ],
         sourceSets: sets,
-        dependencies: dependencyTreesOf(project, sets, problems),
+        dependencies: dependencyTreesOf(project, sourceSetList, problems),
         problems: problems,
     ]
 }
 
 
+// Writes the report of one project into the directory given by -Pide.model.out.
+def writeModel = { project ->
+    def directory = new File(project.property('ide.model.out').toString())
+    directory.mkdirs()
+    def name = project.path == ':' ? 'root' : project.path.substring(1).replace(':', '.')
+    def model = [
+        schema: 1,
+        tool: 'gradle',
+        toolVersion: project.gradle.gradleVersion,
+        javaVersion: System.getProperty('java.version'),
+        project: describe(project),
+    ]
+    new File(directory, "${name}.json").setText(JsonOutput.toJson(model), 'UTF-8')
+}
+
 allprojects { project ->
-    project.tasks.register('ideModel') {
-        group = 'ide'
-        doNotTrackState('The model is written on every request')
-        doLast {
-            def directory = new File(project.property('ide.model.out').toString())
-            directory.mkdirs()
-            def name = project.path == ':' ? 'root' : project.path.substring(1).replace(':', '.')
-            def model = [
-                schema: 1,
-                tool: 'gradle',
-                toolVersion: project.gradle.gradleVersion,
-                javaVersion: System.getProperty('java.version'),
-                project: describe(project),
-            ]
-            new File(directory, "${name}.json").setText(JsonOutput.toJson(model), 'UTF-8')
+    def register = { task ->
+        task.group = 'ide'
+        if (canSkipTracking) {
+            task.doNotTrackState('The model is written on every request')
+        } else {
+            // The older form of the same wish: no up-to-date check.
+            task.outputs.upToDateWhen { false }
         }
+        task.doLast {
+            writeModel(project)
+        }
+    }
+    if (canRegisterTasks) {
+        project.tasks.register('ideModel') { task -> register(task) }
+    } else {
+        // Gradle 3.3 has no lazy registration.
+        register(project.tasks.create('ideModel'))
     }
 }

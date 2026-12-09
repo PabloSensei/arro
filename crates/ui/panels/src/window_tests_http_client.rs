@@ -23,6 +23,10 @@ use crate::window_tests::{
 };
 
 const LIMIT: Duration = Duration::from_secs(20);
+/// How long the server of a test waits for the request of an accepted connection. A run
+/// of the whole suite can keep the server thread off the CPU for a while, and the read
+/// of a line that has not arrived yet must not end the answer.
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A server on `127.0.0.1` with a port of its own. It answers `/owners` with a JSON body
 /// that names the environment, and records every request it receives.
@@ -48,6 +52,17 @@ impl Server {
                     Ok((stream, _)) => answer(stream, name, &log),
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(2));
+                    }
+                    // A peer that went away before the accept of the non-blocking listener
+                    // is not a reason to close the server: the next request still comes.
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionAborted
+                                | std::io::ErrorKind::ConnectionReset
+                        ) =>
+                    {
+                        continue;
                     }
                     Err(_) => break,
                 }
@@ -84,7 +99,7 @@ impl Drop for Server {
 
 fn answer(mut stream: TcpStream, name: &str, log: &Mutex<Vec<String>>) {
     stream.set_nonblocking(false).ok();
-    stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+    stream.set_read_timeout(Some(READ_TIMEOUT)).ok();
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut line = String::new();
     if reader.read_line(&mut line).is_err() {
@@ -162,12 +177,34 @@ fn panel(cx: &TestAppContext) -> gpui::Entity<crate::http::HttpPanel> {
     cx.read(|cx| cx.global::<ActiveHttp>().0.clone())
 }
 
+/// The bounds of an element of the window, waiting for a frame that has drawn it. A menu
+/// row appears in the entries of the window before the frame that lays it out, so a click
+/// taken without the wait lands at the wrong place or nowhere under the load of a full run.
+fn wait_for_bounds(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    selector: &'static str,
+) -> gpui::Bounds<gpui::Pixels> {
+    let started = Instant::now();
+    loop {
+        {
+            let mut visual = VisualTestContext::from_window(window.into(), cx);
+            if let Some(bounds) = visual.debug_bounds(selector) {
+                return bounds;
+            }
+        }
+        assert!(started.elapsed() < LIMIT, "no element {selector} on screen");
+        std::thread::sleep(Duration::from_millis(10));
+        cx.executor().advance_clock(Duration::from_millis(50));
+        cx.run_until_parked();
+        draw(cx, window);
+    }
+}
+
 fn click_selector(cx: &mut TestAppContext, window: WindowHandle<Workspace>, selector: &str) {
     let selector: &'static str = Box::leak(selector.to_string().into_boxed_str());
+    let bounds = wait_for_bounds(cx, window, selector);
     let mut visual = VisualTestContext::from_window(window.into(), cx);
-    let bounds = visual
-        .debug_bounds(selector)
-        .unwrap_or_else(|| panic!("no element {selector} on screen"));
     visual.simulate_click(bounds.center(), Modifiers::default());
     cx.run_until_parked();
 }
@@ -422,8 +459,21 @@ fn the_gutter_menu_runs_every_request(cx: &mut TestAppContext) {
     draw(cx, window);
     click_menu(cx, window, "Run All Requests");
     let panel = panel(cx);
-    wait_for(cx, "both requests", |cx| {
-        panel.read_with(cx, |_panel, _| dev.requests().len() == 2)
+    // The server logs a request before it answers it: the log alone says nothing about the
+    // window, whose answer arrives after the worker has saved it and the window has read
+    // the message of the worker. A full run of the suite opens that gap wide, so the wait
+    // covers the answer on screen and the history of the window, not the log only.
+    wait_for(cx, "both answers", |cx| {
+        dev.requests().len() == 2
+            && panel.read_with(cx, |panel, _| {
+                panel.history().len() >= 2 && panel.status_text().is_some()
+            })
     });
+    assert_eq!(dev.requests().len(), 2);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.status_text()),
+        Some("200 OK".to_owned()),
+        "the window shows the answer"
+    );
     assert!(panel.read_with(cx, |panel, _| panel.history().len()) >= 2);
 }
