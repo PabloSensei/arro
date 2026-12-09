@@ -60,9 +60,25 @@ const TOOL: Tool = Tool {
     programs: PROGRAMS,
 };
 
-/// Never a scan: it would publish the build to a public server. And no configuration cache:
-/// the init script reads the model at execution time.
-const COMMON_ARGS: &[&str] = &["--no-scan", "--no-configuration-cache", "--console=plain"];
+/// The arguments every run takes. Gradle fails on a flag it does not know, so a flag is
+/// named only from the version that has it: `--no-scan` came with 4.3 and
+/// `--no-configuration-cache` with 6.6. An unknown version keeps both, as before.
+fn common_args(version: Option<(u32, u32)>) -> Vec<&'static str> {
+    let at_least = |minimum| version.is_none_or(|version| version >= minimum);
+    let mut args = Vec::new();
+    // Never a scan: it would publish the build to a public server.
+    if at_least((4, 3)) {
+        args.push("--no-scan");
+    }
+    // No configuration cache: the init script reads the model at execution time.
+    if at_least((6, 6)) {
+        args.push("--no-configuration-cache");
+    }
+    // Every Gradle from 2.5 knows this one.
+    args.push("--console=plain");
+    args
+}
+
 /// The tasks the base and java plugins give every project. Tasks a build adds itself
 /// would need a run of the tool to list.
 const TASKS: &[&str] = &[
@@ -78,6 +94,14 @@ const DAEMON_IDLE_TIMEOUT_MS: u64 = 600_000;
 
 /// Lowest Gradle that runs on a JVM, from the compatibility matrix in the Gradle manual.
 const FIRST_GRADLE_ON: &[(u32, (u32, u32))] = &[
+    (9, (4, 3)),
+    (10, (4, 7)),
+    (11, (5, 0)),
+    (12, (5, 4)),
+    (13, (6, 0)),
+    (14, (6, 3)),
+    (15, (6, 7)),
+    (16, (7, 0)),
     (17, (7, 3)),
     (18, (7, 5)),
     (19, (7, 6)),
@@ -447,6 +471,9 @@ impl Gradle {
     pub(crate) fn command(&self, root: &Path) -> Result<ProcessSpec> {
         let settings = &self.env.build_tools.second;
         let gradle = self.resolve(root)?;
+        // The flags below follow the version of the Gradle that will run: an old one
+        // fails on an option it does not know.
+        let version = version_of(&gradle, root);
         let jdk = match settings.runtime_home_path() {
             Some(home) => Jdk::at(Path::new(home)).ok_or_else(|| {
                 format!("no JDK of the settings at {home}, so the build tool cannot start")
@@ -493,7 +520,7 @@ impl Gradle {
         let mut spec = spec
             .cwd(root)
             .class(ProcessClass::Client)
-            .args(COMMON_ARGS)
+            .args(common_args(version))
             .label("Build tool");
         if let Some(note) = note {
             spec = spec.note(note);
@@ -1380,6 +1407,38 @@ mod tests {
         assert!(gradle_supports((9, 5), 99));
     }
 
+    /// Gradle 3.3 starts on JDK 8 only; the manual names the first Gradle for every later
+    /// JVM, and an import must not choose a JDK the pinned wrapper cannot run on.
+    #[test]
+    fn the_table_names_the_first_gradle_for_every_jvm_from_nine() {
+        assert!(gradle_supports((3, 3), 8));
+        assert!(!gradle_supports((3, 3), 11));
+        assert!(!gradle_supports((3, 3), 17));
+        assert!(!gradle_supports((4, 6), 10));
+        assert!(gradle_supports((4, 7), 10));
+        assert!(gradle_supports((5, 0), 11));
+        assert!(!gradle_supports((4, 10), 11));
+        assert!(gradle_supports((7, 3), 17));
+        assert!(!gradle_supports((7, 2), 17));
+    }
+
+    /// An old Gradle fails on an unknown option, so a flag is only passed from the
+    /// version that has it. A version nobody knows keeps every flag.
+    #[test]
+    fn the_flags_follow_the_version_of_gradle() {
+        assert_eq!(common_args(Some((3, 3))), ["--console=plain"]);
+        assert_eq!(common_args(Some((4, 3))), ["--no-scan", "--console=plain"]);
+        assert_eq!(common_args(Some((6, 5))), ["--no-scan", "--console=plain"]);
+        assert_eq!(
+            common_args(Some((6, 6))),
+            ["--no-scan", "--no-configuration-cache", "--console=plain"]
+        );
+        assert_eq!(
+            common_args(None),
+            ["--no-scan", "--no-configuration-cache", "--console=plain"]
+        );
+    }
+
     #[test]
     fn an_unchanged_project_after_a_successful_build_needs_no_gradle() {
         let root = test_support::scratch("gradle-fast");
@@ -1424,6 +1483,61 @@ mod tests {
         fs::write(root.join(WRAPPER_PROPERTIES), text).unwrap();
 
         assert_eq!(wrapper_version(&root), Some((9, 5)));
+    }
+
+    /// The wrapper starts from its jar, not from the script, so a script without the
+    /// execute bit does not stop the build on Linux. The flags follow the version the
+    /// wrapper pins: Gradle 3.3 fails on `--no-scan` and `--no-configuration-cache`.
+    #[test]
+    fn a_wrapper_starts_from_its_jar_with_flags_of_its_version() {
+        let root = test_support::TempDir::new("gradle-wrapper-command");
+        let directory = root.path().join("gradle/wrapper");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(
+            directory.join("gradle-wrapper.properties"),
+            "distributionUrl=https\\://services.gradle.org/distributions/gradle-3.3-all.zip\n",
+        )
+        .unwrap();
+        fs::write(root.path().join(WRAPPER_JAR), b"jar").unwrap();
+        fs::write(root.path().join(wrapper()), b"#!/bin/sh\n").unwrap();
+        let mut env = BuildEnv {
+            jdk: Some(Jdk {
+                home: root.path().join("jdk"),
+                version: "1.8.0_492".to_owned(),
+                feature: 8,
+            }),
+            cache_root: Some(root.path().join("cache")),
+            ..BuildEnv::default()
+        };
+        env.build_tools.second.home_kind = ToolHome::Wrapper;
+        let tool = Gradle::new(env);
+
+        let spec = tool.command(root.path()).unwrap();
+        let args: Vec<String> = spec
+            .arguments()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+
+        assert!(args.iter().any(|arg| arg == "-classpath"), "{args:?}");
+        assert!(
+            args.iter().any(|arg| arg.ends_with("gradle-wrapper.jar")),
+            "{args:?}"
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg == "org.gradle.wrapper.GradleWrapperMain"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "--console=plain"), "{args:?}");
+        assert!(
+            !args.iter().any(|arg| arg == "--no-scan"),
+            "Gradle 3.3 has no such flag: {args:?}"
+        );
+        assert!(
+            !args.iter().any(|arg| arg == "--no-configuration-cache"),
+            "{args:?}"
+        );
     }
 
     fn program() -> &'static str {

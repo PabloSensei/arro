@@ -117,6 +117,7 @@ pub fn roots_for(family: Family, places: &Places) -> Vec<PathBuf> {
             if let Some(home) = &places.home {
                 roots.push(home.join(".sdkman").join("candidates").join("java"));
                 roots.push(home.join(".jdks"));
+                roots.push(home.join(".jenv").join("versions"));
             }
             roots.push(
                 Path::new("/home")
@@ -557,6 +558,23 @@ mod tests {
             windows
                 .iter()
                 .any(|root| *root == Path::new(r"C:\Users\user\AppData\Local").join("Programs"))
+        );
+    }
+
+    #[test]
+    fn a_linux_search_includes_the_jenv_versions() {
+        let places = Places {
+            home: Some(PathBuf::from("/home/user")),
+            ..Places::default()
+        };
+
+        let linux = roots_for(Family::Unix, &places);
+
+        assert!(
+            linux
+                .iter()
+                .any(|root| root.as_path() == Path::new("/home/user/.jenv/versions")),
+            "{linux:?}"
         );
     }
 

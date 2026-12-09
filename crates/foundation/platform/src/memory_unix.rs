@@ -1,7 +1,9 @@
 //! The low-memory signal of the whole process. Linux reports the numbers in
 //! `/proc/meminfo`, macOS in `host_statistics64` and `sysctl`; the watcher compares both
 //! the available physical memory and the commit room against the thresholds of the
-//! settings.
+//! settings. On Linux the commit room counts only under strict overcommit: the heuristic
+//! modes let programs reserve far more virtual memory than the commit limit while plenty
+//! of physical memory remains.
 
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -106,7 +108,32 @@ pub fn physical_memory() -> u64 {
 #[cfg(target_os = "linux")]
 fn state() -> Option<MemoryState> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-    parse_meminfo(&text)
+    let state = parse_meminfo(&text)?;
+    // A mode that cannot be read leaves the physical numbers in charge, like the heuristic
+    // mode the kernel uses when nothing sets it.
+    let strict = std::fs::read_to_string("/proc/sys/vm/overcommit_memory")
+        .is_ok_and(|mode| parse_overcommit_mode(&mode));
+    Some(apply_overcommit_policy(state, strict))
+}
+
+/// Whether `/proc/sys/vm/overcommit_memory` selects the strict mode: `2` refuses a
+/// reservation beyond the commit limit, while `0` and `1` overcommit.
+#[cfg(target_os = "linux")]
+fn parse_overcommit_mode(text: &str) -> bool {
+    text.trim() == "2"
+}
+
+/// The commit room decides the low state only under strict overcommit. In the heuristic
+/// modes `Committed_AS` counts virtual reservations, so a JVM or a browser makes it exceed
+/// `CommitLimit` while physical memory stays free; the physical numbers then stand in for
+/// the commit room, both in the low state and in the notice the UI shows.
+#[cfg(target_os = "linux")]
+fn apply_overcommit_policy(mut state: MemoryState, strict: bool) -> MemoryState {
+    if !strict {
+        state.available_commit = state.available_physical;
+        state.commit_limit = state.total_physical;
+    }
+    state
 }
 
 /// The fields of `/proc/meminfo`, in bytes. A missing commit limit means the kernel does
@@ -298,9 +325,9 @@ fn observe(thresholds: Arc<Mutex<MemoryThresholds>>, mut low: bool, sender: watc
 
 #[cfg(test)]
 mod tests {
-    #[cfg(target_os = "linux")]
-    use super::parse_meminfo;
     use super::{MemoryPressure, MemoryState, MemoryThresholds};
+    #[cfg(target_os = "linux")]
+    use super::{apply_overcommit_policy, parse_meminfo, parse_overcommit_mode};
 
     #[test]
     fn the_low_memory_hold_is_thirty_seconds() {
@@ -325,6 +352,71 @@ mod tests {
         assert_eq!(state.available_physical, 8192000 * 1024);
         assert_eq!(state.commit_limit, 32768000 * 1024);
         assert_eq!(state.available_commit, (32768000 - 4096000) * 1024);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_the_strict_overcommit_mode_reads_as_strict() {
+        assert!(parse_overcommit_mode("2\n"));
+        assert!(!parse_overcommit_mode("0\n"));
+        assert!(!parse_overcommit_mode("1\n"));
+        assert!(!parse_overcommit_mode(""));
+        assert!(!parse_overcommit_mode("garbage"));
+    }
+
+    /// `Committed_AS` above `CommitLimit` is ordinary with the heuristic overcommit that
+    /// Ubuntu uses by default: the 4.5 GiB of free physical memory are not low memory, and
+    /// the commit room stands in as the physical one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reservations_beyond_the_commit_limit_are_not_low_memory() {
+        let text = "MemTotal:       12264876 kB\n\
+                    MemAvailable:    4753480 kB\n\
+                    CommitLimit:    16459172 kB\n\
+                    Committed_AS:   28521700 kB\n";
+        let state = apply_overcommit_policy(parse_meminfo(text).unwrap(), false);
+
+        assert!(!state.is_low(MemoryThresholds::default()));
+        assert!(!state.low_state(MemoryThresholds::default(), false));
+        assert_eq!(state.available_commit, state.available_physical);
+        assert_eq!(
+            state.available_physical.min(state.available_commit),
+            4753480 * 1024
+        );
+    }
+
+    /// Under strict overcommit the kernel really refuses reservations beyond the commit
+    /// limit, so an exhausted commit room is low memory even with physical memory free.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_commit_limit_binds_under_strict_overcommit() {
+        let text = "MemTotal:       12264876 kB\n\
+                    MemAvailable:    4753480 kB\n\
+                    CommitLimit:    16459172 kB\n\
+                    Committed_AS:   28521700 kB\n";
+        let state = apply_overcommit_policy(parse_meminfo(text).unwrap(), true);
+
+        assert_eq!(state.available_commit, 0);
+        assert!(state.is_low(MemoryThresholds::default()));
+        assert!(state.commit_is_tighter());
+    }
+
+    /// Little physical memory is low memory in either mode; the overcommit policy only
+    /// decides whether the commit room can add a limit.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn little_physical_memory_is_low_in_every_overcommit_mode() {
+        let text = "MemTotal:       12264876 kB\n\
+                    MemAvailable:     524288 kB\n\
+                    CommitLimit:    16459172 kB\n\
+                    Committed_AS:    4096000 kB\n";
+        for strict in [false, true] {
+            let state = apply_overcommit_policy(parse_meminfo(text).unwrap(), strict);
+            assert!(
+                state.is_low(MemoryThresholds::default()),
+                "strict = {strict}: {state:?}"
+            );
+        }
     }
 
     #[test]

@@ -598,6 +598,108 @@ mod tests {
         assert!(INIT_SCRIPT.contains("test.jvmArgs profileFlag"));
     }
 
+    /// The init script runs under the Gradle 3.3 of the user's project too: the listener
+    /// goes to the configuration that exists there, and the tasks are configured with the
+    /// form the running version has.
+    #[test]
+    fn the_gradle_init_script_keeps_the_old_names_of_an_old_gradle() {
+        assert!(
+            INIT_SCRIPT.contains("GradleVersion.version('4.9')"),
+            "the form of the task container follows the version"
+        );
+        assert!(INIT_SCRIPT.contains("tests.configureEach(configureTest)"));
+        assert!(INIT_SCRIPT.contains("tests.all(configureTest)"));
+        assert!(
+            INIT_SCRIPT.contains(
+                "configurations.findByName('testRuntimeOnly') != null ? 'testRuntimeOnly' \
+                 : 'testRuntime'"
+            ),
+            "the listener takes testRuntime before Gradle 3.4"
+        );
+        assert!(INIT_SCRIPT.contains("dependencies.add(testConfig, files(listener))"));
+        assert!(
+            !INIT_SCRIPT.contains("dependencies { testRuntimeOnly files(listener) }"),
+            "no bare testRuntimeOnly, which Gradle 3.3 does not have"
+        );
+        assert!(
+            INIT_SCRIPT.contains("respondsTo('cacheIf')"),
+            "cacheIf is asked for before it is used"
+        );
+    }
+
+    /// A Gradle of a scratch project whose wrapper pins `version`, with a listener, a JDK
+    /// and a cache folder, so a test command is planned without the machine's tools.
+    fn gradle_tool(name: &str, version: &str) -> (test_support::TempDir, Gradle) {
+        let root = test_support::TempDir::new(name);
+        let wrapper = root.path().join("gradle/wrapper");
+        fs::create_dir_all(&wrapper).unwrap();
+        fs::write(
+            wrapper.join("gradle-wrapper.properties"),
+            format!(
+                "distributionUrl=https\\://services.gradle.org/distributions/\
+                 gradle-{version}-all.zip\n"
+            ),
+        )
+        .unwrap();
+        fs::write(wrapper.join("gradle-wrapper.jar"), b"jar").unwrap();
+        let script = match cfg!(windows) {
+            true => "gradlew.bat",
+            false => "gradlew",
+        };
+        fs::write(root.path().join(script), b"#!/bin/sh\n").unwrap();
+        let helpers = root.path().join("helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        fs::write(helpers.join(TEST_LISTENER), b"jar").unwrap();
+        let mut env = BuildEnv {
+            jdk: Some(crate::Jdk {
+                home: root.path().join("jdk"),
+                version: "1.8.0_492".to_owned(),
+                feature: 8,
+            }),
+            helpers: Some(helpers),
+            cache_root: Some(root.path().join("cache")),
+            ..BuildEnv::default()
+        };
+        env.build_tools.second.home_kind = ToolHome::Wrapper;
+        (root, Gradle::new(env))
+    }
+
+    /// Gradle 3.3 fails on an option it does not know, so a test run of a wrapper that pins
+    /// it takes no `--no-scan` and no `--no-configuration-cache`; a modern wrapper gets both.
+    #[test]
+    fn a_test_run_takes_the_flags_of_the_gradle_that_runs_it() {
+        let hook = TestHook {
+            port: 1,
+            token: "token".into(),
+        };
+        let selection = of_class("demo.VetTests");
+
+        let (root, old) = gradle_tool("test-run-gradle-3-3", "3.3");
+        let old_args = arguments(&old.test_command(root.path(), &selection, &hook).unwrap());
+        assert!(old_args.iter().any(|arg| arg == "test"), "{old_args:?}");
+        assert!(
+            !old_args.iter().any(|arg| arg == "--no-scan"),
+            "Gradle 3.3 has no --no-scan: {old_args:?}"
+        );
+        assert!(
+            !old_args.iter().any(|arg| arg == "--no-configuration-cache"),
+            "Gradle 3.3 has no --no-configuration-cache: {old_args:?}"
+        );
+
+        let (root, modern) = gradle_tool("test-run-gradle-8-5", "8.5");
+        let modern_args = arguments(&modern.test_command(root.path(), &selection, &hook).unwrap());
+        assert!(
+            modern_args.iter().any(|arg| arg == "--no-scan"),
+            "a scan is never wanted: {modern_args:?}"
+        );
+        assert!(
+            modern_args
+                .iter()
+                .any(|arg| arg == "--no-configuration-cache"),
+            "Gradle 8.5 takes --no-configuration-cache: {modern_args:?}"
+        );
+    }
+
     #[test]
     fn the_recording_flag_follows_the_argline_the_project_set() {
         let flag = "-XX:StartFlightRecording=filename=\"C:/cache/profiler/Tests-1.jfr\"";

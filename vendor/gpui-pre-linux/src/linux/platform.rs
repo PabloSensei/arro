@@ -497,6 +497,21 @@ impl LinuxPlatform {
         }
     }
 
+    /// Goes back to headless without notifying the callbacks: the app is shutting down and
+    /// only the connection has to be released while the platform is still usable.
+    ///
+    /// Dropping an X11 or Wayland connection destroys its GPU objects, and wgpu keeps its
+    /// command trace in thread-local storage. `run` calls this before it returns, while those
+    /// thread locals are alive; dropping the connection later, during thread local
+    /// destruction, aborts the process with `AccessError` from the trace.
+    fn release_connection(&self) {
+        let previous = std::mem::replace(
+            &mut *self.connection.borrow_mut(),
+            DisplayConnection::Headless(HeadlessConnection::new()),
+        );
+        drop(previous);
+    }
+
     /// Applies a pending switch.
     ///
     /// Runs between event-loop iterations, so no event source is mid-dispatch when the
@@ -583,7 +598,18 @@ impl LinuxPlatform {
 
 impl Drop for LinuxPlatform {
     fn drop(&mut self) {
-        self.replace_connection(DisplayConnection::Headless(HeadlessConnection::new()));
+        // `run` releases the connection at its end. Reaching here with a windowed connection
+        // means the event loop never got there, and this drop may itself run during thread
+        // local destruction, where dropping the GPU objects of the connection aborts the
+        // process. Leaking it at exit costs nothing; `std::mem::forget` keeps wgpu away from
+        // thread locals that are already gone.
+        let connection = std::mem::replace(
+            &mut *self.connection.borrow_mut(),
+            DisplayConnection::Headless(HeadlessConnection::new()),
+        );
+        if !connection.is_headless() {
+            std::mem::forget(connection);
+        }
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }
@@ -703,6 +729,10 @@ impl Platform for LinuxPlatform {
         if let Some(mut fun) = quit {
             fun();
         }
+        // Released here, before `main` returns, so that the GPU objects of the connection are
+        // dropped while the thread locals of the graphics stack are alive. Otherwise the drop
+        // happens during thread local destruction and wgpu aborts the process.
+        self.release_connection();
         #[cfg(feature = "x11")]
         crate::linux::wait_for_clipboard_handovers();
     }

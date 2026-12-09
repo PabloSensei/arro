@@ -255,6 +255,12 @@ fn run(
         .first()
         .and_then(|file| file.parent())
         .and_then(|folder| {
+            // A clean profile has no settings folder yet, and a watcher of a missing
+            // folder never starts: the first save would not reach the window until a
+            // restart. An empty parent of a relative file is not a folder to make.
+            if !folder.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(folder);
+            }
             let watched = settings.clone();
             let settings = commands.clone();
             FsWatcher::start(folder, move |batch| {
@@ -474,11 +480,16 @@ fn refresh_symbols(
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     #[cfg(windows)]
     use std::path::PathBuf;
 
+    use futures_channel::mpsc::UnboundedReceiver;
+
     #[cfg(windows)]
     use super::{FsChange, is_repository_object};
+    use super::{IndexEvent, ProjectIndex, SearchSetup};
 
     #[cfg(windows)]
     #[test]
@@ -491,5 +502,56 @@ mod tests {
         assert!(!is_repository_object(&change(r"C:\p\.git\HEAD")));
         assert!(!is_repository_object(&change(r"C:\p\.git\refs\heads\main")));
         assert!(!is_repository_object(&change(r"C:\p\src\objects\Main.txt")));
+    }
+
+    /// Runs until `check` accepts an event the index thread sends. The clock only keeps
+    /// a broken test from hanging the run.
+    fn wait_for_event(
+        events: &mut UnboundedReceiver<IndexEvent>,
+        what: &str,
+        mut check: impl FnMut(&IndexEvent) -> bool,
+    ) {
+        let started = Instant::now();
+        loop {
+            while let Ok(event) = events.try_recv() {
+                if check(&event) {
+                    return;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(30),
+                "the test waited for {what} in vain"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A clean profile has no settings folder, and the settings watcher of the index
+    /// still has to start and see the first save.
+    #[test]
+    fn a_missing_settings_folder_is_created_and_watched() {
+        let root = test_support::TempDir::new("index-settings-root");
+        let profile = test_support::TempDir::new("index-settings-profile");
+        // The watcher of macOS reports the canonical path, and the folder of a test may
+        // sit behind a link, so the settings file is named after the canonical one.
+        let profile = std::fs::canonicalize(profile.path()).expect("the profile folder");
+        let folder = profile.join("Arro");
+        let file = folder.join("settings.json");
+        assert!(!folder.exists());
+
+        let (_index, mut events) = ProjectIndex::start(
+            root.path().to_path_buf(),
+            vec![file.clone()],
+            SearchSetup::default(),
+        );
+        wait_for_event(&mut events, "the file index", |event| {
+            matches!(event, IndexEvent::Files(_))
+        });
+        assert!(folder.is_dir(), "the settings folder is not created");
+
+        std::fs::write(&file, "{}").expect("the settings file");
+        wait_for_event(&mut events, "the settings change", |event| {
+            matches!(event, IndexEvent::Settings)
+        });
     }
 }
