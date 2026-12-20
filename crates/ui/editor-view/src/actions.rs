@@ -1029,7 +1029,7 @@ impl EditorView {
                 if rows.is_empty() && !waiting.is_empty() {
                     // The declaration decides the only rows there are, so the list waits for it.
                     let task = this.ask_declaration(cx, move |this, declaration, cx| {
-                        let rows = if declaration == Declaration::Project {
+                        let rows = if declaration.offers_inline() {
                             server_rows(waiting)
                         } else {
                             Vec::new()
@@ -1066,7 +1066,7 @@ impl EditorView {
                         .as_ref()
                         .map_or(0, |state| state.version() as i32);
                     this.ask_declaration(cx, move |this, declaration, cx| {
-                        if declaration == Declaration::Project {
+                        if declaration.offers_inline() {
                             this.join_declared_rows(caret, version, server_rows(waiting), cx);
                         }
                     })
@@ -1213,7 +1213,7 @@ impl EditorView {
         self.request_action_preview(cx);
         if !waiting.is_empty() {
             let task = self.ask_declaration(cx, move |this, declaration, cx| {
-                if declaration == Declaration::Project {
+                if declaration.offers_inline() {
                     this.join_declared_rows(caret, version, server_rows(waiting), cx);
                 }
             });
@@ -1391,26 +1391,10 @@ impl EditorView {
 
     /// Takes the inline rows out of a language answer while the declaration at the caret is
     /// not known. The rows the declaration allows stay in `entries`, the rows it does not
-    /// allow are dropped, and the rows of an unknown declaration are returned to wait for it.
+    /// allow are dropped, and the rows of a declaration that is still to be asked for are
+    /// returned to wait for it.
     pub(crate) fn gate_inline(&self, entries: &mut Vec<ActionEntry>) -> Vec<ActionEntry> {
-        if !entries.iter().any(is_inline_action) {
-            return Vec::new();
-        }
-        match self.known_declaration() {
-            Some(declaration) => {
-                if !declaration.offers_inline() {
-                    entries.retain(|entry| !is_inline_action(entry));
-                }
-                Vec::new()
-            }
-            None => {
-                let (waiting, kept): (Vec<ActionEntry>, Vec<ActionEntry>) = std::mem::take(entries)
-                    .into_iter()
-                    .partition(is_inline_action);
-                *entries = kept;
-                waiting
-            }
-        }
+        gate_inline_rows(self.known_declaration(), entries)
     }
 
     /// Adds the inline rows that the declaration allowed to the list that is open at the same
@@ -2139,6 +2123,35 @@ pub(crate) fn is_inline_action(entry: &ActionEntry) -> bool {
         .is_some_and(|code| code.starts_with("refactor.inline"))
 }
 
+/// Takes the inline rows out of a language answer for the declaration at the caret, known
+/// (`Some`) or still to be asked for (`None`). The rows the declaration allows stay in
+/// `entries`, the rows it forbids are dropped, and the rows of a declaration that is not
+/// known yet are returned to wait for it. An empty answer allows the rows: the server
+/// offered them itself.
+pub(crate) fn gate_inline_rows(
+    declaration: Option<Declaration>,
+    entries: &mut Vec<ActionEntry>,
+) -> Vec<ActionEntry> {
+    if !entries.iter().any(is_inline_action) {
+        return Vec::new();
+    }
+    match declaration {
+        Some(declaration) => {
+            if !declaration.offers_inline() {
+                entries.retain(|entry| !is_inline_action(entry));
+            }
+            Vec::new()
+        }
+        None => {
+            let (waiting, kept): (Vec<ActionEntry>, Vec<ActionEntry>) = std::mem::take(entries)
+                .into_iter()
+                .partition(is_inline_action);
+            *entries = kept;
+            waiting
+        }
+    }
+}
+
 /// The source actions of the language as rows of Alt+Insert: only the kinds of Source
 /// Generate. With the fixed rows of Source Generate (`fixed`), the actions those rows give
 /// are left out.
@@ -2202,10 +2215,11 @@ mod tests {
     use text_core::{FileFormat, RopeStore, TextStore};
 
     use super::{
-        Pick, bulb_icon, server_batches, server_edits, server_rows, source_rows,
+        Pick, bulb_icon, gate_inline_rows, server_batches, server_edits, server_rows, source_rows,
         without_duplicate_actions,
     };
     use crate::EditorState;
+    use crate::declaration::Declaration;
 
     const TEXT: &str = "import b;\nimport a;\nclass X {}\n";
 
@@ -2226,6 +2240,36 @@ mod tests {
         let edits = server_edits(&RopeStore::from_text(TEXT), edits)?;
         state.apply_edits(edits);
         Some(state.text())
+    }
+
+    /// A row of the server that inlines a symbol.
+    fn inline_row() -> lang_api::ActionEntry {
+        lang_api::ActionEntry {
+            title: "Inline Method".to_owned(),
+            kind: Some(lang_api::ActionKind::Refactor),
+            code: Some("refactor.inline".to_owned()),
+            preferred: false,
+            edits: Vec::new(),
+            renames: Vec::new(),
+            handle: None,
+            resolve: Some("resolve inline".to_owned()),
+            rename: None,
+        }
+    }
+
+    /// A row of the server that does not inline a symbol: the declaration never decides it.
+    fn extract_row() -> lang_api::ActionEntry {
+        lang_api::ActionEntry {
+            title: "Extract Variable".to_owned(),
+            kind: Some(lang_api::ActionKind::Refactor),
+            code: Some("refactor.extract.variable".to_owned()),
+            preferred: false,
+            edits: Vec::new(),
+            renames: Vec::new(),
+            handle: None,
+            resolve: Some("resolve extract".to_owned()),
+            rename: None,
+        }
     }
 
     // The cases of the qa check of T-0025: lists a server may send.
@@ -2417,6 +2461,44 @@ mod tests {
             labels(source_rows(answer(), false)),
             ["Generate toString()"]
         );
+    }
+
+    #[test]
+    fn an_empty_declaration_answer_keeps_the_inline_row_of_the_server() {
+        // The server offered Inline in its code actions and its answer about the declaration
+        // names no place: the row stays. A list that waited for the answer joins it too.
+        let mut entries = vec![inline_row()];
+        assert!(
+            gate_inline_rows(Some(Declaration::Unknown), &mut entries).is_empty(),
+            "the answer came, so nothing waits"
+        );
+        assert_eq!(entries.len(), 1, "the row of the server stays");
+        assert_eq!(entries[0].title, "Inline Method");
+        assert!(
+            Declaration::Unknown.offers_inline(),
+            "a list that waited for the answer joins the row the way the gate keeps it"
+        );
+    }
+
+    #[test]
+    fn a_declaration_in_a_library_still_hides_the_inline_row_of_the_server() {
+        let mut entries = vec![inline_row()];
+        let waiting = gate_inline_rows(Some(Declaration::Library), &mut entries);
+        assert!(waiting.is_empty(), "the answer came, so nothing waits");
+        assert!(entries.is_empty(), "the library's Inline Method is dropped");
+    }
+
+    #[test]
+    fn a_declaration_that_is_not_known_yet_takes_the_inline_row_out_until_it_answers() {
+        let mut entries = vec![extract_row(), inline_row()];
+        let waiting = gate_inline_rows(None, &mut entries);
+        assert_eq!(entries.len(), 1, "the other rows stay in the list");
+        assert_eq!(
+            entries[0].code.as_deref(),
+            Some("refactor.extract.variable")
+        );
+        assert_eq!(waiting.len(), 1, "the inline row waits for the declaration");
+        assert_eq!(waiting[0].title, "Inline Method");
     }
 
     #[test]

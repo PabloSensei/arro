@@ -2686,7 +2686,7 @@ impl EditorView {
                 // Nothing else to list: the list waits for the declaration instead of saying
                 // that there is no refactoring.
                 let task = this.ask_declaration(cx, move |this, declaration, cx| {
-                    let rows = if declaration == Declaration::Project {
+                    let rows = if declaration.offers_inline() {
                         waiting
                     } else {
                         Vec::new()
@@ -2707,7 +2707,7 @@ impl EditorView {
                     .as_ref()
                     .map_or(0, |state| state.version() as i32);
                 this.ask_declaration(cx, move |this, declaration, cx| {
-                    if declaration == Declaration::Project {
+                    if declaration.offers_inline() {
                         this.join_declared_refactorings(caret, version, waiting, cx);
                     }
                 })

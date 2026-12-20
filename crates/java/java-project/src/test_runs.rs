@@ -592,6 +592,19 @@ mod tests {
         assert!(INIT_SCRIPT.contains("test.jvmArgs coverageAgent"));
     }
 
+    /// Android modules apply no `java` plugin: the listener follows the Android plugin
+    /// and, when no standard test runtime configuration exists, the Test task classpath.
+    #[test]
+    fn the_gradle_init_script_adds_the_listener_to_android_modules() {
+        assert!(INIT_SCRIPT.contains("addListener('com.android.application')"));
+        assert!(INIT_SCRIPT.contains("addListener('com.android.library')"));
+        assert!(INIT_SCRIPT.contains("project.dependencies.add(testConfig, files(listener))"));
+        assert!(INIT_SCRIPT.contains("gradle.taskGraph.whenReady"));
+        assert!(
+            INIT_SCRIPT.contains("task.classpath = task.classpath + task.project.files(listener)")
+        );
+    }
+
     #[test]
     fn the_gradle_init_script_takes_the_recording_flag_of_the_run() {
         assert!(INIT_SCRIPT.contains("ide.profile.flag"));

@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_acp::{AcpRuntime, Preset};
 use agent_core::{
-    AgentEvent, AgentRuntime, AgentSession, Harness, Installed, MockRuntime, MockStep, SessionSpec,
-    SessionStatus, Surface, ToolEndpoint, detect,
+    AgentError, AgentEvent, AgentRuntime, AgentSession, Harness, Installed, MockRuntime, MockStep,
+    SessionSpec, SessionStatus, Surface, ToolEndpoint, detect,
 };
 use agent_pty::{Launch, PtyRuntime, input_box_visible};
 use change_tracker::{ChangeSet, ChangeTracker, GitRunner};
@@ -33,6 +33,7 @@ use workspace::{AI_TOOL, Settings, ToggleAi, Workspace};
 
 use crate::agent_tools::{AgentTools, OpenDocument, WindowTools};
 use crate::ai_review::{Action, AgentsMdNote, Review};
+use crate::ai_sessions::{SavedSession, SessionStore};
 use crate::chat::text_button;
 use crate::composer::{Composer, Selection};
 use crate::mcp_approval::{McpApprovals, Reply};
@@ -52,6 +53,14 @@ const CLAUDE_CODE_TIP: &str = "Claude Code in a terminal. On Windows it runs wit
 
 /// The command of the editor menu and of Find Action: asks the agent about the selection.
 pub const ASK_AI: &str = "ai.ask_selection";
+/// The command of the editor menu and of Find Action: explains the selected code.
+pub const EXPLAIN_CODE: &str = "ai.explain_selection";
+/// The command of the editor menu and of Find Action: reviews the selected code.
+pub const REVIEW_CODE: &str = "ai.review_selection";
+/// What Explain Code puts in the message box before the mention of the selection.
+const EXPLAIN_PROMPT: &str = "Explain the selected code.";
+/// What Review Code puts in the message box before the mention of the selection.
+const REVIEW_PROMPT: &str = "Review the selected code for bugs, risks and possible improvements.";
 
 /// What a mock run keeps alive: its home and its model API.
 type Kept = Box<dyn Send>;
@@ -244,24 +253,77 @@ pub(crate) struct Entry {
     pub sent: usize,
     started: usize,
     token: String,
-    services: Arc<Services>,
+    services: Option<Arc<Services>>,
     /// What a mock run needs to live as long as the session.
     _mock: Option<Kept>,
     /// The name of the session that the script of a mock agent gives, instead of its kind.
     name: Option<String>,
+    /// A chat loaded from the state folder: it shows its saved transcript and has no
+    /// live process.
+    restored: Option<RestoredSession>,
     /// The text that a drag or a click selected on the terminal of this session.
     selection: Option<crate::term_grid::Selection>,
     /// The place the button went down on, while a drag extends the selection from it.
     dragging: Option<Position>,
 }
 
+/// How a saved chat names its agent, for the tab after the process is gone.
+struct RestoredSession {
+    stem: String,
+    title: String,
+}
+
+/// The stand-in session of a restored chat: it takes no prompt and has no events.
+struct FinishedSession;
+
+impl AgentSession for FinishedSession {
+    fn surface(&self) -> Surface {
+        Surface::Transcript
+    }
+
+    fn events(&self) -> Receiver<AgentEvent> {
+        let (_sender, receiver) = crossbeam_channel::unbounded();
+        receiver
+    }
+
+    fn prompt(&self, _text: &str) -> Result<(), AgentError> {
+        Err(AgentError::Closed)
+    }
+
+    fn cancel(&self) -> Result<(), AgentError> {
+        Ok(())
+    }
+
+    fn close(&self) {}
+}
+
 impl Entry {
     fn title(&self) -> String {
-        let kind = self.name.clone().unwrap_or_else(|| self.kind.title());
+        let kind = self.name.clone().unwrap_or_else(|| self.kind_label());
         match &self.transcript.title {
             Some(title) => format!("{kind} {}: {title}", self.id),
             None => format!("{kind} {}", self.id),
         }
+    }
+
+    /// The kind of the session as the tab shows it.
+    fn kind_label(&self) -> String {
+        match &self.restored {
+            Some(restored) if !restored.title.is_empty() => restored.title.clone(),
+            _ => self.kind.title(),
+        }
+    }
+
+    /// The short name of the agent, saved and reported by scripts.
+    pub(crate) fn stem(&self) -> &str {
+        match &self.restored {
+            Some(restored) => &restored.stem,
+            None => self.kind.stem(),
+        }
+    }
+
+    pub(crate) fn is_restored(&self) -> bool {
+        self.restored.is_some()
     }
 
     pub fn queued(&self) -> usize {
@@ -272,7 +334,9 @@ impl Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         self.session.close();
-        self.services.mcp.server.revoke(&self.token);
+        if let Some(services) = &self.services {
+            services.mcp.server.revoke(&self.token);
+        }
     }
 }
 
@@ -317,6 +381,11 @@ pub struct AgentsPanel {
     pub(crate) entries: Vec<Entry>,
     pub(crate) active: Option<usize>,
     next_id: usize,
+    /// The file of the saved chats of the project.
+    session_store: SessionStore,
+    /// A test lets its mock chat be saved to exercise the history with a scripted agent.
+    #[cfg(test)]
+    persist_mock: bool,
     starting: Option<AgentKind>,
     /// The transcript the next mock session plays, named by a window script.
     mock_transcript: Option<PathBuf>,
@@ -639,9 +708,10 @@ fn launch(
         sent: 0,
         started: 0,
         token,
-        services,
+        services: Some(services),
         _mock: mock,
         name,
+        restored: None,
         selection: None,
         dragging: None,
     })
@@ -731,6 +801,53 @@ fn count_badge(count: usize, theme: &Theme) -> Div {
         .child(count.to_string())
 }
 
+/// Whether an event changes what the saved file keeps. Streaming deltas go in with the
+/// finished message or the end of the turn, so a reply does not write every frame.
+fn changes_saved_transcript(event: &AgentEvent) -> bool {
+    matches!(
+        event,
+        AgentEvent::Message { .. }
+            | AgentEvent::ToolCall { .. }
+            | AgentEvent::ToolResult { .. }
+            | AgentEvent::ToolStatus { .. }
+            | AgentEvent::PermissionRequest { .. }
+            | AgentEvent::TurnEnded
+            | AgentEvent::Title(_)
+            | AgentEvent::Notification(_)
+            | AgentEvent::Error(_)
+            | AgentEvent::Exited(_)
+    )
+}
+
+/// A chat loaded from the saved file: a tab with its transcript and no live session.
+fn restored_entry(id: usize, saved: SavedSession) -> Entry {
+    let transcript = saved.transcript();
+    let kind = AgentKind::parse(&saved.kind_stem).unwrap_or(AgentKind::Mock);
+    let restored = RestoredSession {
+        stem: saved.kind_stem,
+        title: saved.kind_title,
+    };
+    let (_sender, events) = crossbeam_channel::unbounded();
+    Entry {
+        id,
+        kind,
+        session: Arc::new(FinishedSession),
+        terminal: None,
+        events,
+        status: SessionStatus::Done,
+        transcript,
+        sent: 0,
+        started: 0,
+        token: String::new(),
+        services: None,
+        _mock: None,
+        name: saved.name,
+        restored: Some(restored),
+        selection: None,
+        dragging: None,
+    }
+}
+
 impl AgentsPanel {
     pub fn create(
         workspace: &Workspace,
@@ -750,11 +867,31 @@ impl AgentsPanel {
             options.state_dir.clone(),
             workspace.root().to_path_buf(),
         ));
+        let session_store = SessionStore::new(&options.state_dir, &root);
+        let saved = session_store.load();
         cx.new(|cx| {
             every_frame(cx, Self::refresh);
             // The switch of the settings starts and stops the entry point of the window.
             cx.observe_global::<Settings>(|this, cx| this.sync_mcp(cx))
                 .detach();
+            let mut entries = Vec::new();
+            let mut used = HashSet::new();
+            let mut next_id = 1usize;
+            for saved in saved {
+                let id = if saved.id == 0 || used.contains(&saved.id) {
+                    next_id
+                } else {
+                    saved.id
+                };
+                used.insert(id);
+                next_id = next_id.max(id + 1);
+                entries.push(restored_entry(id, saved));
+            }
+            let active = if entries.is_empty() {
+                None
+            } else {
+                Some(entries.len() - 1)
+            };
             let mut panel = Self {
                 root,
                 environment,
@@ -766,9 +903,12 @@ impl AgentsPanel {
                 tools,
                 approvals,
                 shown_question: None,
-                entries: Vec::new(),
-                active: None,
-                next_id: 1,
+                entries,
+                active,
+                next_id,
+                session_store,
+                #[cfg(test)]
+                persist_mock: false,
                 starting: None,
                 mock_transcript: None,
                 error: None,
@@ -803,6 +943,65 @@ impl AgentsPanel {
             panel.sync_mcp(cx);
             panel
         })
+    }
+
+    /// Whether the chat of `entry` belongs in the saved file: restored chats and real ACP
+    /// chats stay, terminal sessions and the mock of a scripted run do not.
+    fn persists(&self, entry: &Entry) -> bool {
+        if entry.is_restored() {
+            return true;
+        }
+        if self.options.mock {
+            return false;
+        }
+        match &entry.kind {
+            AgentKind::Acp(_) => true,
+            #[cfg(test)]
+            AgentKind::Mock => self.persist_mock,
+            _ => false,
+        }
+    }
+
+    /// Writes the saved chats of the window to the state folder off the UI thread. A
+    /// failed write is logged and shown, and the chats keep working.
+    pub(crate) fn save_sessions(&mut self, cx: &mut Context<Self>) {
+        let sessions: Vec<SavedSession> = self
+            .entries
+            .iter()
+            .filter(|entry| self.persists(entry))
+            .map(|entry| {
+                let stem = entry.stem().to_string();
+                let title = entry.kind_label();
+                SavedSession::from_transcript(
+                    entry.id,
+                    &stem,
+                    &title,
+                    entry.name.as_deref(),
+                    &entry.transcript,
+                )
+            })
+            .collect();
+        let request = self.session_store.request(sessions);
+        let job = cx
+            .background_executor()
+            .spawn(async move { request.write() });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = job.await {
+                eprintln!("AI sessions are not saved: {error}");
+                this.update(cx, |this, cx| {
+                    this.error = Some(format!("The session history is not saved: {error}").into());
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Lets a mock chat be saved, so a test can exercise the history with a scripted agent.
+    #[cfg(test)]
+    pub(crate) fn persist_mock_for_test(&mut self) {
+        self.persist_mock = true;
     }
 
     /// Starts the server of the project when the settings switch is on, publishes its
@@ -1580,13 +1779,38 @@ impl AgentsPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.prepare_ai(None, selection, window, cx);
+    }
+
+    /// Explain Code or Review Code from the editor: as Ask AI, with the request already in
+    /// the message box before `@selection`. The user adds to it and sends it.
+    pub(crate) fn ask_ai_with(
+        &mut self,
+        prompt: &str,
+        selection: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_ai(Some(prompt), selection, window, cx);
+    }
+
+    fn prepare_ai(
+        &mut self,
+        prompt: Option<&str>,
+        selection: Selection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(prompt) = prompt {
+            self.composer.prefill(prompt);
+        }
         self.composer.keep_selection(selection);
         self.composer.mention_selection();
         // A note goes into the message box of a chat, not into the terminal of a TUI.
         let chats = |kind: &AgentKind| matches!(kind, AgentKind::Acp(_));
         let needs_session = self
             .active_entry()
-            .is_none_or(|entry| entry.terminal.is_some());
+            .is_none_or(|entry| entry.terminal.is_some() || entry.is_restored());
         if needs_session
             && self.starting.is_none()
             && let Some(kind) = self.kinds().into_iter().find(chats)
@@ -1614,6 +1838,9 @@ impl AgentsPanel {
         let Some(entry) = self.active_entry_mut() else {
             return Ok(false);
         };
+        if entry.is_restored() {
+            return Err("the saved session has ended; start a New Session".to_string());
+        }
         entry
             .session
             .prompt(text)
@@ -1635,7 +1862,7 @@ impl AgentsPanel {
         let chats = |kind: &AgentKind| matches!(kind, AgentKind::Acp(_));
         let needs_session = self
             .active_entry()
-            .is_none_or(|entry| entry.terminal.is_some());
+            .is_none_or(|entry| entry.terminal.is_some() || entry.is_restored());
         // A chat that is already starting takes the message when it is up.
         let starting_chat = self.starting.as_ref().is_some_and(chats);
         if needs_session
@@ -1734,8 +1961,10 @@ impl AgentsPanel {
         self.starting = None;
         match result {
             Ok(entry) => {
-                self.mcp = Some(entry.services.mcp.clone());
-                self.services = Some(entry.services.clone());
+                if let Some(services) = &entry.services {
+                    self.mcp = Some(services.mcp.clone());
+                    self.services = Some(services.clone());
+                }
                 self.entries.push(entry);
                 self.active = Some(self.entries.len() - 1);
                 self.tab = Tab::Session;
@@ -1759,7 +1988,7 @@ impl AgentsPanel {
         cx.notify();
     }
 
-    fn close(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, index: usize, cx: &mut Context<Self>) {
         self.agents_md = None;
         if index < self.entries.len() {
             self.entries.remove(index);
@@ -1768,6 +1997,7 @@ impl AgentsPanel {
             0 => None,
             count => Some(self.active.unwrap_or(0).min(count - 1)),
         };
+        self.save_sessions(cx);
         cx.notify();
     }
 
@@ -1784,6 +2014,9 @@ impl AgentsPanel {
         let Some(entry) = self.active_entry() else {
             return false;
         };
+        if entry.is_restored() {
+            return false;
+        }
         match (&entry.terminal, &entry.kind) {
             (Some(terminal), AgentKind::Tui(harness)) => {
                 let lines = terminal.screen().lines();
@@ -1973,9 +2206,16 @@ impl AgentsPanel {
         self.refresh_proposal_marks(cx);
         let mut changed = false;
         let mut chat_grew = false;
+        let mut saved_changed = false;
+        let persisted: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|entry| self.persists(entry))
+            .collect();
         let tracker = self.tracker().cloned();
         let active = self.active;
         for (index, entry) in self.entries.iter_mut().enumerate() {
+            let persists = persisted[index];
             for event in entry.events.try_iter() {
                 if let Some(tracker) = &tracker {
                     tracker.observe(&event);
@@ -1987,11 +2227,18 @@ impl AgentsPanel {
                     AgentEvent::TurnStarted => entry.started += 1,
                     _ => {}
                 }
-                if entry.transcript.apply(&event) && Some(index) == active {
+                let applied = entry.transcript.apply(&event);
+                if applied && Some(index) == active {
                     chat_grew = true;
+                }
+                if persists && applied && changes_saved_transcript(&event) {
+                    saved_changed = true;
                 }
                 changed = true;
             }
+        }
+        if saved_changed {
+            self.save_sessions(cx);
         }
         if let Some(tracker) = &tracker {
             let changes = tracker.changes();
@@ -2086,7 +2333,7 @@ impl AgentsPanel {
             lines.push(format!(
                 "agent {} {} {:?}",
                 entry.id,
-                entry.kind.stem(),
+                entry.stem(),
                 entry.status
             ));
         }
@@ -2553,9 +2800,36 @@ impl GridPanel for AgentsPanel {
     }
 }
 
-/// The command of the editor menu and of Find Action. It runs only when the editor has a
-/// selection: without one there is nothing to ask about.
+/// The command of Ask AI, of the editor menu and of Find Action. It runs only when the
+/// editor has a selection: without one there is nothing to ask about.
 pub(crate) fn ask_ai(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
+    ask_ai_about_selection(workspace, window, cx, None);
+}
+
+/// The command of Explain Code: puts the explanation request in the message box.
+pub(crate) fn explain_code(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    ask_ai_about_selection(workspace, window, cx, Some(EXPLAIN_PROMPT));
+}
+
+/// The command of Review Code: puts the review request in the message box.
+pub(crate) fn review_code(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    ask_ai_about_selection(workspace, window, cx, Some(REVIEW_PROMPT));
+}
+
+fn ask_ai_about_selection(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+    prompt: Option<&'static str>,
+) {
     // The command runs inside the update of the window, so the selection is read from the
     // editor itself and not through the panel, which would ask the window again.
     let Some(path) = workspace.active_path() else {
@@ -2569,7 +2843,10 @@ pub(crate) fn ask_ai(workspace: &mut Workspace, window: &mut Window, cx: &mut Co
         return;
     };
     workspace.show_tool(AI_TOOL, window, cx);
-    panel.update(cx, |panel, cx| panel.ask_ai(selection, window, cx));
+    panel.update(cx, |panel, cx| match prompt {
+        Some(prompt) => panel.ask_ai_with(prompt, selection, window, cx),
+        None => panel.ask_ai(selection, window, cx),
+    });
 }
 
 /// A file finished loading or was saved: it may show hunks an agent changed.

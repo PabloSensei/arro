@@ -5,6 +5,7 @@ mod agent_hunk;
 mod agent_tools;
 mod agents;
 mod ai_review;
+mod ai_sessions;
 mod annotate;
 mod ansi;
 mod beans;
@@ -694,6 +695,9 @@ mod window_tests_mcp_clients;
 
 #[cfg(test)]
 mod window_tests_ai_sessions;
+
+#[cfg(test)]
+mod window_tests_ai_saved;
 
 // The stand-in harness of these tests is a PowerShell script, so they run on Windows only.
 #[cfg(all(test, windows))]
@@ -2810,3 +2814,17 @@ mod window_tests_t0553;
 
 #[cfg(all(test, windows))]
 mod window_tests_data;
+
+mod markdown;
+
+#[cfg(test)]
+mod window_tests_ai_markdown;
+
+#[cfg(test)]
+mod window_tests_ai_actions;
+
+#[cfg(test)]
+mod database_data_export_tests;
+
+#[cfg(test)]
+mod window_tests_database_export;

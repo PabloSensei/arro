@@ -49,6 +49,16 @@ fn summary(input: &Value) -> String {
 }
 
 impl Transcript {
+    /// A transcript read back from the saved file: no turn is running or streaming.
+    pub(crate) fn restored(title: Option<String>, items: Vec<Item>) -> Self {
+        Self {
+            items,
+            title,
+            running: false,
+            streaming: false,
+        }
+    }
+
     fn tool_mut(&mut self, wanted: &str) -> Option<&mut Item> {
         let mut tools = self.items.iter_mut().rev();
         tools.find(|item| matches!(item, Item::Tool { id, .. } if id == wanted))

@@ -1,5 +1,5 @@
 //! Where the declaration of the symbol at the caret lies. A row that inlines the symbol is
-//! offered only when its declaration is in the sources of the project.
+//! left out only when its declaration is known to lie outside the sources of the project.
 
 use ::platform;
 use lang_api::{Confidence, NavigationKind, NavigationQuery, SourceSpan, ask};
@@ -18,14 +18,17 @@ pub(crate) enum Declaration {
     /// The language names places, and none of them is a file of the project: a class of a
     /// library or of the JDK.
     Library,
-    /// The language names no place, or it did not answer.
+    /// The language names no place, or it did not answer. A server row of an inline keeps its
+    /// place: the server offered it itself.
     Unknown,
 }
 
 impl Declaration {
-    /// Whether a row that inlines the symbol is offered.
+    /// Whether a row that inlines the symbol is offered. Only a declaration that is known to
+    /// lie outside the project forbids the row; an empty answer keeps it, because the server
+    /// offered the row itself and its own answer decides nothing here.
     pub(crate) fn offers_inline(self) -> bool {
-        matches!(self, Self::Unasked | Self::Project)
+        matches!(self, Self::Unasked | Self::Project | Self::Unknown)
     }
 }
 
