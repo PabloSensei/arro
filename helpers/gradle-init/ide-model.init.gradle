@@ -28,13 +28,20 @@ def compileConfigurationOf = { set ->
     if (set.hasProperty('compileClasspathConfigurationName')) {
         return set.compileClasspathConfigurationName
     }
-    return set.compileConfigurationName
+    if (set.hasProperty('compileConfigurationName')) {
+        return set.compileConfigurationName
+    }
+    // An Android source set has no compilation configurations of the Java plugin.
+    return null
 }
 def runtimeConfigurationOf = { set ->
     if (set.hasProperty('runtimeClasspathConfigurationName')) {
         return set.runtimeClasspathConfigurationName
     }
-    return set.runtimeConfigurationName
+    if (set.hasProperty('runtimeConfigurationName')) {
+        return set.runtimeConfigurationName
+    }
+    return null
 }
 
 // The folders a source set writes its classes to. Before Gradle 4.0 a set has one folder;
@@ -232,31 +239,111 @@ def withFilesOf = { List entries, classpath, Set ownOutput, List problems ->
     entries
 }
 
+// The folders of one source directory set an Android source set has, or none when the
+// plugin of that version does not have it. `hasProperty` asks the decorated object, so a
+// missing property is a plain empty list rather than a failed build.
+def androidSrcDirsOf = { set, String name ->
+    try {
+        if (!set.hasProperty(name)) {
+            return []
+        }
+        def source = set.getProperty(name)
+        if (source == null || !source.hasProperty('srcDirs')) {
+            return []
+        }
+        def dirs = source.srcDirs
+        return dirs == null ? [] : dirs*.path.sort()
+    } catch (Exception ignored) {
+        return []
+    }
+}
+
+// An Android source set keeps Java and Kotlin sources apart from resources and has no
+// output folders or classpath configurations of the Java plugin.
+def androidSetOf = { set ->
+    def javaRoots = androidSrcDirsOf(set, 'java')
+    def kotlinRoots = androidSrcDirsOf(set, 'kotlin')
+    def sourceRoots = (javaRoots + kotlinRoots).unique().sort()
+    def resourceRoots = (androidSrcDirsOf(set, 'resources') + androidSrcDirsOf(set, 'res')).unique().sort()
+    [
+        name: set.name,
+        sourceRoots: sourceRoots,
+        allSourceRoots: (sourceRoots + resourceRoots).unique().sort(),
+        resourceRoots: resourceRoots,
+        classesDirs: [],
+        resourcesDir: null,
+        compileClasspath: [],
+        runtimeClasspath: [],
+        compileClasspathConfigurationName: null,
+        runtimeClasspathConfigurationName: null,
+    ]
+}
+
+// The source sets of an Android plugin, empty when the extension or its sets are not
+// available (an old AGP or another plugin that shadows the name).
+def androidSourceSetsOf = { project, List problems ->
+    def android = null
+    try {
+        android = project.extensions.findByName('android')
+    } catch (Exception e) {
+        problems << e.message
+        return []
+    }
+    if (android == null) {
+        return []
+    }
+    try {
+        if (!android.hasProperty('sourceSets')) {
+            return []
+        }
+        def sets = android.sourceSets
+        if (sets == null) {
+            return []
+        }
+        return sets.toList().collect { set -> androidSetOf(set) }
+    } catch (Exception e) {
+        problems << e.message
+        return []
+    }
+}
+
 def describe = { project ->
     def problems = []
-    def sourceSets = project.extensions.findByName('sourceSets')
-    def sourceSetList = sourceSets == null ? [] : sourceSets.toList()
-    def sets = sourceSetList.collect { set ->
-        def ownOutput = classesDirsOf(set) as Set
-        if (set.output.resourcesDir != null) {
-            ownOutput << set.output.resourcesDir.path
+    def sourceSets = null
+    try {
+        sourceSets = project.extensions.findByName('sourceSets')
+    } catch (Exception e) {
+        problems << e.message
+    }
+    def isAndroid = project.plugins.hasPlugin('com.android.application') || project.plugins.hasPlugin('com.android.library')
+    def sourceSetList = []
+    def sets = []
+    if (sourceSets != null) {
+        sourceSetList = sourceSets.toList()
+        sets = sourceSetList.collect { set ->
+            def ownOutput = classesDirsOf(set) as Set
+            if (set.output.resourcesDir != null) {
+                ownOutput << set.output.resourcesDir.path
+            }
+            [
+                name: set.name,
+                sourceRoots: set.allJava.srcDirs*.path.sort(),
+                allSourceRoots: set.allSource.srcDirs*.path.sort(),
+                resourceRoots: set.resources.srcDirs*.path.sort(),
+                classesDirs: classesDirsOf(set),
+                resourcesDir: set.output.resourcesDir?.path,
+                compileClasspath: withFilesOf(
+                    classpathOf(project, compileConfigurationOf(set), problems),
+                    set.compileClasspath, ownOutput, problems),
+                runtimeClasspath: withFilesOf(
+                    classpathOf(project, runtimeConfigurationOf(set), problems),
+                    set.runtimeClasspath, ownOutput, problems),
+                compileClasspathConfigurationName: compileConfigurationOf(set),
+                runtimeClasspathConfigurationName: runtimeConfigurationOf(set),
+            ]
         }
-        [
-            name: set.name,
-            sourceRoots: set.allJava.srcDirs*.path.sort(),
-            allSourceRoots: set.allSource.srcDirs*.path.sort(),
-            resourceRoots: set.resources.srcDirs*.path.sort(),
-            classesDirs: classesDirsOf(set),
-            resourcesDir: set.output.resourcesDir?.path,
-            compileClasspath: withFilesOf(
-                classpathOf(project, compileConfigurationOf(set), problems),
-                set.compileClasspath, ownOutput, problems),
-            runtimeClasspath: withFilesOf(
-                classpathOf(project, runtimeConfigurationOf(set), problems),
-                set.runtimeClasspath, ownOutput, problems),
-            compileClasspathConfigurationName: compileConfigurationOf(set),
-            runtimeClasspathConfigurationName: runtimeConfigurationOf(set),
-        ]
+    } else {
+        sets = androidSourceSetsOf(project, problems)
     }
     [
         path: project.path,
@@ -267,6 +354,9 @@ def describe = { project ->
         plugins: [
             java: project.plugins.hasPlugin('java'),
             kotlin: project.plugins.hasPlugin('org.jetbrains.kotlin.jvm'),
+            android: isAndroid,
+            androidApp: project.plugins.hasPlugin('com.android.application'),
+            androidLibrary: project.plugins.hasPlugin('com.android.library'),
         ],
         sourceSets: sets,
         dependencies: dependencyTreesOf(project, sourceSetList, problems),

@@ -11,6 +11,7 @@ use database::{
     Column, DataModel, Dialect, PageQuery, Plan, RowKind, SourceId, Table, TableKind, TableRef,
     Value, csv, identifying_columns, insert_literal, tsv,
 };
+use serde_json::Value as Json;
 use ui_kit::gpui::{
     DispatchPhase, ListHorizontalSizingBehavior, Modifiers, MouseMoveEvent, MouseUpEvent,
     ScrollStrategy, canvas, point,
@@ -251,6 +252,146 @@ fn filled(row: &[Option<Value>], empty: Value) -> Vec<Value> {
     row.iter()
         .map(|cell| cell.clone().unwrap_or_else(|| empty.clone()))
         .collect()
+}
+
+/// The format of Export Data: the whole table as a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DataExportFormat {
+    Csv,
+    Tsv,
+    Json,
+}
+
+impl DataExportFormat {
+    /// The name of the format, as the Export Data submenu offers it.
+    fn title(self) -> &'static str {
+        match self {
+            Self::Csv => "CSV",
+            Self::Tsv => "TSV",
+            Self::Json => "JSON",
+        }
+    }
+
+    /// The suffix of the file that the format writes.
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Csv => "csv",
+            Self::Tsv => "tsv",
+            Self::Json => "json",
+        }
+    }
+}
+
+/// The default name of an export: the table and the suffix of the format.
+pub(crate) fn export_file_name(table: &str, format: DataExportFormat) -> String {
+    let name = if table.is_empty() { "data" } else { table };
+    format!("{name}.{}", format.extension())
+}
+
+/// The whole table as the text of `format`: the columns first in CSV and TSV, and one
+/// object by column for every row in JSON.
+pub(crate) fn render_data_export(
+    format: DataExportFormat,
+    columns: &[Column],
+    rows: &[Vec<Value>],
+) -> String {
+    match format {
+        DataExportFormat::Csv => {
+            if columns.is_empty() {
+                String::new()
+            } else {
+                csv(columns, rows)
+            }
+        }
+        DataExportFormat::Tsv => render_tsv(columns, rows),
+        DataExportFormat::Json => render_json(columns, rows),
+    }
+}
+
+/// One field of a TSV file: a backslash, a tab and a line break are written as escapes, so
+/// a value stays on its row and in its column.
+fn tsv_field(text: &str) -> String {
+    let mut field = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => field.push_str("\\\\"),
+            '\t' => field.push_str("\\t"),
+            '\n' => field.push_str("\\n"),
+            '\r' => field.push_str("\\r"),
+            other => field.push(other),
+        }
+    }
+    field
+}
+
+fn render_tsv(columns: &[Column], rows: &[Vec<Value>]) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let mut text = String::new();
+    let names: Vec<String> = columns
+        .iter()
+        .map(|column| tsv_field(&column.name))
+        .collect();
+    text.push_str(&names.join("\t"));
+    text.push('\n');
+    for row in rows {
+        let fields: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, _)| {
+                let value = row.get(index).unwrap_or(&Value::Null);
+                tsv_field(&value.text())
+            })
+            .collect();
+        text.push_str(&fields.join("\t"));
+        text.push('\n');
+    }
+    text
+}
+
+fn render_json(columns: &[Column], rows: &[Vec<Value>]) -> String {
+    if rows.is_empty() {
+        return "[]\n".to_owned();
+    }
+    let mut text = String::from("[\n");
+    for (index, row) in rows.iter().enumerate() {
+        if index > 0 {
+            text.push_str(",\n");
+        }
+        text.push('{');
+        for (column_index, column) in columns.iter().enumerate() {
+            if column_index > 0 {
+                text.push_str(", ");
+            }
+            text.push_str(&Json::from(column.name.clone()).to_string());
+            text.push_str(": ");
+            let value = row.get(column_index).unwrap_or(&Value::Null);
+            text.push_str(&json_cell(value).to_string());
+        }
+        text.push('}');
+    }
+    text.push_str("\n]\n");
+    text
+}
+
+/// One cell as JSON: a number stays a number, a missing value is `null`, and a value whose
+/// number JSON cannot carry, such as NaN, keeps the text of the table.
+fn json_cell(value: &Value) -> Json {
+    match value {
+        Value::Null => Json::Null,
+        Value::Integer(integer) => Json::from(*integer),
+        Value::Decimal(decimal) => decimal
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map_or_else(|| Json::from(decimal.clone()), Json::Number),
+        Value::Real(real) => serde_json::Number::from_f64(*real)
+            .map_or_else(|| Json::from(real.to_string()), Json::Number),
+        Value::Boolean(boolean) => Json::from(*boolean),
+        other => Json::from(other.text()),
+    }
 }
 
 pub struct DatabaseDataView {
@@ -1523,6 +1664,69 @@ impl DatabaseDataView {
         )));
     }
 
+    /// The whole table as a file of `format`: the system save dialog picks its path, and
+    /// the text is written off the thread that draws the grid.
+    fn export_data(
+        &mut self,
+        format: DataExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let columns = self.model.columns().to_vec();
+        let rows: Vec<Vec<Value>> = (0..self.model.row_count())
+            .filter_map(|index| self.model.row(index))
+            .map(|row| {
+                (0..columns.len())
+                    .map(|column| row.cell(column).cloned().unwrap_or(Value::Null))
+                    .collect()
+            })
+            .collect();
+        if columns.is_empty() || rows.is_empty() {
+            if let Some(workspace) = self.workspace.upgrade() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.notify_user("Export Data", "Nothing to export", cx)
+                });
+            }
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let directory = workspace.read(cx).root().to_path_buf();
+        let name = export_file_name(&self.table.name, format);
+        let chosen = cx.prompt_for_new_path(&directory, Some(&name));
+        let text = render_data_export(format, &columns, &rows);
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(path))) = chosen.await else {
+                return;
+            };
+            let target = path.clone();
+            let write_target = target.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { std::fs::write(&write_target, text) })
+                .await;
+            this.update(cx, |view, cx| {
+                view.workspace
+                    .update(cx, |workspace, cx| match result {
+                        Ok(()) => workspace.notify_user(
+                            "Export Data",
+                            format!("Exported to {}", target.display()),
+                            cx,
+                        ),
+                        Err(error) => workspace.notify_error(
+                            "Export failed",
+                            format!("{}: {error}", target.display()),
+                            cx,
+                        ),
+                    })
+                    .ok();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn move_selection(&mut self, row_delta: isize, column_delta: isize, extend: bool) {
         let rows = self.model.row_count();
         let columns = self.model.columns().len();
@@ -1871,6 +2075,7 @@ impl DatabaseDataView {
                 None,
                 theme,
             )
+            .debug_selector(|| "database-data-menu".to_owned())
             .on_click(
                 cx.listener(|this, event: &ClickEvent, _, cx| this.menu(event.position(), cx)),
             ),
@@ -1886,13 +2091,27 @@ impl DatabaseDataView {
         panel.update(cx, |panel, cx| panel.data_cancel(source, ticket, cx));
     }
 
-    /// The menu of the grid and of a cell: the copy of the selected rows.
+    /// The menu of the grid and of a cell: the copy of the selected rows and the export of
+    /// the whole table.
     fn menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let view = cx.entity();
         let copy = view.clone();
         let insert = view.clone();
         let out = view.clone();
         let null = view.clone();
+        let export: Vec<MenuEntry> = [
+            DataExportFormat::Csv,
+            DataExportFormat::Tsv,
+            DataExportFormat::Json,
+        ]
+        .into_iter()
+        .map(|format| {
+            let view = view.clone();
+            MenuEntry::new(format.title(), move |window, cx| {
+                view.update(cx, |view, cx| view.export_data(format, window, cx));
+            })
+        })
+        .collect();
         let mut entries = vec![
             MenuEntry::new("Copy", move |_, cx| {
                 copy.update(cx, |view, cx| view.copy(cx));
@@ -1904,6 +2123,7 @@ impl DatabaseDataView {
             MenuEntry::new("Copy as CSV", move |_, cx| {
                 out.update(cx, |view, cx| view.copy_as_csv(cx));
             }),
+            MenuEntry::submenu("Export Data…", export),
         ];
         if !self.is_read_only() {
             entries.push(MenuEntry::separator());

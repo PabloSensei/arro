@@ -14,7 +14,7 @@ use workspace::{
     DATABASE_TOOL, DEBUG_TOOL, DOCUMENTATION_TOOL, DockSide, RUN_TOOL, TERMINAL_TOOL, Workspace,
 };
 
-use crate::agents::ASK_AI;
+use crate::agents::{ASK_AI, EXPLAIN_CODE, REVIEW_CODE};
 use crate::choice::{ChoiceDialog, DialogChoice};
 use crate::database_panel::ActiveDatabase;
 use crate::debug::{ActiveDebug, DebugPanel};
@@ -464,6 +464,8 @@ pub fn register(
     if let Err(error) = workspace.bind_command("ctrl-alt-shift-a", ASK_AI) {
         eprintln!("keymap: {ASK_AI}: {error}");
     }
+    workspace.register_command(EXPLAIN_CODE, "Explain Code", crate::agents::explain_code);
+    workspace.register_command(REVIEW_CODE, "Review Code", crate::agents::review_code);
     // Explain Plan of the SQL console: Ctrl+Shift+E is Recent Locations in the keymap.
     workspace.register_command(
         crate::database_panel::EXPLAIN_PLAN,

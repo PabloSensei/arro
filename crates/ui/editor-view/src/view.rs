@@ -1215,7 +1215,8 @@ pub struct EditorView {
     /// A save asked for while another one is writing: it starts when the write ends, with
     /// the text as it is then, so an older snapshot never lands after a newer one.
     save_again: bool,
-    /// The text and the format of the last save of this view that reached the disk.
+    /// The text and the format the file on disk has, set by a save of this view and by a
+    /// reload that took the disk text.
     last_saved: Option<(String, FileFormat)>,
     pending_caret: Option<(usize, usize)>,
     /// A file from a template: a save takes the spaces of its empty lines away.
@@ -3061,9 +3062,9 @@ impl EditorView {
         self.state.as_ref().map(EditorState::format)
     }
 
-    /// The text and the format of the last save of this view that reached the disk. A
-    /// view that takes over the text after a close shows what the file got, not the
-    /// buffer as it stood when the write started.
+    /// The text and the format the file on disk has, after a save of this view or a reload
+    /// that took the disk text. A view that takes over the text after a close shows what
+    /// the file got, not the buffer as it stood when the write started.
     pub fn saved_document(&self) -> Option<(String, FileFormat)> {
         self.last_saved.clone()
     }
@@ -3760,12 +3761,23 @@ impl EditorView {
                 let Some(state) = &mut this.state else {
                     return;
                 };
+                // The disk now holds the text and the format the buffer took, so a pane
+                // that takes the tab over after it closes shows these, not an older save.
+                let disk = |state: &EditorState| {
+                    (!state.is_dirty()).then(|| (state.text(), state.format()))
+                };
                 if forced {
                     let change = state.reload_from_disk(decoded);
+                    if let Some(saved) = disk(state) {
+                        this.last_saved = Some(saved);
+                    }
                     return this.changed(change, cx);
                 }
                 match state.reload(decoded) {
                     Ok(change) => {
+                        if let Some(saved) = disk(state) {
+                            this.last_saved = Some(saved);
+                        }
                         let external = change.is_some().then_some(before).flatten();
                         this.changed(change, cx);
                         if let Some(bytes) = external {

@@ -44,21 +44,40 @@ def configureTest = { test ->
 }
 
 if (listener != null) {
-    allprojects {
+    def listenerProjects = new LinkedHashSet()
+    allprojects { project ->
         // A dependency and not a classpath of its own: setting the classpath here would fix it
-        // before the test suite plugin fills it in.
-        plugins.withId('java') {
-            // `testRuntimeOnly` came with Gradle 3.4; `testRuntime` is its name before that.
-            def testConfig = configurations.findByName('testRuntimeOnly') != null ? 'testRuntimeOnly' : 'testRuntime'
-            if (configurations.findByName(testConfig) != null) {
-                dependencies.add(testConfig, files(listener))
+        // before the test suite plugin fills it in. Android modules have no `java` plugin;
+        // their own plugin brings the same test runtime configuration.
+        def addListener = { pluginId ->
+            project.plugins.withId(pluginId) {
+                if (!listenerProjects.contains(project.path)) {
+                    // `testRuntimeOnly` came with Gradle 3.4; `testRuntime` is its name before that.
+                    def testConfig = project.configurations.findByName('testRuntimeOnly') != null ? 'testRuntimeOnly' : 'testRuntime'
+                    if (project.configurations.findByName(testConfig) != null) {
+                        project.dependencies.add(testConfig, files(listener))
+                        listenerProjects.add(project.path)
+                    }
+                }
             }
         }
+        addListener('java')
+        addListener('com.android.application')
+        addListener('com.android.library')
         def tests = tasks.withType(Test)
         if (lazyTasks) {
             tests.configureEach(configureTest)
         } else {
             tests.all(configureTest)
+        }
+    }
+    // A plugin may not have a configuration of those names, or may create it after it is
+    // applied: the listener then goes directly on the classpath of the project's Test tasks.
+    gradle.taskGraph.whenReady { graph ->
+        graph.allTasks.each { task ->
+            if (task instanceof Test && !listenerProjects.contains(task.project.path)) {
+                task.classpath = task.classpath + task.project.files(listener)
+            }
         }
     }
 }

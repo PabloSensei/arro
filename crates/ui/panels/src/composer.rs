@@ -32,6 +32,13 @@ impl Composer {
         self.chosen = 0;
     }
 
+    /// Replaces the draft with a prepared request, as Explain Code and Review Code do.
+    pub fn prefill(&mut self, text: &str) {
+        self.text.clear();
+        self.text.push_str(text);
+        self.chosen = 0;
+    }
+
     pub fn backspace(&mut self) {
         self.text.pop();
         self.chosen = 0;

@@ -1320,6 +1320,56 @@ mod tests {
         assert!(PROFILE_SCRIPT.contains("jvmArgs flag"));
     }
 
+    /// Android projects apply no `java` plugin and have no Java `sourceSets` extension:
+    /// the model reads `android.sourceSets` instead and leaves Java-only fields empty.
+    #[test]
+    fn the_init_script_reads_the_android_source_sets_too() {
+        assert!(INIT_SCRIPT.contains("project.extensions.findByName('android')"));
+        assert!(INIT_SCRIPT.contains("android.hasProperty('sourceSets')"));
+        assert!(INIT_SCRIPT.contains("project.plugins.hasPlugin('com.android.application')"));
+        assert!(INIT_SCRIPT.contains("project.plugins.hasPlugin('com.android.library')"));
+        assert!(INIT_SCRIPT.contains("androidSrcDirsOf(set, 'java')"));
+        assert!(INIT_SCRIPT.contains("androidSrcDirsOf(set, 'kotlin')"));
+        assert!(INIT_SCRIPT.contains("androidSrcDirsOf(set, 'res')"));
+    }
+
+    /// An Android report has no Java output folders or classpath configurations. Its
+    /// source and resource roots still become a unit of the model.
+    #[test]
+    fn an_android_report_keeps_its_sources_and_resources() {
+        let report = r#"{
+          "schema": 1, "tool": "gradle", "toolVersion": "9.5.1", "javaVersion": "17",
+          "project": {
+            "path": ":app", "name": "app", "projectDir": "C:/p/app",
+            "buildFile": "C:/p/app/build.gradle", "buildDir": "C:/p/app/build",
+            "plugins": {"java": false, "kotlin": false, "android": true,
+                        "androidApp": true, "androidLibrary": false},
+            "sourceSets": [{
+              "name": "main",
+              "sourceRoots": ["C:/p/app/src/main/java", "C:/p/app/src/main/kotlin"],
+              "allSourceRoots": ["C:/p/app/src/main/java", "C:/p/app/src/main/kotlin",
+                                 "C:/p/app/src/main/res", "C:/p/app/src/main/resources"],
+              "resourceRoots": ["C:/p/app/src/main/res", "C:/p/app/src/main/resources"],
+              "classesDirs": [], "resourcesDir": null,
+              "compileClasspath": [], "runtimeClasspath": [],
+              "compileClasspathConfigurationName": null,
+              "runtimeClasspathConfigurationName": null
+            }],
+            "dependencies": {}, "problems": []
+          }
+        }"#;
+        let model = parse_reports(&[report.as_bytes().to_vec()], Path::new("C:/p")).unwrap();
+        let main = model.module(":app").unwrap().unit(MAIN_UNIT).unwrap();
+
+        let sources = ["C:/p/app/src/main/java", "C:/p/app/src/main/kotlin"];
+        assert_eq!(main.source_roots, sources.map(PathBuf::from));
+        let resources = ["C:/p/app/src/main/res", "C:/p/app/src/main/resources"];
+        assert_eq!(main.resource_roots, resources.map(PathBuf::from));
+        assert!(main.output_dirs.is_empty());
+        assert!(main.compile_paths.is_empty());
+        assert!(main.runtime_paths.is_empty());
+    }
+
     #[test]
     fn reports_of_all_projects_form_one_model() {
         let model = model();

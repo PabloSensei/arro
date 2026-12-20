@@ -4,11 +4,12 @@
 use std::collections::VecDeque;
 use std::env::temp_dir;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Once};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use agent_core::{AgentError, AgentEvent, AgentSession, Harness, SessionStatus, Surface};
 use crossbeam_channel::{Receiver, Sender, bounded, select, unbounded};
@@ -31,8 +32,13 @@ const CLAUDE_ENTER_DELAY: Duration = Duration::from_millis(300);
 /// Codex reads a paste key by key. Past this size the text goes through a file.
 const CODEX_PROMPT_LIMIT: usize = 16 * 1024;
 const QUEUE: usize = 64;
+/// The name of the folder of a prompt too long to type, in the system temporary folder.
+const AGENT_DIRECTORY: &str = "ide-agent-";
+/// A prompt folder older than this belongs to a session that died before its cleanup.
+const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(1);
+static SWEEP: Once = Once::new();
 
 pub(crate) struct Rules {
     pub(crate) harness: Harness,
@@ -50,6 +56,7 @@ pub(crate) struct PtySession {
 
 impl PtySession {
     pub(crate) fn start(terminal: Arc<TerminalSession>, rules: Rules) -> Result<Self, AgentError> {
+        sweep_stale();
         let (events, stream) = unbounded();
         let (commands, inbox) = bounded(QUEUE);
         let accepts_prompts = rules.prompts;
@@ -115,7 +122,7 @@ struct Worker {
     /// When the current run of output began.
     burst: Option<Instant>,
     /// For prompts too long to type. Removed with the session.
-    directory: Option<PathBuf>,
+    directory: Option<PromptDirectory>,
 }
 
 impl Worker {
@@ -271,14 +278,8 @@ impl Worker {
         if self.rules.harness != Harness::Codex || text.len() <= CODEX_PROMPT_LIMIT {
             return Ok(text.to_string());
         }
-        let directory = temp_dir().join(format!(
-            "ide-agent-{}-{}",
-            std::process::id(),
-            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&directory)?;
-        let file = directory.join("prompt.md");
-        fs::write(&file, text)?;
+        let directory = PromptDirectory::new(&temp_dir())?;
+        let file = directory.write(text)?;
         self.directory = Some(directory);
         Ok(format!("Follow the prompt in the file {}", file.display()))
     }
@@ -331,8 +332,120 @@ impl Worker {
         };
         self.set_status(status);
         self.emit(AgentEvent::Exited(code));
-        if let Some(directory) = self.directory.take() {
-            let _ = fs::remove_dir_all(directory);
+        // The folder goes as soon as the session is over, not only when the worker is dropped.
+        self.directory = None;
+    }
+}
+
+/// The folder of a prompt too long to type. The session removes it when it ends, whatever
+/// way it ends; a folder that stays because a harness still holds a file goes with the sweep
+/// of a later run.
+struct PromptDirectory {
+    path: PathBuf,
+}
+
+impl PromptDirectory {
+    fn new(base: &Path) -> io::Result<Self> {
+        let path = base.join(format!(
+            "{AGENT_DIRECTORY}{}-{}",
+            std::process::id(),
+            NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&path)?;
+        Ok(Self { path })
+    }
+
+    fn write(&self, text: &str) -> io::Result<PathBuf> {
+        let file = self.path.join("prompt.md");
+        fs::write(&file, text)?;
+        Ok(file)
+    }
+}
+
+impl Drop for PromptDirectory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Removes the prompt folders of sessions that died before their cleanup, once per process.
+fn sweep_stale() {
+    SWEEP.call_once(|| sweep_stale_in(&temp_dir(), SystemTime::now(), STALE_AFTER));
+}
+
+fn sweep_stale_in(base: &Path, now: SystemTime, stale_after: Duration) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(AGENT_DIRECTORY)
+        {
+            continue;
         }
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        let Ok(modified) = metadata.modified() else {
+            continue;
+        };
+        if !metadata.is_dir() || !is_stale(modified, now, stale_after) {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
+fn is_stale(modified: SystemTime, now: SystemTime, stale_after: Duration) -> bool {
+    now.duration_since(modified)
+        .is_ok_and(|age| age >= stale_after)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompt_folder_goes_when_its_guard_goes() {
+        let base = test_support::TempDir::new("agent-prompt");
+        let directory = PromptDirectory::new(base.path()).expect("a prompt folder");
+        let name = directory
+            .path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(name.starts_with(AGENT_DIRECTORY), "{name}");
+        let file = directory.write("a long prompt").expect("a prompt file");
+        assert!(file.is_file());
+        let path = directory.path.clone();
+        drop(directory);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_folder_just_made_is_not_stale() {
+        let now = SystemTime::now();
+        assert!(!is_stale(now, now, STALE_AFTER));
+        let old = now - STALE_AFTER - Duration::from_secs(1);
+        assert!(is_stale(old, now, STALE_AFTER));
+    }
+
+    #[test]
+    fn folders_of_dead_sessions_go_and_other_names_stay() {
+        let base = test_support::TempDir::new("agent-sweep");
+        let dead = base.path().join(format!("{AGENT_DIRECTORY}1-1"));
+        let other = base.path().join("other");
+        for path in [&dead, &other] {
+            fs::create_dir_all(path).expect("a folder");
+        }
+        fs::write(dead.join("prompt.md"), "text").expect("a prompt file");
+        // The clock moves past the stale age instead of the folder age: the file system
+        // cannot make a folder older without help.
+        sweep_stale_in(base.path(), SystemTime::now() + STALE_AFTER, STALE_AFTER);
+        assert!(!dead.exists());
+        assert!(other.exists());
     }
 }
