@@ -3591,6 +3591,7 @@ impl EditorView {
     }
 
     /// Asks the actions of the save about the current text, then finishes the save.
+    #[allow(clippy::too_many_arguments)]
     fn start_save_actions(
         &mut self,
         version: u64,
@@ -3684,6 +3685,7 @@ impl EditorView {
 
     /// The language answered or the wait is over: the edits of the save go into the
     /// buffer as one undo step, then the text is written.
+    #[allow(clippy::too_many_arguments)]
     fn finish_save_result(
         &mut self,
         version: u64,
@@ -3716,10 +3718,8 @@ impl EditorView {
                     .as_mut()
                     .and_then(|state| state.apply_save_action_edits(edits));
                 if change.is_some() {
-                    if format_applied {
-                        if let Some(state) = self.state.as_mut() {
-                            state.merge_last_undo(2);
-                        }
+                    if format_applied && let Some(state) = self.state.as_mut() {
+                        state.merge_last_undo(2);
                     }
                     self.changed(change, cx);
                     self.scroll_top = scroll.0;

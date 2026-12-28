@@ -564,7 +564,7 @@ async fn removed_import_entries(
     let Ok(Some(actions)) = actions else {
         return Vec::new();
     };
-    let mut changes: HashMap<Uri, Vec<lsp::TextEdit>> = HashMap::new();
+    let mut changes: Vec<(Uri, Vec<lsp::TextEdit>)> = Vec::new();
     for action in actions {
         let lsp::CodeActionOrCommand::CodeAction(action) = action else {
             continue;
@@ -582,14 +582,17 @@ async fn removed_import_entries(
             continue;
         };
         for (uri, edits) in edit.changes.into_iter().flatten() {
-            changes.entry(uri).or_default().extend(edits);
+            match changes.iter_mut().find(|(known, _)| *known == uri) {
+                Some((_, known)) => known.extend(edits),
+                None => changes.push((uri, edits)),
+            }
         }
     }
     if changes.is_empty() {
         return Vec::new();
     }
     let change = workspace_change(lsp::WorkspaceEdit {
-        changes: Some(changes),
+        changes: Some(changes.into_iter().collect()),
         ..lsp::WorkspaceEdit::default()
     });
     vec![ActionEntry {

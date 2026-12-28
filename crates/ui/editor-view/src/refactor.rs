@@ -241,13 +241,12 @@ fn introduced_rename_place(
         if start == end {
             continue;
         }
-        if wanted.is_some_and(|(from, to)| *start < to && from < *end) || wanted.is_none() {
-            if let Some(name) = new_text.trim_start().split(|c: char| !is_word(c)).next()
-                && !name.is_empty()
-            {
-                target = Some((position, name.to_owned()));
-                break;
-            }
+        if wanted.is_none_or(|(from, to)| *start < to && from < *end)
+            && let Some(name) = new_text.trim_start().split(|c: char| !is_word(c)).next()
+            && !name.is_empty()
+        {
+            target = Some((position, name.to_owned()));
+            break;
         }
     }
     let (target, name) = target?;
