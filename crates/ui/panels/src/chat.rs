@@ -38,6 +38,7 @@ impl AgentsPanel {
             .or_else(|| self.editor_selection(cx));
         let parts = Composer::parts(&text, &self.root, selection);
         if self.deliver(&parts, cx) {
+            self.composer.remember(&text);
             self.composer.take();
         }
     }
@@ -147,6 +148,12 @@ impl AgentsPanel {
             "enter" => self.send(cx),
             "up" if !candidates.is_empty() => self.composer.move_choice(-1, candidates.len()),
             "down" if !candidates.is_empty() => self.composer.move_choice(1, candidates.len()),
+            "up" if !control && !modifiers.alt => {
+                self.composer.history_previous();
+            }
+            "down" if !control && !modifiers.alt => {
+                self.composer.history_next();
+            }
             "escape"
                 if self
                     .active_entry()
@@ -191,6 +198,24 @@ impl AgentsPanel {
         };
         let open = self.expanded.contains(id);
         let key = id.clone();
+        let has_output = output.as_deref().is_some_and(|text| !text.is_empty());
+        let copy_text = if has_output {
+            output.clone().unwrap_or_default()
+        } else {
+            input.clone()
+        };
+        let note = if has_output {
+            "The tool output is on the clipboard"
+        } else {
+            "The tool input is on the clipboard"
+        };
+        let copy = text_button(("chat-tool-copy", index), "Copy", theme)
+            .flex_none()
+            .debug_selector(move || format!("chat-tool-copy-{index}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_to_clipboard(copy_text.clone(), note, cx)
+            }));
         let header = div()
             .id(("chat-tool", index))
             .flex()
@@ -217,7 +242,8 @@ impl AgentsPanel {
                     .truncate()
                     .text_color(theme.text_secondary)
                     .child(input.clone()),
-            );
+            )
+            .child(copy);
         let details = open.then(|| {
             let shown = output.clone().unwrap_or_default();
             div()
@@ -627,7 +653,24 @@ impl AgentsPanel {
                 .child(text.to_string())
         };
         match item {
-            Item::User(text) => bubble(text, theme.selection_inactive),
+            Item::User(text) => {
+                let copy_text = text.clone();
+                let copy = text_button(("chat-copy-user", index), "Copy", theme)
+                    .debug_selector(move || format!("chat-copy-user-{index}"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_to_clipboard(
+                            copy_text.clone(),
+                            "The message is on the clipboard",
+                            cx,
+                        )
+                    }));
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(SPACE_XS))
+                    .child(div().flex().justify_end().child(copy))
+                    .child(bubble(text, theme.selection_inactive))
+            }
             Item::Agent(text) => self.agent_message(text, index, theme, cx),
             Item::Tool { .. } => self.tool_row(item, index, theme, cx),
             Item::Permission { .. } => self.permission_card(item, theme, cx),

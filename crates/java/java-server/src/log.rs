@@ -1,7 +1,7 @@
 //! The messages of the language server, as the Show Log button shows them.
 //!
-//! The sidecar keeps the stderr of the JVM in its own file. The errors of an import and
-//! the other messages of the server come over the protocol, so they land here. A writer
+//! The sidecar keeps the stderr of the server in its own file. The errors of an import
+//! and the other messages of the server come over the protocol, so they land here. A writer
 //! thread keeps the thread that reads the protocol free of disk waits; when its queue is
 //! full the lines are dropped, and the file says how many.
 
@@ -14,10 +14,10 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// The log that Show Log opens, next to the stderr of the JVM.
-pub(crate) const MESSAGES_LOG: &str = "jdtls-messages.log";
+/// The log that Show Log opens, next to the stderr of the server.
+pub(crate) const MESSAGES_LOG: &str = "arro-jls-messages.log";
 /// The log of the previous start, kept beside the current one after a rotation.
-pub(crate) const ROTATED_LOG: &str = "jdtls-messages.1.log";
+pub(crate) const ROTATED_LOG: &str = "arro-jls-messages.1.log";
 /// The log rotates before the next write once it is this large.
 pub(crate) const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 
@@ -50,7 +50,7 @@ impl ServerLog {
         let writer_dropped = dropped.clone();
         let log_path = path.to_path_buf();
         let writer = thread::Builder::new()
-            .name("jdtls-messages".to_owned())
+            .name("arro-jls-messages".to_owned())
             .spawn(move || run(&log_path, &mut file, &mut size, receiver, writer_dropped))?;
         Ok(Self {
             sender,
@@ -65,7 +65,7 @@ impl ServerLog {
         self.send(Event::Line(line));
     }
 
-    /// A block of output under a heading, such as the stderr of the JVM.
+    /// A block of output under a heading, such as the stderr of the server.
     pub(crate) fn section(&self, heading: &str, text: &str) {
         let mut block = String::with_capacity(heading.len() + text.len() + 2);
         block.push_str(heading);

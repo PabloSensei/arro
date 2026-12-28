@@ -8,7 +8,7 @@ An early preview for Windows 11 x86-64. Arro is not ready for everyday work yet:
 features change, and settings and data may move between versions. Most of Arro's
 code is written by AI and reviewed by a human.
 
-This folder holds arro.exe, arro-mcp.exe, helpers/, tools/, run-arro.cmd, this file,
+This folder holds arro.exe, arro-mcp.exe, helpers/, tools/, this file,
 THIRD-PARTY.txt and NOTICE.txt. There is no installer: unpack the folder anywhere.
 Arro keeps its settings, plugins, state, caches and logs outside this folder, in
 %APPDATA%\Arro and %LOCALAPPDATA%\Arro.
@@ -16,11 +16,10 @@ Arro keeps its settings, plugins, state, caches and logs outside this folder, in
 What is in the folder
 ---------------------
 
-  arro.exe         the Arro program; it finds the JDK, jdtls and java-debug itself;
+  arro.exe         the Arro program; it finds arro-jls and a project JDK itself;
   arro-mcp.exe     the tools of Arro for an agent outside the window, over MCP;
   helpers/         jar files for the project's JVM: maven-ext.jar and ide-test-listener.jar;
-  tools/           jdtls 1.63.0 and java-debug 0.60.0, ready to use;
-  run-arro.cmd     an optional starter that sets the same paths as variables;
+  tools/           arro-jls 0.2.0, the Java language server, and its license;
   README.txt       this file;
   THIRD-PARTY.txt  the third-party crates and their licenses;
   NOTICE.txt       notices and license texts of third-party components.
@@ -59,39 +58,24 @@ at build time.
 What you need besides this folder
 ---------------------------------
 
-Only a JDK for jdtls: JDK 25 or newer, which runs jdtls 1.63. jdtls and java-debug
-are already inside tools/, so they do not have to be installed separately. The JDK
-does not have to be the project's JDK: the project builds on its own JDK, and jdtls
-runs on the JDK 25+ that is found.
+Arro edits Java without a JDK: arro-jls, the language server, is inside tools\ and
+runs without a JVM. A project JDK, from 8 to 25, is needed to build, run, test and
+debug the project.
 
-Download Eclipse Temurin 25 for Windows x64 from
+Arro looks for the project JDK in this order: IDE_JAVA_HOME, the newest JDK installed
+under C:\Program Files\Amazon Corretto, C:\Program Files\Java,
+C:\Program Files\Eclipse Adoptium and %LOCALAPPDATA%\Programs, then JAVA_HOME. The
+version is read from the release file at the root of the JDK. Without a JDK, the
+editor, search, the project and the terminal work; building, running and debugging
+need a project JDK. Arro does not change JAVA_HOME: the project's Maven and Gradle see
+it as it is.
 
-  https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk
+The language server lives in
 
-The installer puts it in C:\Program Files\Eclipse Adoptium\jdk-25... by default.
-Arro searches that folder, C:\Program Files\Amazon Corretto, C:\Program Files\Java
-and %LOCALAPPDATA%\Programs, then JAVA_HOME when it is 25 or newer. A JDK named by
-IDE_JAVA_HOME wins over the search.
+  tools\arro-jls.exe
+  tools\arro-jls-LICENSE.txt
 
-Without a JDK 25+ Arro still starts: the editor, search, the project and the terminal
-work, while the Java features that need the server are unavailable. The status bar
-then says which piece was not found; a click on that line opens a balloon with a
-"Download JDK 25" link and a "Check again" button. Check again searches once more,
-and when the JDK is there it starts jdtls without restarting Arro.
-
-The bundled servers live in
-
-  tools\jdtls-1.63.0\
-  tools\vscode-java-debug-0.60.0\extension\server\com.microsoft.java.debug.plugin-0.53.2.jar
-
-arro.exe looks for them itself, in tools\ next to arro.exe first, then in the folder
-named by IDE_TOOLS, then in IDE_TOOLS\tools. Exact paths can be set with
-IDE_JDTLS_HOME and IDE_JAVA_DEBUG_PLUGIN, and the JDK for jdtls with IDE_JAVA_HOME; a
-variable that is set wins over the search. run-arro.cmd sets the same variables after
-its own search, so starting arro.exe directly, from a shortcut or from the taskbar
-works the same. jdtls needs the folders bin, features, plugins and config_win of its
-release on Windows; config_linux*, config_mac* and config_ss_* are not needed and are
-left out of this folder.
+arro.exe finds it next to itself, in tools\ next to arro.exe, or by IDE_ARRO_JLS.
 
 Starting
 --------
@@ -99,28 +83,13 @@ Starting
   arro.exe                    open the welcome screen; a double click works too;
   arro.exe C:\work\shop       open a project folder;
   arro.exe C:\work\shop\src\Main.java
-                              open a file in its folder;
-  run-arro.cmd                the same commands after a search for the tools;
-  run-arro.cmd --print-paths  print the paths that were found and exit.
+                              open a file in its folder.
 
-Variables that Arro reads, and that run-arro.cmd reads and sets:
+Variables that Arro reads:
 
-  IDE_JAVA_HOME          the JDK for jdtls, 25 or newer;
-  IDE_JDTLS_HOME         the jdtls folder;
-  IDE_JAVA_DEBUG_PLUGIN  the java-debug jar;
-  IDE_TOOLS              another folder with jdtls-* and vscode-java-debug-*;
-  JAVA_HOME              the project's JDK, used as is.
-
-The JDK for jdtls is chosen as follows: IDE_JAVA_HOME when it is set (taken as is,
-with a warning from run-arro.cmd when it is older than 25); otherwise the newest JDK 25+
-in C:\Program Files\Amazon Corretto\jdk*, C:\Program Files\Java\jdk*,
-C:\Program Files\Eclipse Adoptium\jdk* and %LOCALAPPDATA%\Programs\jdk*; then
-JAVA_HOME, only when it is 25+. The version is read from the release file at the root
-of the JDK. When no JDK 25+ is found, one line says why, and Arro starts without
-jdtls. Arro does not change JAVA_HOME: the project's Maven and Gradle see it as is.
-
-jdtls is the newest jdtls-* folder found, and java-debug is the newest plugin jar in
-the newest vscode-java-debug-* folder. Both are looked for next to arro.exe first.
+  IDE_ARRO_JLS           the arro-jls executable;
+  IDE_JAVA_HOME          the project's JDK;
+  JAVA_HOME              the project's JDK, used when nothing else is found.
 
 Features
 --------
@@ -151,7 +120,7 @@ Editor:
   * find and replace in a file, go to line, live templates;
   * completion, parameter info, hover, go to declaration and implementation,
     diagnostics, intentions, rename, find usages, refactorings and formatting
-    through jdtls;
+    through arro-jls;
   * delayed saving and undo/redo with grouped edits.
 
 Build, run and debug:
@@ -159,7 +128,7 @@ Build, run and debug:
   * Maven and Gradle: project sync, tasks, running the application and tests;
   * Run Test at Caret, Rerun Failed Tests, a console with ANSI colors;
   * breakpoints with conditions and hit counts, step over/into/out, resume,
-    evaluate, Attach to JVM and the breakpoint list, through java-debug.
+    evaluate, Attach to JVM and the breakpoint list.
 
 Git, terminal and services:
 
@@ -289,15 +258,13 @@ Licenses and third-party components
 
 Arro is free software under the GNU General Public License, version 3 or later;
 LICENSE.txt holds its text, and the source is at https://github.com/PabloSensei/arro.
-THIRD-PARTY.txt lists the crates with their
-versions and licenses. The bundled tools\jdtls-1.63.0 (EPL-2.0) and
-tools\vscode-java-debug-0.60.0 (the plugin is EPL-1.0 and the extension is MIT, with
-commons-io, RxJava and Reactive Streams inside) are listed there with links to their
-sources. The full EPL-2.0 text is in tools\jdtls-1.63.0\epl-2.0.html; the EPL-1.0
-and MIT texts of java-debug are in its extension\EPL-1.0.txt and extension\LICENSE.txt. NOTICE.txt holds those texts, the
-Lucide license for the icons, the intellij-community notice for the default keymap,
-the OFL texts of the Inter and JetBrains Mono fonts and, when conpty.dll and
-OpenConsole.exe are shipped, the MIT license of Windows Terminal.
+THIRD-PARTY.txt lists the crates with their versions and licenses. The bundled
+language server tools\arro-jls.exe (GPL-3.0-or-later) is listed there with a link to
+its source, and its license text is in tools\arro-jls-LICENSE.txt. NOTICE.txt holds
+that text, the JaCoCo and ASM notices of the coverage report helper, the Lucide
+license for the icons, the intellij-community notice for the default keymap, the OFL
+texts of the Inter and JetBrains Mono fonts and, when conpty.dll and OpenConsole.exe
+are shipped, the MIT license of Windows Terminal.
 
 IntelliJ IDEA and JetBrains are trademarks of JetBrains s.r.o. Arro is not affiliated
 with JetBrains; the build contains no JetBrains or IntelliJ IDEA logos.

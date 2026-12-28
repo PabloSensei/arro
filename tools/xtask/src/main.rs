@@ -14,6 +14,7 @@ mod helpers;
 mod icon_sets;
 mod icons;
 mod idea_keymap;
+mod java_server;
 mod layers;
 mod macos_keymap;
 mod notice;
@@ -56,9 +57,9 @@ commands:
                              the helper jars that run in project JVMs, needs a JDK;
                              the JaCoCo jars come from DIR or the local Maven repositories
   dist --out DIR [--symbols DIR] [--tools DIR] [--zip] [--deb] [--rpm] [--appimage] [--dmg] [--target windows|linux|macos]
-                             release Arro, helpers, jdtls, java-debug, README, run-arro.cmd
-                             and THIRD-PARTY.txt; the jdtls and java-debug archives come
-                             from --tools DIR, $IDE_CORPUS/tools by default; arro.pdb and
+                             release Arro, helpers, arro-jls, README and THIRD-PARTY.txt;
+                             the arro-jls archive comes from --tools DIR,
+                             $IDE_CORPUS/tools by default; arro.pdb and
                              arro.exe go to DIR-symbols/<commit> by default. --target linux
                              writes arro, tools, arro.desktop, the icon and install.sh, and
                              with --deb the arro_<version>_amd64.deb package, with --rpm

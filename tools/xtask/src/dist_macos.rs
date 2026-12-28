@@ -70,7 +70,12 @@ pub fn run(root: &Path, out: &Path, tools: Option<&Path>, zip: bool, dmg: bool) 
     // Contents/Resources/helpers, the tools in Contents/Resources/tools.
     let jacoco = dist::jacoco_lib(&tools)?;
     helpers::run_with(&root, &resources.join("helpers"), None, Some(&jacoco))?;
-    let java = dist::install_java_tools_macos(&resources, &tools)?;
+    let platform = if cfg!(target_arch = "aarch64") {
+        "macos-aarch64"
+    } else {
+        "macos-x86_64"
+    };
+    let java = dist::install_java_tools_for(&resources, &tools, platform)?;
     dist::install_coverage_agent(&resources, &tools)?;
     let triple = format!("{}-apple-darwin", env::consts::ARCH);
     dist::write_text(
@@ -87,11 +92,11 @@ pub fn run(root: &Path, out: &Path, tools: Option<&Path>, zip: bool, dmg: bool) 
     text.push_str(&macos_paths(&dist::java_notice(&java), &triple));
     dist::write_text(&resources.join("NOTICE.txt"), &text)?;
     dist::write_text(&resources.join("LICENSE.txt"), dist::PROJECT_LICENSE)?;
-    dist::write_text(
-        &java.debug.join("extension").join("EPL-1.0.txt"),
-        dist::EPL_1_0,
-    )?;
 
+    // Every executable in the bundle gets its ad-hoc signature before the bundle
+    // seals them; the language server and the MCP shim live under Resources.
+    sign_file(&resources.join("tools").join("arro-jls"))?;
+    sign_file(&resources.join(dist::mcp_file_name()))?;
     sign(&app)?;
     println!("dist: {} (commit {commit}, {date})", app.display());
     if zip {
@@ -359,7 +364,8 @@ fn icon_family(chunks: &[([u8; 4], &[u8])]) -> Vec<u8> {
 
 /// The texts of the Windows zip with the paths, the binary and the platform of the bundle.
 fn macos_paths(text: &str, triple: &str) -> String {
-    text.replace("arro.exe", BINARY)
+    text.replace("arro-jls.exe", "arro-jls")
+        .replace("arro.exe", BINARY)
         .replace("x86_64-pc-windows-msvc", triple)
         .replace('\\', "/")
 }
@@ -367,8 +373,15 @@ fn macos_paths(text: &str, triple: &str) -> String {
 /// Ad-hoc signing: the bundle is not notarized, so the first start needs the consent of
 /// the user, which the README explains.
 fn sign(app: &Path) -> Result {
+    sign_file(app)
+}
+
+fn sign_file(path: &Path) -> Result {
+    if !path.exists() {
+        return Ok(());
+    }
     let mut command = Command::new("codesign");
-    command.args(["--force", "--sign", "-"]).arg(app);
+    command.args(["--force", "--sign", "-"]).arg(path);
     check(&mut command)
 }
 
@@ -556,10 +569,10 @@ mod tests {
 
     #[test]
     fn the_windows_texts_get_the_paths_of_the_bundle() {
-        let text = "in tools\\jdtls-1.63.0 and arro.exe for x86_64-pc-windows-msvc";
+        let text = "in tools\\arro-jls.exe and arro.exe for x86_64-pc-windows-msvc";
         assert_eq!(
             macos_paths(text, "aarch64-apple-darwin"),
-            "in tools/jdtls-1.63.0 and arro for aarch64-apple-darwin"
+            "in tools/arro-jls and arro for aarch64-apple-darwin"
         );
     }
 

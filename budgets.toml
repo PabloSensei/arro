@@ -158,25 +158,11 @@ applies_from = "M11"
 reference = "Javelin warm p95 0.6 ms, after_edit 39.6 ms on 540 KB (measured, other code)"
 
 [[metric]]
-id = "completion_jdtls_p95"
-unit = "ms"
-pending = "S9"
-applies_from = "M11"
-reference = "the jdtls wait window alone is 150-300 ms"
-
-[[metric]]
 id = "ctrl_b_certain_p95"
 unit = "ms"
 target = 30
 limit = 60
 applies_from = "M11"
-
-[[metric]]
-id = "ctrl_b_jdtls_p95"
-unit = "ms"
-pending = "S9"
-applies_from = "M11"
-reference = "the jdtls wait window alone is 150-300 ms"
 
 [[metric]]
 id = "t1_after_debounce"
@@ -215,13 +201,6 @@ target = 2000
 limit = 5000
 applies_from = "M11"
 reference = "under 1 s on one thread (estimate)"
-
-[[metric]]
-id = "jdtls_warm_start_to_ready"
-unit = "ms"
-pending = "S9"
-applies_from = "M11"
-reference = "HelloWorld about 8 s (2020)"
 
 [[metric]]
 id = "memory_empty_window_private_ws"
@@ -276,13 +255,7 @@ applies_from = "M11"
 reference = "ide.exe, 1 and 2 harnesses, Gradle, application JVM; compared with IDEA in the same scenario"
 
 [[metric]]
-id = "memory_ide_extra_with_jdtls"
-unit = "MB"
-observe = true
-applies_from = "M11"
-
-[[metric]]
-id = "jdtls_private_ws_over_xmx"
+id = "memory_ide_extra_with_server"
 unit = "MB"
 observe = true
 applies_from = "M11"
@@ -300,7 +273,7 @@ observe = true
 applies_from = "M11"
 
 [[metric]]
-id = "distribution_size_no_formatter_no_jdtls"
+id = "distribution_size_no_formatter_no_server"
 unit = "MB"
 observe = true
 applies_from = "M11"

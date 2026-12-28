@@ -4,33 +4,28 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use jdtls_adapter::{Jdtls, JdtlsConfig};
+use java_server::{ArroJls, ArroJlsConfig};
 use serde_json::json;
 use sidecar::ServerSpec;
 
-fn server(name: &str) -> (Jdtls, PathBuf) {
+fn server(name: &str) -> (ArroJls, PathBuf) {
     let root = test_support::scratch(name);
-    let plugins = root.join("home").join("plugins");
-    fs::create_dir_all(&plugins).unwrap();
-    fs::write(plugins.join("org.eclipse.equinox.launcher_1.8.0.jar"), b"").unwrap();
     let project = root.join("project");
     fs::create_dir_all(&project).unwrap();
-    let config = JdtlsConfig {
-        jdtls_home: root.join("home"),
-        debug_plugin: root.join("debug.jar"),
-        java_home: root.join("jdk"),
+    let executable = root.join(base::program::executable("arro-jls"));
+    fs::write(&executable, "").unwrap();
+    let config = ArroJlsConfig {
+        executable,
         project_root: project,
         state_dir: root.join("state"),
+        java_home: root.join("jdk"),
         runtimes: Vec::new(),
         maven_settings: None,
-        gradle_home: None,
         gradle_user_home: None,
-        gradle_java_home: None,
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
-    (Jdtls::new(config).unwrap(), root)
+    (ArroJls::new(config).unwrap(), root)
 }
 
 #[test]

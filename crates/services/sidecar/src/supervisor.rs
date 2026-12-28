@@ -67,6 +67,13 @@ pub trait ServerSpec: Send + Sync + 'static {
     /// The state this notification means, if it moves the server forward.
     fn state_of(&self, method: &str, params: &Value) -> Option<State>;
 
+    /// Whether `initialize` alone makes the server ready. A server without a build
+    /// import reports `Ready` after the handshake; the default waits for a status
+    /// notification and stays `Importing` until then.
+    fn ready_on_initialize(&self) -> bool {
+        false
+    }
+
     /// Answers a request from the server. Runs on the reader task, must not wait.
     fn request(&self, method: &str, params: Value) -> Result<Value, ResponseError> {
         let _ = params;
@@ -781,10 +788,15 @@ impl Supervisor {
                 return Outcome::LowMemory;
             }
         }
+        let ready_on_initialize = self.spec.ready_on_initialize();
         self.status.send_modify(|status| {
             status.client = Some(running.client.clone());
             if status.state == State::Starting {
-                status.state = State::Importing;
+                status.state = if ready_on_initialize {
+                    State::Ready
+                } else {
+                    State::Importing
+                };
             }
         });
 

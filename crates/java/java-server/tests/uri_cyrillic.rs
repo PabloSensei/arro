@@ -1,10 +1,10 @@
 //! What URI the real server publishes diagnostics for when the project path has Cyrillic
 //! characters and parentheses.
 //!
-//! cargo test -p jdtls-adapter --test uri_cyrillic -- --ignored --test-threads=1 --nocapture
+//! cargo test -p java-server --test uri_cyrillic -- --ignored --test-threads=1 --nocapture
 //!
-//! The real server needs `IDE_CORPUS` and `MAVEN_USER_HOME`. The project is temporary and
-//! the import is offline.
+//! The real server needs `ARRO_JLS_EXE` (or `IDE_ARRO_JLS`) and `IDE_CORPUS` with a JDK
+//! and `MAVEN_USER_HOME`. The project is temporary and the import is offline.
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,14 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use jdtls_adapter::{Jdtls, JdtlsConfig, Runtime};
+use java_server::{ArroJls, ArroJlsConfig, Runtime};
 use lsp_client::ServerEvents;
 use platform::CanonPath;
 use serde_json::Value;
 use sidecar::{Limits, ServerSpec, Sidecar, State, SupervisedLauncher, Trust};
 use tokio::time::{sleep, timeout};
 
-const READY: Duration = Duration::from_secs(600);
+const READY: Duration = Duration::from_secs(120);
 
 const SOURCE: &str = r#"package demo;
 
@@ -33,6 +33,15 @@ public class Broken {
 
 fn corpus() -> PathBuf {
     PathBuf::from(std::env::var("IDE_CORPUS").expect("set IDE_CORPUS"))
+}
+
+fn executable() -> PathBuf {
+    let exe = std::env::var_os("ARRO_JLS_EXE")
+        .or_else(|| std::env::var_os("IDE_ARRO_JLS"))
+        .map(PathBuf::from)
+        .expect("set ARRO_JLS_EXE or IDE_ARRO_JLS to the arro-jls executable");
+    assert!(exe.is_file(), "arro-jls is not there: {}", exe.display());
+    exe
 }
 
 fn maven_home() -> PathBuf {
@@ -127,32 +136,25 @@ fn write_project(root: &Path) -> (PathBuf, PathBuf) {
     (project, settings)
 }
 
-fn config_for(project: PathBuf, settings: PathBuf, state: PathBuf) -> JdtlsConfig {
-    let tools = corpus().join("tools");
+fn config_for(project: PathBuf, settings: PathBuf, state: PathBuf) -> ArroJlsConfig {
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus().join("jdk").join(version)).unwrap(),
         default,
     };
-    JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus().join("jdk").join("25")).unwrap(),
+    ArroJlsConfig {
+        executable: executable(),
         project_root: project,
         state_dir: state,
+        java_home: fs::canonicalize(corpus().join("jdk").join("25")).unwrap(),
         runtimes: vec![
             runtime("JavaSE-17", "17", false),
             runtime("JavaSE-25", "25", true),
         ],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: None,
-        gradle_java_home: None,
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     }
 }
 
@@ -169,15 +171,15 @@ fn escaped(text: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs IDE_CORPUS and MAVEN_USER_HOME; starts the real server"]
+#[ignore = "needs ARRO_JLS_EXE, IDE_CORPUS and MAVEN_USER_HOME; starts the real server"]
 async fn diagnostics_arrive_for_a_project_in_a_folder_with_cyrillic_and_parentheses() {
-    let temp = test_support::TempDir::new("jdtls-uri-cyrillic");
+    let temp = test_support::TempDir::new("java-server-uri-cyrillic");
     let root = temp.path().to_path_buf();
     let (project, settings) = write_project(&root);
-    let jdtls =
-        Arc::new(Jdtls::new(config_for(project.clone(), settings, root.join("state"))).unwrap());
+    let adapter =
+        Arc::new(ArroJls::new(config_for(project.clone(), settings, root.join("state"))).unwrap());
     let publications = Arc::new(Publications::default());
-    let spec: Arc<dyn ServerSpec> = jdtls.clone();
+    let spec: Arc<dyn ServerSpec> = adapter.clone();
     let sidecar = Sidecar::start(
         spec,
         Arc::new(SupervisedLauncher),
@@ -196,7 +198,7 @@ async fn diagnostics_arrive_for_a_project_in_a_folder_with_cyrillic_and_parenthe
         status.wait_for(|status| status.state == State::Ready),
     )
     .await
-    .expect("the server did not import the project in time")
+    .expect("the server did not get ready in time")
     .unwrap();
 
     let source = project.join("src/main/java/demo/Broken.java");
@@ -226,11 +228,7 @@ async fn diagnostics_arrive_for_a_project_in_a_folder_with_cyrillic_and_parenthe
         platform::path_key(&source),
         "the URI names the source file"
     );
-    assert_eq!(
-        status.borrow().state,
-        State::Ready,
-        "the server imported the project"
-    );
+    assert_eq!(status.borrow().state, State::Ready, "the server is ready");
 
     sidecar.stop().await;
 }

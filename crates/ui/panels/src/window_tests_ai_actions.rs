@@ -1,5 +1,6 @@
-//! Explain Code and Review Code from the editor menu, their commands and Find Action: they put
-//! a ready request with `@selection` in the message box of a mock session and send nothing.
+//! Explain Code, Review Code, Write Tests and Find Bugs from the editor menu, their commands
+//! and Find Action: they put a ready request with `@selection` in the message box of a mock
+//! session and send nothing.
 
 use std::path::PathBuf;
 
@@ -235,6 +236,115 @@ fn explain_and_review_are_unavailable_without_a_selection(cx: &mut TestAppContex
         "a command without a selection does not open the panel"
     );
     assert!(composer_text(cx).is_empty());
+}
+
+#[gpui::test]
+fn write_tests_in_the_editor_menu_prepares_the_request_without_sending(cx: &mut TestAppContext) {
+    prepared_by_menu(
+        cx,
+        "ai-write-tests-menu",
+        "Write Tests",
+        "Write tests for the selected code. @selection ",
+    );
+}
+
+#[gpui::test]
+fn find_bugs_in_the_editor_menu_prepares_the_request_without_sending(cx: &mut TestAppContext) {
+    prepared_by_menu(
+        cx,
+        "ai-find-bugs-menu",
+        "Find Bugs",
+        "Find bugs and edge cases in the selected code. @selection ",
+    );
+}
+
+fn prepared_by_command(cx: &mut TestAppContext, name: &str, command: &str, expected: &str) {
+    let (window, _root) = open_with_selection(cx, name);
+    let before = panel_state(cx);
+    window
+        .update(cx, |workspace, window, cx| {
+            workspace.run_command(command, window, cx);
+        })
+        .unwrap();
+    draw(cx, window);
+
+    let open = window
+        .read_with(cx, |workspace, _| workspace.tool_open(AI_TOOL))
+        .unwrap();
+    assert!(open, "the command opens the AI Sessions tool window");
+    assert_eq!(composer_text(cx), expected);
+    assert!(panel_focused(cx, window), "the message box takes the focus");
+    assert_eq!(panel_state(cx), before, "the prepared message is not sent");
+}
+
+#[gpui::test]
+fn write_tests_command_prepares_the_request_without_sending(cx: &mut TestAppContext) {
+    prepared_by_command(
+        cx,
+        "ai-write-tests-command",
+        crate::agents::WRITE_TESTS,
+        "Write tests for the selected code. @selection ",
+    );
+}
+
+#[gpui::test]
+fn find_bugs_command_prepares_the_request_without_sending(cx: &mut TestAppContext) {
+    prepared_by_command(
+        cx,
+        "ai-find-bugs-command",
+        crate::agents::FIND_BUGS,
+        "Find bugs and edge cases in the selected code. @selection ",
+    );
+}
+
+#[gpui::test]
+fn write_tests_and_find_bugs_are_unavailable_without_a_selection(cx: &mut TestAppContext) {
+    let (window, root) = open(cx, "ai-actions-bugs-empty");
+    let file = root.join("src").join("main.txt");
+    open_path(cx, window, &file);
+    draw(cx, window);
+
+    right_click_editor(cx, window);
+    for label in ["Write Tests", "Find Bugs"] {
+        assert_eq!(
+            menu_row_enabled(cx, window, label),
+            None,
+            "{label} stays out of the menu of a caret without a selection"
+        );
+    }
+    press(cx, window, "escape");
+    draw(cx, window);
+
+    for command in [crate::agents::WRITE_TESTS, crate::agents::FIND_BUGS] {
+        window
+            .update(cx, |workspace, window, cx| {
+                workspace.run_command(command, window, cx);
+            })
+            .unwrap();
+    }
+    draw(cx, window);
+    let open = window
+        .read_with(cx, |workspace, _| workspace.tool_open(AI_TOOL))
+        .unwrap();
+    assert!(
+        !open,
+        "a command without a selection does not open the panel"
+    );
+    assert!(composer_text(cx).is_empty());
+}
+
+#[gpui::test]
+fn find_action_finds_write_tests_and_find_bugs(cx: &mut TestAppContext) {
+    let (_root, window) = open_sample_window(cx, "ai-actions-find-bugs");
+    for title in ["Write Tests", "Find Bugs"] {
+        let rows = search_actions(cx, window, title);
+        assert!(
+            rows.iter().any(|(row, _, _)| row == title),
+            "Find Action lists {title}: {rows:?}"
+        );
+        press(cx, window, "escape");
+        draw(cx, window);
+    }
 }
 
 fn palette(cx: &TestAppContext, window: WindowHandle<Workspace>) -> Entity<Palette> {

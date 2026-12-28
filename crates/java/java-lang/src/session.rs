@@ -1,5 +1,5 @@
-//! A project as the window holds it: jdtls on a runtime of its own, so nothing in the
-//! window waits on it, and a line of text for the status bar.
+//! A project as the window holds it: the language server on a runtime of its own, so
+//! nothing in the window waits on it, and a line of text for the status bar.
 
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -8,10 +8,9 @@ use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::Mutex;
 
 use java_project::Jdk;
-use jdtls_adapter::{ImportFailure, JdtlsConfig, Runtime};
+use java_server::{ArroJlsConfig, ImportFailure, Runtime};
 use sidecar::{State, Status, Trust};
 use tokio::runtime;
 use tokio::sync::watch;
@@ -19,67 +18,23 @@ use tokio::sync::watch;
 use crate::setup::Toolchain;
 use crate::{JavaProject, OpenError};
 
-/// Where jdtls and its JDK live until the download with consent arrives.
-pub const JDTLS_HOME: &str = "IDE_JDTLS_HOME";
-pub const DEBUG_PLUGIN: &str = "IDE_JAVA_DEBUG_PLUGIN";
 pub const JAVA_HOME: &str = "IDE_JAVA_HOME";
 pub const MAVEN_SETTINGS: &str = "IDE_MAVEN_SETTINGS";
 pub const OFFLINE: &str = "IDE_OFFLINE";
+/// The arro-jls executable when it is not next to `arro.exe`.
+pub const ARRO_JLS: &str = "IDE_ARRO_JLS";
 
-/// The settings for `root` from the environment, or `None` when one of the three
-/// variables is not set.
-pub fn config_from_env(root: &Path, state_dir: &Path) -> Option<JdtlsConfig> {
-    let var = |name| std::env::var_os(name).map(PathBuf::from);
-    let toolchain = Toolchain {
-        java_home: var(JAVA_HOME)?,
-        jdtls_home: var(JDTLS_HOME)?,
-        debug_plugin: var(DEBUG_PLUGIN)?,
-    };
-    Some(config_for(
-        &toolchain,
-        root,
-        state_dir,
-        &project_model::BuildTools::default(),
-    ))
-}
-
-/// The settings for `root` from a toolchain that the search already found, which is
-/// what a start without `run-arro.cmd` uses.
-pub fn config_of(toolchain: &Toolchain, root: &Path, state_dir: &Path) -> JdtlsConfig {
-    config_of_with(
-        toolchain,
-        root,
-        state_dir,
-        &project_model::BuildTools::default(),
-    )
-}
-
-/// The settings for `root`, with what the Settings pages say about the build tools.
-pub fn config_of_with(
+/// The configuration of arro-jls for `root`, with what the Settings pages say about the
+/// build tools.
+pub fn server_config(
     toolchain: &Toolchain,
     root: &Path,
     state_dir: &Path,
     build_tools: &project_model::BuildTools,
-) -> JdtlsConfig {
-    config_for(toolchain, root, state_dir, build_tools)
-}
-
-fn config_for(
-    toolchain: &Toolchain,
-    root: &Path,
-    state_dir: &Path,
-    build_tools: &project_model::BuildTools,
-) -> JdtlsConfig {
+) -> ArroJlsConfig {
     let var = |name| std::env::var_os(name).map(PathBuf::from);
-    // The project compiles on its own SDK; the one that runs the server is a separate
-    // thing and may be newer. Without a project SDK the server's own one stands in.
     let environment = java_project::resolve_environment(root);
     let runtimes = runtimes_for(&environment, &toolchain.java_home);
-    // Gradle runs on the project SDK only when the user chose one: Gradle 9 itself
-    // needs 17 or newer, and an old project may ask for 8. Without a choice of the user,
-    // a Gradle the server's JDK cannot run gets an installed JDK that it can.
-    let gradle_java_home =
-        choose_gradle_java_home(root, &toolchain.java_home, &environment, build_tools);
     let maven_settings = build_tools
         .first
         .settings_path()
@@ -88,65 +43,22 @@ fn config_for(
     // The offline flag of the page of the tool that imports this project. Maven wins
     // when a project carries both builds, as `detect_build_system` does. The Gradle may
     // be the build of a nested folder of a Maven repository.
-    let offline = if jdtls_adapter::is_gradle_project(root) {
+    let offline = if java_server::is_gradle_project(root) {
         build_tools.second.offline
     } else {
         build_tools.first.offline
     };
-    JdtlsConfig {
-        jdtls_home: toolchain.jdtls_home.clone(),
-        debug_plugin: toolchain.debug_plugin.clone(),
-        java_home: toolchain.java_home.clone(),
+    ArroJlsConfig {
+        executable: toolchain.arro_jls.clone(),
         project_root: root.to_path_buf(),
         state_dir: project_state_dir(state_dir, root),
+        java_home: toolchain.java_home.clone(),
         runtimes,
         maven_settings,
-        // A named folder is the installation; the wrapper serves the other choices, and
-        // its distribution is the one Arro keeps under the user home.
-        gradle_home: matches!(
-            build_tools.second.chosen_home_kind(),
-            project_model::ToolHome::Custom
-        )
-        .then(|| build_tools.second.home_path().map(PathBuf::from))
-        .flatten(),
         gradle_user_home: build_tools.second.user_home_path().map(PathBuf::from),
-        gradle_java_home,
         offline: std::env::var_os(OFFLINE).is_some() || offline,
         environment: HashMap::new(),
-        max_heap_mb: None,
     }
-}
-
-/// The JDK that starts Gradle. The choice of the user wins: the JVM named on the page of
-/// the tool, then the project SDK the user picked. Without one, a Gradle the server's own
-/// JDK cannot run gets the newest installed JDK it can: a Maven repository may keep an
-/// old Gradle build nested (`mobile/android/...`), and Buildship would start it on the
-/// JVM of the server.
-fn choose_gradle_java_home(
-    root: &Path,
-    server_home: &Path,
-    environment: &java_project::ResolvedEnvironment,
-    build_tools: &project_model::BuildTools,
-) -> Option<PathBuf> {
-    if let Some(home) = build_tools.second.runtime_home_path() {
-        return Some(PathBuf::from(home));
-    }
-    if environment.reason == project_model::RuntimeReason::User
-        && let Some(selected) = &environment.selected
-    {
-        return Some(selected.home.clone());
-    }
-    let version = jdtls_adapter::project_gradle_version(root)?;
-    let server = Jdk::at(server_home)?;
-    if java_project::gradle_supports(version, server.feature) {
-        return None;
-    }
-    let mut jdks: Vec<Jdk> = environment.selected.iter().cloned().collect();
-    jdks.extend(environment.jdks());
-    jdks.into_iter()
-        .filter(|jdk| java_project::gradle_supports(version, jdk.feature))
-        .max_by_key(|jdk| jdk.feature)
-        .map(|jdk| jdk.home)
 }
 
 /// One folder per project under the IDE state, so two projects never share an index.
@@ -159,7 +71,7 @@ pub fn project_state_dir(state_dir: &Path, root: &Path) -> PathBuf {
         .map(|name| name.to_string_lossy().into_owned());
     let name = name.unwrap_or_default();
     state_dir
-        .join("jdtls")
+        .join("java")
         .join(format!("{name}-{:016x}", hasher.finish()))
 }
 
@@ -168,8 +80,8 @@ fn runtime_of(home: &Path) -> Option<Runtime> {
     let release = fs::read_to_string(home.join("release")).ok()?;
     let version = release
         .lines()
-        .find_map(|line| line.strip_prefix("JAVA_VERSION="))?
-        .trim_matches('"');
+        .find_map(|line| line.strip_prefix("JAVA_VERSION="))?;
+    let version = version.trim().trim_matches('"');
     let major = version.split('.').next()?;
     Some(Runtime {
         name: format!("JavaSE-{major}"),
@@ -178,7 +90,7 @@ fn runtime_of(home: &Path) -> Option<Runtime> {
     })
 }
 
-/// The execution environment name jdtls knows for a feature version.
+/// The execution environment name for a feature version.
 fn environment_name(feature: u32) -> String {
     if feature <= 8 {
         format!("JavaSE-1.{feature}")
@@ -187,9 +99,9 @@ fn environment_name(feature: u32) -> String {
     }
 }
 
-/// `java.configuration.runtimes`: every known SDK, one per feature version, so that a
-/// module asking for another release still finds one. The project SDK is the default
-/// and wins its version; the SDK that runs the server stands in when nothing is found.
+/// `runtimes`: every known SDK, one per feature version, so that a module asking for
+/// another release still finds one. The project SDK is the default and wins its
+/// version; the JDK found by the search stands in when nothing is found.
 pub(crate) fn runtimes_for(
     environment: &java_project::ResolvedEnvironment,
     server_home: &Path,
@@ -211,7 +123,8 @@ pub(crate) fn runtimes_for(
                 .is_some_and(|selected| selected.home == jdk.home),
         });
     }
-    if let Some(mut server) = runtime_of(server_home)
+    if !server_home.as_os_str().is_empty()
+        && let Some(mut server) = runtime_of(server_home)
         && !runtimes.iter().any(|runtime| runtime.home == server.home)
     {
         if let Some(feature) = Jdk::at(server_home).map(|jdk| jdk.feature) {
@@ -274,110 +187,9 @@ mod runtime_tests {
     }
 }
 
-/// A failed import that another import alone can clear: on a fresh OSGi cache the server
-/// hands Gradle the path of its initialization script before the cache unpacks the
-/// script. The file appears a moment later, so the second import finds it.
-///
-/// Buildship reports such a refusal for every Gradle operation of one import, so the
-/// repeats are counted per import attempt, not per refusal: every refusal that names the
-/// script before the repeat import begins belongs to the first attempt and asks for the
-/// same repeat. A refusal after the repeat began is a real error, as it would otherwise
-/// repeat forever.
-pub(crate) struct ImportRetries {
-    /// The `config` folder of the server, where the script lives.
-    config: PathBuf,
-    /// The number of imports that had begun when the repeat was asked for in this server
-    /// session, or `None` before the first such refusal.
-    repeated_at: Mutex<Option<u64>>,
-}
-
-impl ImportRetries {
-    pub(crate) fn new(state_dir: &Path) -> Self {
-        Self {
-            config: state_dir.join("config"),
-            repeated_at: Mutex::new(None),
-        }
-    }
-
-    /// True when `failure` names a missing initialization script inside the cache of
-    /// this server and belongs to the import attempt that still waits for its repeat.
-    /// `imports_started` is the number of Gradle imports that began in the session.
-    pub(crate) fn retry(&self, failure: &ImportFailure, imports_started: u64) -> bool {
-        if !names_missing_init_script(failure, &self.config) {
-            return false;
-        }
-        let mut repeated_at = self
-            .repeated_at
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        match *repeated_at {
-            None => {
-                *repeated_at = Some(imports_started);
-                true
-            }
-            Some(at) => imports_started <= at,
-        }
-    }
-}
-
-/// The server neither imports nor names the script in `failure`, or names one outside
-/// its own cache, which another import does not create.
-fn names_missing_init_script(failure: &ImportFailure, config: &Path) -> bool {
-    let Some(script) = missing_init_script(&failure.message) else {
-        return false;
-    };
-    platform::path_key(Path::new(script)).starts_with(platform::path_key(config))
-}
-
-/// The script of `The specified initialization script '<path>' does not exist`.
-fn missing_init_script(message: &str) -> Option<&str> {
-    let after = message.split_once("initialization script '")?.1;
-    let (script, rest) = after.split_once('\'')?;
-    rest.trim_start()
-        .starts_with("does not exist")
-        .then_some(script)
-}
-
-/// Follows the failures of the server and marks the refusals of the first import attempt
-/// that another import alone may clear. The status bar and the window read the same
-/// channel, so both see one decision: the line says `importing`, and the window runs the
-/// import instead of telling the user about a failure that is about to go away. The
-/// number of imports that have begun tells a refusal of the first attempt, which asks for
-/// the repeat, from a refusal of the repeat, which is a real error.
-pub(crate) fn follow_failures(
-    mut raw: watch::Receiver<Option<ImportFailure>>,
-    started: watch::Receiver<u64>,
-    retries: Arc<ImportRetries>,
-    runtime: &tokio::runtime::Handle,
-) -> watch::Receiver<Option<ImportFailure>> {
-    let (sender, receiver) = watch::channel(None);
-    runtime.spawn(async move {
-        let mut seen: Option<Option<ImportFailure>> = None;
-        loop {
-            let current = raw.borrow_and_update().clone();
-            // The retry flag belongs to the refusal, not to the import that runs: the
-            // same refusal keeps its decision while a begin only clears it.
-            if seen.as_ref() != Some(&current) {
-                let imports_started = *started.borrow();
-                let failure = current.clone().map(|mut failure| {
-                    failure.retry = retries.retry(&failure, imports_started);
-                    failure
-                });
-                sender.send_replace(failure);
-                seen = Some(current);
-            }
-            if sender.is_closed() || raw.changed().await.is_err() {
-                return;
-            }
-        }
-    });
-    receiver
-}
-
 /// The status bar line for a server state. A failed import is the line itself: the
 /// server may still say `ready`, but completion and checks do not work until the project
-/// is imported, and a `ready` line would hide the reason. A failure that another import
-/// is about to clear, and the import that runs after it, read as `importing`.
+/// is imported, and a `ready` line would hide the reason.
 pub fn status_line(status: &Status, failure: Option<&ImportFailure>, importing: bool) -> String {
     // A stop for low memory is the line whatever the import says: an import that the stop
     // cut short would otherwise hide the reason, and the user needs it.
@@ -413,7 +225,7 @@ pub fn status_text(status: &Status) -> String {
     }
 }
 
-/// jdtls for one open project. Dropping it ends the server.
+/// The language server for one open project. Dropping it ends the server.
 pub struct JavaSession {
     // Dropped first, while the runtime still runs.
     project: Arc<JavaProject>,
@@ -422,7 +234,7 @@ pub struct JavaSession {
 
 impl JavaSession {
     /// Returns at once: the server starts in the background.
-    pub fn open(config: JdtlsConfig, trust: Trust) -> Result<Self, OpenError> {
+    pub fn open(config: ArroJlsConfig, trust: Trust) -> Result<Self, OpenError> {
         if trust == Trust::Untrusted {
             return Err(OpenError::NotTrusted);
         }
@@ -511,7 +323,7 @@ pub fn open_error_text(error: &OpenError) -> String {
     match error {
         OpenError::NotTrusted => "Java: off in an untrusted project".to_owned(),
         OpenError::Setup(error) if error.kind() == io::ErrorKind::NotFound => {
-            format!("Java: jdtls not found: {error}")
+            format!("Java: language server not found: {error}")
         }
         OpenError::Setup(error) => format!("Java: {error}"),
     }
@@ -543,29 +355,6 @@ mod tests {
             tool: None,
             retry: false,
         }
-    }
-
-    fn state_dir() -> PathBuf {
-        PathBuf::from("state").join("jdtls").join("demo")
-    }
-
-    fn init_script(state: &Path) -> PathBuf {
-        state
-            .join("config")
-            .join("org.eclipse.osgi")
-            .join("57")
-            .join("0")
-            .join(".cp")
-            .join("gradle")
-            .join("init")
-            .join("init.gradle")
-    }
-
-    fn missing_script(script: &Path) -> String {
-        format!(
-            "The specified initialization script '{}' does not exist",
-            script.display()
-        )
     }
 
     #[test]
@@ -614,66 +403,11 @@ mod tests {
     }
 
     #[test]
-    fn refusals_of_one_import_are_one_repeat_and_a_refusal_after_it_is_an_error() {
-        let state = state_dir();
-        let retries = ImportRetries::new(&state);
-        let failure = failure_with(&missing_script(&init_script(&state)));
-
-        // Buildship reports both Gradle operations of the import, and the repeat has not
-        // begun before the second report: neither refusal is an error.
-        assert!(
-            retries.retry(&failure, 1),
-            "the fresh cache asks for one more import"
-        );
-        assert!(
-            retries.retry(&failure, 1),
-            "another refusal of the same import is the same repeat, not an error"
-        );
-
-        // The repeat import began with the next begin of the server: its own refusal is
-        // the one to show, and it does not repeat again.
-        assert!(
-            !retries.retry(&failure, 2),
-            "a refusal after the repeat began is a real error"
-        );
-        assert!(
-            !retries.retry(&failure, 3),
-            "a later import does not repeat the same failure again"
-        );
-    }
-
-    #[test]
-    fn another_script_or_cause_is_not_retried() {
-        let state = state_dir();
-        let retries = ImportRetries::new(&state);
-
-        let outside = PathBuf::from("elsewhere")
-            .join("gradle")
-            .join("init")
-            .join("init.gradle");
-        assert!(!retries.retry(&failure_with(&missing_script(&outside)), 1));
-        assert!(!retries.retry(
-            &failure_with("Task with name 'postRelease' not found in root project 'demo'."),
-            1
-        ));
-        assert!(!retries.retry(
-            &failure_with(&format!(
-                "The specified initialization script '{}' does not work",
-                init_script(&state).display()
-            )),
-            1
-        ));
-
-        // Neither refusal used the one repeat of the session.
-        assert!(retries.retry(&failure_with(&missing_script(&init_script(&state))), 1));
-    }
-
-    #[test]
     fn an_import_in_flight_or_about_to_start_reads_as_importing() {
         let ready = status(State::Ready);
         assert_eq!(status_line(&ready, None, true), "Java: importing");
 
-        let mut failure = failure_with(&missing_script(&init_script(&state_dir())));
+        let mut failure = failure_with("the import failed");
         failure.retry = true;
         assert_eq!(
             status_line(&ready, Some(&failure), false),
@@ -702,94 +436,6 @@ mod tests {
         assert!(runtime.default);
     }
 
-    /// A folder that reads as a JDK: the two programs every JDK has and its release file.
-    fn jdk_home(root: &Path, name: &str, version: &str) -> PathBuf {
-        let home = root.join(name);
-        fs::create_dir_all(home.join("bin")).unwrap();
-        fs::write(
-            home.join("bin").join(base::program::executable("javac")),
-            "",
-        )
-        .unwrap();
-        fs::write(home.join("bin").join(base::program::executable("java")), "").unwrap();
-        fs::write(
-            home.join("release"),
-            format!("JAVA_VERSION=\"{version}\"\n"),
-        )
-        .unwrap();
-        home
-    }
-
-    /// A Maven repository that keeps an old Gradle build in a nested folder.
-    fn nested_gradle(root: &Path, distribution: &str) {
-        fs::write(root.join("pom.xml"), "<project/>").unwrap();
-        let wrapper = root.join("mobile/android/app/gradle/wrapper");
-        fs::create_dir_all(&wrapper).unwrap();
-        fs::write(
-            wrapper.join("gradle-wrapper.properties"),
-            format!("distributionUrl=https\\://services.gradle.org/distributions/{distribution}\n"),
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn an_old_gradle_of_a_nested_build_gets_the_newest_jdk_it_runs_on() {
-        let root = test_support::scratch("lang-gradle-old");
-        nested_gradle(&root, "gradle-3.3-all.zip");
-        let server = jdk_home(&root, "server", "25.0.1");
-        let eight = Jdk::at(&jdk_home(&root, "eight", "1.8.0_492")).unwrap();
-        let twenty_five = Jdk::at(&jdk_home(&root, "twenty-five", "25.0.1")).unwrap();
-        let environment = java_project::ResolvedEnvironment {
-            runtimes: vec![(eight.clone(), false), (twenty_five, false)],
-            ..Default::default()
-        };
-
-        let chosen = choose_gradle_java_home(
-            &root,
-            &server,
-            &environment,
-            &project_model::BuildTools::default(),
-        );
-
-        assert_eq!(chosen, Some(eight.home));
-    }
-
-    #[test]
-    fn without_a_compatible_jdk_gradle_keeps_the_server_jdk() {
-        let root = test_support::scratch("lang-gradle-no-jdk");
-        nested_gradle(&root, "gradle-3.3-all.zip");
-        let server = jdk_home(&root, "server", "25.0.1");
-        let twenty_five = Jdk::at(&jdk_home(&root, "twenty-five", "25.0.1")).unwrap();
-        let environment = java_project::ResolvedEnvironment {
-            runtimes: vec![(twenty_five, false)],
-            ..Default::default()
-        };
-
-        let chosen = choose_gradle_java_home(
-            &root,
-            &server,
-            &environment,
-            &project_model::BuildTools::default(),
-        );
-
-        assert_eq!(chosen, None);
-    }
-
-    #[test]
-    fn the_jdk_the_user_named_starts_gradle_even_when_it_cannot() {
-        let root = test_support::scratch("lang-gradle-user-jdk");
-        nested_gradle(&root, "gradle-3.3-all.zip");
-        let server = jdk_home(&root, "server", "25.0.1");
-        let user = root.join("user-jdk");
-        let environment = java_project::ResolvedEnvironment::default();
-        let mut build_tools = project_model::BuildTools::default();
-        build_tools.second.runtime_home = user.to_string_lossy().into_owned();
-
-        let chosen = choose_gradle_java_home(&root, &server, &environment, &build_tools);
-
-        assert_eq!(chosen, Some(user));
-    }
-
     #[cfg(windows)]
     #[test]
     fn projects_get_separate_state_folders() {
@@ -797,29 +443,45 @@ mod tests {
         let one = project_state_dir(state, Path::new(r"C:\work\one"));
         let two = project_state_dir(state, Path::new(r"C:\other\one"));
         assert_ne!(one, two);
-        assert!(one.starts_with(r"C:\state\jdtls"));
+        assert!(one.starts_with(r"C:\state\java"));
     }
 
     #[test]
     fn an_untrusted_session_starts_nothing() {
         let missing = PathBuf::from(r"Z:\does\not\exist");
-        let config = config_from_env(&missing, &missing);
-        let config = config.unwrap_or(JdtlsConfig {
-            jdtls_home: missing.clone(),
-            debug_plugin: missing.clone(),
-            java_home: missing.clone(),
+        let config = ArroJlsConfig {
+            executable: missing.clone(),
             project_root: missing.clone(),
-            state_dir: missing,
+            state_dir: missing.clone(),
+            java_home: missing,
             runtimes: Vec::new(),
             maven_settings: None,
-            gradle_home: None,
             gradle_user_home: None,
-            gradle_java_home: None,
             offline: true,
             environment: HashMap::new(),
-            max_heap_mb: None,
-        });
+        };
         let outcome = JavaSession::open(config, Trust::Untrusted);
         assert!(matches!(outcome, Err(OpenError::NotTrusted)));
+    }
+
+    #[test]
+    fn an_arro_jls_toolchain_builds_the_server_config() {
+        let root = test_support::scratch("lang-arro-config");
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join(base::program::executable("arro-jls"));
+        fs::write(&executable, "").unwrap();
+        let toolchain = Toolchain {
+            java_home: PathBuf::from(r"C:\jdk\17"),
+            arro_jls: executable.clone(),
+        };
+        let config = server_config(
+            &toolchain,
+            &root,
+            &root.join("state"),
+            &project_model::BuildTools::default(),
+        );
+        assert_eq!(config.executable, executable);
+        assert_eq!(config.project_root, root);
+        assert_eq!(config.java_home, PathBuf::from(r"C:\jdk\17"));
     }
 }

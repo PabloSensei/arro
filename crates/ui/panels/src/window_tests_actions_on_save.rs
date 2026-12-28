@@ -368,7 +368,12 @@ fn one_undo_takes_back_every_action_of_the_save(cx: &mut TestAppContext) {
     language.set_actions(vec![action_of(
         ActionKind::OrganizeImports,
         &uri,
-        vec![edit_in("import old;\nvalue", 0, 11, "import new;")],
+        vec![edit_in(
+            "// formatted\nimport old;\nvalue!",
+            13,
+            24,
+            "import new;",
+        )],
     )]);
     let mut settings = reformat_settings(false);
     settings.actions_on_save_optimize_imports = true;

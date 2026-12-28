@@ -1,6 +1,6 @@
 //! Short titles for the problem codes of the server, as IDEA groups its inspections.
 //!
-//! The codes are the `IProblem` ids of Eclipse JDT, which jdtls puts into a diagnostic
+//! The codes are the compiler problem ids the server puts into a diagnostic
 //! as a number. Several ids stand for one kind of problem and share a title.
 
 use lang_api::ProblemKind;

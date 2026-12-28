@@ -259,12 +259,14 @@ fn build(
             Some(shortcut) => ask_ai.shortcut(shortcut),
             None => ask_ai,
         });
-        // Explain Code and Review Code need a selection to name as `@selection`, so
-        // without one the rows stay out of the menu.
+        // Every row here needs a selection to name as `@selection`, so without one the
+        // rows stay out of the menu.
         if selected {
             for (label, command) in [
                 ("Explain Code", crate::agents::EXPLAIN_CODE),
                 ("Review Code", crate::agents::REVIEW_CODE),
+                ("Write Tests", crate::agents::WRITE_TESTS),
+                ("Find Bugs", crate::agents::FIND_BUGS),
             ] {
                 let runner = workspace.clone();
                 context.push(MenuEntry::new(label, move |window, cx| {

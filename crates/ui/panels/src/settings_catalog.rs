@@ -375,8 +375,6 @@ pub enum SettingField {
     MemoryLowMegabytes,
     /// The share of the total memory below which the check stops a language server.
     MemoryLowPercent,
-    /// The most heap of the language server in megabytes; empty lets it choose.
-    LanguageMaxHeap,
     /// Whether the builds the IDE starts for itself leave the code checks of the
     /// project out.
     BuildToolsSkipCodeChecks,
@@ -1237,14 +1235,6 @@ pub const SETTINGS: &[Setting] = &[
         keywords: "memory ram swap commit stop language server percent share total threshold",
     },
     Setting {
-        id: "language_max_heap_megabytes",
-        title: "Maximum heap of the language server",
-        page: SettingsPage::Memory,
-        kind: SettingKind::Text,
-        field: SettingField::LanguageMaxHeap,
-        keywords: "memory heap xmx megabytes limit language server automatic choose",
-    },
-    Setting {
         id: "build_tool_second_home_path",
         title: "Local installation",
         page: SettingsPage::BuildToolsSecond,
@@ -1326,7 +1316,6 @@ pub fn text_hint(field: SettingField) -> &'static str {
         SettingField::KubectlPath => "Found on PATH",
         SettingField::KubeconfigPath => "~/.kube/config",
         SettingField::McpBinary => "Next to Arro",
-        SettingField::LanguageMaxHeap => "Automatic",
         _ => "",
     }
 }
@@ -1612,8 +1601,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         | SettingField::TodoTemplates
         | SettingField::IgnoredFiles
         | SettingField::MemoryLowMegabytes
-        | SettingField::MemoryLowPercent
-        | SettingField::LanguageMaxHeap => None,
+        | SettingField::MemoryLowPercent => None,
     }
 }
 
@@ -1834,8 +1822,7 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
             | SettingField::SqlKeywordCase
             | SettingField::TodoTemplates
             | SettingField::MemoryLowMegabytes
-            | SettingField::MemoryLowPercent
-            | SettingField::LanguageMaxHeap,
+            | SettingField::MemoryLowPercent,
         )
         | None => {
             return false;
@@ -2014,26 +2001,6 @@ pub fn set_text(settings: &mut Settings, id: &str, text: &str) -> bool {
                 .map(str::to_owned)
                 .collect();
         }
-        SettingField::LanguageMaxHeap => {
-            // Empty or zero leaves the choice to the language server; anything else is a
-            // number of megabytes, kept within the limits of the settings.
-            let text = text.trim();
-            let megabytes = if text.is_empty() {
-                0
-            } else {
-                match text.parse::<u32>() {
-                    Ok(megabytes) => megabytes,
-                    Err(_) => return false,
-                }
-            };
-            settings.language_max_heap_megabytes = match megabytes {
-                0 => 0,
-                megabytes => megabytes.clamp(
-                    workspace::MIN_LANGUAGE_MAX_HEAP_MB,
-                    workspace::MAX_LANGUAGE_MAX_HEAP_MB,
-                ),
-            };
-        }
         _ => return false,
     }
     true
@@ -2069,8 +2036,6 @@ pub fn text(settings: &Settings, id: &str) -> Option<String> {
         SettingField::McpBinary => settings.mcp_binary.clone(),
         SettingField::TodoTemplates => settings.todo_templates.join(", "),
         SettingField::IgnoredFiles => settings.ignored_files.join("; "),
-        SettingField::LanguageMaxHeap if settings.language_max_heap_megabytes == 0 => String::new(),
-        SettingField::LanguageMaxHeap => settings.language_max_heap_megabytes.to_string(),
         _ => return None,
     })
 }

@@ -581,6 +581,7 @@ pub enum ExtractKind {
     Variable,
     Constant,
     Field,
+    Parameter,
 }
 
 /// What a name the editor suggests is for: the variable an extraction introduces, the

@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use base::Cancel;
 use dap_client::DebugService;
-use java_lang::{JavaDebugger, JavaSession, JdtlsConfig, Runtime, Trust};
+use java_lang::{ArroJlsConfig, JavaDebugger, JavaSession, Runtime, Trust};
 use lang_api::{LanguageSupport, SymbolProvider};
 use proc_sup::ProcessSpec;
 use project_model::{BuildSystem, ProjectModel};
@@ -25,7 +25,6 @@ use templates::TemplateLanguage;
 pub use java_lang::{BuildTools, NewProjectOptions, file_icons};
 pub use java_project::heap::read as read_heap_dump;
 pub use java_project::{BuildEnv, Gradle, Jdk, Maven};
-pub use jdtls_adapter::{self, settings_of};
 use project_model::scaffold::Generator;
 
 /// The names the language gives its two build tools, in the order of their pages.
@@ -552,43 +551,28 @@ pub fn second_tool_user_home(spec: &ProcessSpec) -> Option<String> {
     environment_value(spec, "GRADLE_USER_HOME")
 }
 
-/// The runtime of the second build tool the server of `config` uses, if any.
-pub fn server_second_tool_jvm(config: &JdtlsConfig) -> Option<String> {
-    config
-        .gradle_java_home
-        .as_ref()
-        .map(|path| path.display().to_string())
-}
-
 /// A settings object of the language facade for `build_tools`, with a toolchain that
 /// only has to be present: the session does not start in the test.
-pub fn config_with(root: &Path, state_dir: &Path, build_tools: &BuildTools) -> JdtlsConfig {
+pub fn config_with(root: &Path, state_dir: &Path, build_tools: &BuildTools) -> ArroJlsConfig {
     let toolchain = java_lang::Toolchain {
         java_home: root.join("jdk"),
-        jdtls_home: root.join("jdtls"),
-        debug_plugin: root.join("debug.jar"),
+        arro_jls: root
+            .join("tools")
+            .join(base::program::executable("arro-jls")),
     };
-    java_lang::config_of_with(&toolchain, root, state_dir, build_tools)
+    java_lang::server_config(&toolchain, root, state_dir, build_tools)
 }
 
 /// The settings file of the first build tool the server of `config` reads.
-pub fn server_first_tool_settings(config: &JdtlsConfig) -> Option<String> {
+pub fn server_first_tool_settings(config: &ArroJlsConfig) -> Option<String> {
     config
         .maven_settings
         .as_ref()
         .map(|path| path.display().to_string())
 }
 
-/// The installation of the second build tool the server of `config` uses, if any.
-pub fn server_second_tool_home(config: &JdtlsConfig) -> Option<String> {
-    config
-        .gradle_home
-        .as_ref()
-        .map(|path| path.display().to_string())
-}
-
 /// The user home of the second build tool the server of `config` uses, if any.
-pub fn server_second_tool_user_home(config: &JdtlsConfig) -> Option<String> {
+pub fn server_second_tool_user_home(config: &ArroJlsConfig) -> Option<String> {
     config
         .gradle_user_home
         .as_ref()
@@ -596,43 +580,20 @@ pub fn server_second_tool_user_home(config: &JdtlsConfig) -> Option<String> {
 }
 
 /// No network for the dependencies of the first build tool.
-pub fn server_first_tool_offline(config: &JdtlsConfig) -> bool {
-    let json = settings_of(config);
-    json["java"]["import"]["maven"]["offline"]["enabled"]
-        .as_bool()
-        .unwrap_or(false)
+pub fn server_first_tool_offline(config: &ArroJlsConfig) -> bool {
+    config.offline
 }
 
-/// The settings file in the server settings of the first build tool.
-pub fn server_first_tool_settings_setting(config: &JdtlsConfig) -> Option<String> {
-    let json = settings_of(config);
-    json["java"]["configuration"]["maven"]["userSettings"]
-        .as_str()
-        .map(str::to_owned)
+/// The settings file in the environment of the server for the first build tool.
+pub fn server_first_tool_settings_setting(config: &ArroJlsConfig) -> Option<String> {
+    let adapter = java_server::ArroJls::new(config.clone()).ok()?;
+    let plan = sidecar::ServerSpec::plan(&adapter);
+    plan.env.get("ARRO_JLS_M2_SETTINGS").cloned()
 }
 
 /// No network for the dependencies of the second build tool.
-pub fn server_second_tool_offline(config: &JdtlsConfig) -> bool {
-    let json = settings_of(config);
-    json["java"]["import"]["gradle"]["offline"]["enabled"]
-        .as_bool()
-        .unwrap_or(false)
-}
-
-/// Whether the server takes the wrapper of the second build tool.
-pub fn server_second_tool_wrapper(config: &JdtlsConfig) -> bool {
-    let json = settings_of(config);
-    json["java"]["import"]["gradle"]["wrapper"]["enabled"]
-        .as_bool()
-        .unwrap_or(false)
-}
-
-/// The installation in the server settings of the second build tool.
-pub fn server_second_tool_home_setting(config: &JdtlsConfig) -> Option<String> {
-    let json = settings_of(config);
-    json["java"]["import"]["gradle"]["home"]
-        .as_str()
-        .map(str::to_owned)
+pub fn server_second_tool_offline(config: &ArroJlsConfig) -> bool {
+    config.offline
 }
 
 /// Folders of a build that the tests never look into.
@@ -674,28 +635,68 @@ impl WatchProbe {
     }
 }
 
-/// One open project with jdtls, the build tool of the test and the debugger of the
+/// One open project with arro-jls, the build tool of the test and the debugger of the
 /// language. Dropping it ends the server once the last clone of the language is gone.
 pub struct RealLanguage {
     session: JavaSession,
     root: PathBuf,
     java_home: PathBuf,
     state_dir: PathBuf,
+    marker: String,
+}
+
+fn arro_jls() -> PathBuf {
+    let exe = std::env::var_os("ARRO_JLS_EXE")
+        .or_else(|| std::env::var_os("IDE_ARRO_JLS"))
+        .map(PathBuf::from)
+        .expect("set ARRO_JLS_EXE or IDE_ARRO_JLS to the arro-jls executable");
+    assert!(exe.is_file(), "arro-jls is not there: {}", exe.display());
+    exe
+}
+
+/// A link of the arro-jls executable under the state folder of this test, so its
+/// command line names this server and no other server of the machine.
+fn server_executable(state_dir: &Path) -> (PathBuf, String) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = state_dir.join("server");
+    let _ = fs::create_dir_all(&dir);
+    let name = format!(
+        "arro-jls-{}-{}{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+        if cfg!(windows) { ".exe" } else { "" }
+    );
+    let link = dir.join(&name);
+    let _ = fs::remove_file(&link);
+    let source = arro_jls();
+    if fs::hard_link(&source, &link).is_err() {
+        fs::copy(&source, &link).expect("the arro-jls executable is copied");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = fs::metadata(&link) {
+                let mut permissions = metadata.permissions();
+                permissions.set_mode(0o755);
+                let _ = fs::set_permissions(&link, permissions);
+            }
+        }
+    }
+    let marker = link.display().to_string();
+    (link, marker)
 }
 
 impl RealLanguage {
-    /// Starts jdtls on `root` and returns at once. The status comes through
+    /// Starts arro-jls on `root` and returns at once. The status comes through
     /// [`RealLanguage::watch_status`].
     pub fn open(root: PathBuf, state_dir: PathBuf) -> Result<Self, String> {
         let corpus = corpus();
         let java_home = jdk(&corpus, "25");
         let settings = write_maven_settings(&state_dir)?;
         write_maven_config(&root, &settings);
-        let config = JdtlsConfig {
-            jdtls_home: corpus.join("tools/jdtls-1.63.0"),
-            debug_plugin: corpus.join(
-                "tools/vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-            ),
+        let (executable, marker) = server_executable(&state_dir);
+        let config = ArroJlsConfig {
+            executable,
             java_home: java_home.clone(),
             project_root: root.clone(),
             state_dir: state_dir.join("server"),
@@ -712,25 +713,20 @@ impl RealLanguage {
                 },
             ],
             maven_settings: Some(settings),
-            gradle_home: None,
-            gradle_user_home: None,
-            gradle_java_home: None,
+            gradle_user_home: gradle_home(),
             offline: true,
             environment: HashMap::new(),
-            max_heap_mb: None,
         };
-        Self::start(config, root, java_home, state_dir)
+        Self::start(config, root, java_home, state_dir, marker)
     }
 
-    /// Starts jdtls on a Gradle project with the cache the environment prepared.
+    /// Starts arro-jls on a Gradle project with the cache the environment prepared.
     pub fn open_import_project(root: PathBuf, state_dir: PathBuf) -> Result<Self, String> {
         let corpus = corpus();
         let java_home = jdk(&corpus, "25");
-        let config = JdtlsConfig {
-            jdtls_home: corpus.join("tools/jdtls-1.63.0"),
-            debug_plugin: corpus.join(
-                "tools/vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-            ),
+        let (executable, marker) = server_executable(&state_dir);
+        let config = ArroJlsConfig {
+            executable,
             java_home: java_home.clone(),
             project_root: root.clone(),
             state_dir: state_dir.join("server"),
@@ -747,21 +743,19 @@ impl RealLanguage {
                 },
             ],
             maven_settings: None,
-            gradle_home: None,
             gradle_user_home: gradle_home(),
-            gradle_java_home: Some(jdk(&corpus, "17")),
             offline: false,
             environment: HashMap::new(),
-            max_heap_mb: None,
         };
-        Self::start(config, root, java_home, state_dir)
+        Self::start(config, root, java_home, state_dir, marker)
     }
 
     fn start(
-        config: JdtlsConfig,
+        config: ArroJlsConfig,
         root: PathBuf,
         java_home: PathBuf,
         state_dir: PathBuf,
+        marker: String,
     ) -> Result<Self, String> {
         let session =
             JavaSession::open(config, Trust::Trusted).map_err(|error| error.to_string())?;
@@ -770,6 +764,7 @@ impl RealLanguage {
             root,
             java_home,
             state_dir,
+            marker,
         })
     }
 
@@ -793,7 +788,7 @@ impl RealLanguage {
             .set_project_model(&Arc::new(model.clone()));
     }
 
-    /// Starts debugging through the real plugin inside jdtls.
+    /// Starts debugging through the real debug extension of the language server.
     pub fn debugger(&self) -> Arc<dyn DebugService> {
         Arc::new(JavaDebugger::new(
             self.session.project().clone(),
@@ -803,7 +798,7 @@ impl RealLanguage {
 
     /// The text every process of this server carries on its command line.
     pub fn process_marker(&self) -> String {
-        self.state_dir.join("server").display().to_string()
+        self.marker.clone()
     }
 
     /// Compiles a probe class with a `main` and a line to stop on.
@@ -1434,7 +1429,8 @@ pub fn unused_import_is_gone(text: &str) -> bool {
 /// The process ids whose command line contains `marker`.
 pub fn processes_with(marker: &str) -> Vec<u32> {
     let script = format!(
-        "Get-CimInstance Win32_Process -Filter \"Name='java.exe'\" | Where-Object {{ \
+        "Get-CimInstance Win32_Process | Where-Object {{ \
+         $_.Name -notin @('powershell.exe', 'pwsh.exe', 'cmd.exe') -and \
          $_.CommandLine -and $_.CommandLine.Contains('{marker}') }} | \
          ForEach-Object {{ $_.ProcessId }}"
     );

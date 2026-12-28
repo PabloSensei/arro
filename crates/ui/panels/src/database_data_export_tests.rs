@@ -5,7 +5,9 @@
 
 use database::{Column, ColumnKind, Value};
 
-use crate::database_data::{DataExportFormat, export_file_name, render_data_export};
+use crate::database_data::{
+    DataExportFormat, export_file_name, render_copied_json, render_copied_tsv, render_data_export,
+};
 
 fn column(name: &str, kind: ColumnKind) -> Column {
     Column {
@@ -158,6 +160,97 @@ fn an_empty_table_renders_no_rows() {
     assert_eq!(render_data_export(DataExportFormat::Csv, &[], &[]), "");
     assert_eq!(render_data_export(DataExportFormat::Tsv, &[], &[]), "");
     assert_eq!(render_data_export(DataExportFormat::Json, &[], &[]), "[]\n");
+}
+
+#[test]
+fn copy_tsv_has_the_headers_and_escapes_tabs_line_breaks_and_backslashes() {
+    let columns = vec![
+        column("ID", ColumnKind::Integer),
+        column("Имя\tколонки", ColumnKind::Text),
+        column("NOTE", ColumnKind::Text),
+    ];
+    let rows = vec![
+        vec![
+            Some(Value::Integer(1)),
+            Some(Value::Text("Ann\tA".into())),
+            None,
+        ],
+        vec![
+            Some(Value::Integer(2)),
+            None,
+            Some(Value::Text("Bob\nline\\end\r".into())),
+        ],
+    ];
+
+    assert_eq!(
+        render_copied_tsv(&columns, &rows),
+        "ID\tИмя\\tколонки\tNOTE\n\
+         1\tAnn\\tA\t\n\
+         2\t\tBob\\nline\\\\end\\r\n"
+    );
+}
+
+#[test]
+fn copy_json_keeps_types_null_and_cyrillic_and_writes_an_unselected_cell_as_null() {
+    let columns = vec![
+        column("ID", ColumnKind::Integer),
+        column("NAME", ColumnKind::Text),
+        column("ACTIVE", ColumnKind::Boolean),
+        column("SCORE", ColumnKind::Number),
+        column("Заметка", ColumnKind::Text),
+    ];
+    let rows = vec![
+        vec![
+            Some(Value::Integer(1)),
+            Some(Value::Text("Ann \"A\"\nПривет".into())),
+            Some(Value::Boolean(true)),
+            Some(Value::Decimal("12.50".into())),
+            None,
+        ],
+        vec![
+            Some(Value::Integer(2)),
+            None,
+            Some(Value::Boolean(false)),
+            Some(Value::Real(f64::NAN)),
+            Some(Value::Text("tab\there".into())),
+        ],
+    ];
+
+    let text = render_copied_json(&columns, &rows);
+    assert!(text.contains("Привет"), "Unicode stays readable: {text:?}");
+    let value: serde_json::Value = serde_json::from_str(&text).expect("the copy is JSON");
+    assert_eq!(
+        value,
+        serde_json::json!([
+            {
+                "ID": 1,
+                "NAME": "Ann \"A\"\nПривет",
+                "ACTIVE": true,
+                "SCORE": 12.5,
+                "Заметка": null
+            },
+            {
+                "ID": 2,
+                "NAME": null,
+                "ACTIVE": false,
+                "SCORE": "NaN",
+                "Заметка": "tab\there"
+            }
+        ])
+    );
+}
+
+#[test]
+fn copying_an_empty_table_renders_the_same_as_the_export() {
+    let columns = vec![
+        column("ID", ColumnKind::Integer),
+        column("NAME", ColumnKind::Text),
+    ];
+
+    assert_eq!(render_copied_tsv(&columns, &[]), "ID\tNAME\n");
+    assert_eq!(render_copied_json(&columns, &[]), "[]\n");
+    assert_eq!(render_copied_tsv(&[], &[]), "");
+    assert_eq!(render_copied_json(&[], &[]), "[]\n");
 }
 
 #[test]

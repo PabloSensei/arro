@@ -57,10 +57,18 @@ pub const ASK_AI: &str = "ai.ask_selection";
 pub const EXPLAIN_CODE: &str = "ai.explain_selection";
 /// The command of the editor menu and of Find Action: reviews the selected code.
 pub const REVIEW_CODE: &str = "ai.review_selection";
+/// The command of the editor menu and of Find Action: writes tests for the selected code.
+pub const WRITE_TESTS: &str = "ai.write_tests_selection";
+/// The command of the editor menu and of Find Action: looks for bugs in the selected code.
+pub const FIND_BUGS: &str = "ai.find_bugs_selection";
 /// What Explain Code puts in the message box before the mention of the selection.
 const EXPLAIN_PROMPT: &str = "Explain the selected code.";
 /// What Review Code puts in the message box before the mention of the selection.
 const REVIEW_PROMPT: &str = "Review the selected code for bugs, risks and possible improvements.";
+/// What Write Tests puts in the message box before the mention of the selection.
+const WRITE_TESTS_PROMPT: &str = "Write tests for the selected code.";
+/// What Find Bugs puts in the message box before the mention of the selection.
+const FIND_BUGS_PROMPT: &str = "Find bugs and edge cases in the selected code.";
 
 /// What a mock run keeps alive: its home and its model API.
 type Kept = Box<dyn Send>;
@@ -1782,8 +1790,8 @@ impl AgentsPanel {
         self.prepare_ai(None, selection, window, cx);
     }
 
-    /// Explain Code or Review Code from the editor: as Ask AI, with the request already in
-    /// the message box before `@selection`. The user adds to it and sends it.
+    /// Explain Code, Review Code, Write Tests or Find Bugs from the editor: as Ask AI, with
+    /// the request already in the message box before `@selection`. The user adds to it and sends it.
     pub(crate) fn ask_ai_with(
         &mut self,
         prompt: &str,
@@ -2822,6 +2830,24 @@ pub(crate) fn review_code(
     cx: &mut Context<Workspace>,
 ) {
     ask_ai_about_selection(workspace, window, cx, Some(REVIEW_PROMPT));
+}
+
+/// The command of Write Tests: puts the test request in the message box.
+pub(crate) fn write_tests(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    ask_ai_about_selection(workspace, window, cx, Some(WRITE_TESTS_PROMPT));
+}
+
+/// The command of Find Bugs: puts the bug hunting request in the message box.
+pub(crate) fn find_bugs(
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    ask_ai_about_selection(workspace, window, cx, Some(FIND_BUGS_PROMPT));
 }
 
 fn ask_ai_about_selection(

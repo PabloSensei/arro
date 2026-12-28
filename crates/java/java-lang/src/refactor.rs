@@ -23,7 +23,7 @@ use tokio::runtime::Handle;
 
 use crate::members::{self, CallSite, SourceFile, TypeFile};
 
-const SOURCE: SourceId = SourceId::new("jdtls");
+const SOURCE: SourceId = SourceId::new("arro-jls");
 
 /// The request that describes the members and the packages of a new interface.
 const CHECK_INTERFACE: &str = "java/checkExtractInterfaceStatus";
@@ -37,7 +37,7 @@ const CONVERT_VARIABLE_TO_FIELD: &str = "convertVariableToField";
 const NO_ANSWER: &str = "The language server did not answer";
 const NO_EDITS: &str = "The server returned no edits";
 
-/// The refactorings of jdtls whose form the window shows.
+/// The refactorings of the server whose form the window shows.
 pub(crate) struct RefactorForms {
     router: Arc<Router>,
     runtime: Handle,

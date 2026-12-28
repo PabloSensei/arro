@@ -33,20 +33,9 @@ fn budget_of(metric: &str) -> Option<&'static Budget> {
         "search.files" => "find_in_files_15k_files_warm",
         "index.scan" => "source_index_15k_files",
         "git.command" => "git_status_update",
-        // The server budgets are pending, so their ids are found by prefix and state.
-        "lsp.completion" => return pending_budget("completion_"),
-        "lsp.definition" => return pending_budget("ctrl_b_"),
         _ => return None,
     };
     budgets().get(id)
-}
-
-/// A budget whose value waits for a spike: only its id and the pending mark are known.
-fn pending_budget(prefix: &str) -> Option<&'static Budget> {
-    budgets()
-        .iter()
-        .find(|(id, budget)| budget.pending && id.starts_with(prefix))
-        .map(|(_, budget)| budget)
 }
 
 #[derive(Default)]
@@ -631,6 +620,11 @@ mod tests {
             "editor.keystroke",
             Some(Duration::from_millis(13))
         ));
-        assert_eq!(budget_text("lsp.completion"), "pending");
+        assert_eq!(budget_text("editor.keystroke"), "12 ms");
+        assert_eq!(
+            budget_text("lsp.completion"),
+            "",
+            "the server has no pending budget now"
+        );
     }
 }

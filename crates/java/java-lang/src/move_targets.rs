@@ -16,7 +16,7 @@ use lsp_client::uri::file_path;
 use semantic_router::Router;
 use tokio::runtime::Handle;
 
-const SOURCE: SourceId = SourceId::new("jdtls");
+const SOURCE: SourceId = SourceId::new("arro-jls");
 
 const TITLE: &str = "Move Instance Method";
 

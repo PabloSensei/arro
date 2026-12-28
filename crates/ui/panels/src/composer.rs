@@ -8,6 +8,8 @@ use agent_core::PromptPart;
 /// The mention of whatever the editor has selected when the message goes out.
 pub const SELECTION: &str = "selection";
 const SHOWN: usize = 8;
+/// How many sent messages the history of the box keeps.
+const HISTORY_LIMIT: usize = 50;
 
 /// What the editor had selected: its file, first and last line from 1, and the text.
 pub type Selection = (PathBuf, (u32, u32), String);
@@ -19,6 +21,12 @@ pub struct Composer {
     pub chosen: usize,
     /// What Ask AI picked before the panel took the focus, for the next message.
     selection: Option<Selection>,
+    /// Sent messages, newest first, without the ones around them.
+    history: Vec<String>,
+    /// The shown entry of `history`; `None` while the user edits a fresh draft.
+    history_index: Option<usize>,
+    /// The draft the user had before Up entered the history.
+    draft: String,
 }
 
 fn relative(root: &Path, path: &Path) -> String {
@@ -27,19 +35,28 @@ fn relative(root: &Path, path: &Path) -> String {
 }
 
 impl Composer {
+    /// Editing the text leaves the history view: what is shown becomes the draft.
+    fn leave_history(&mut self) {
+        self.history_index = None;
+        self.draft.clear();
+    }
+
     pub fn insert(&mut self, text: &str) {
+        self.leave_history();
         self.text.push_str(text);
         self.chosen = 0;
     }
 
-    /// Replaces the draft with a prepared request, as Explain Code and Review Code do.
+    /// Replaces the draft with a prepared request, as the editor AI actions do.
     pub fn prefill(&mut self, text: &str) {
+        self.leave_history();
         self.text.clear();
         self.text.push_str(text);
         self.chosen = 0;
     }
 
     pub fn backspace(&mut self) {
+        self.leave_history();
         self.text.pop();
         self.chosen = 0;
     }
@@ -47,7 +64,57 @@ impl Composer {
     pub fn take(&mut self) -> String {
         self.chosen = 0;
         self.selection = None;
+        self.leave_history();
         std::mem::take(&mut self.text)
+    }
+
+    /// Adds a sent message to the history, newest first, without repeats in a row.
+    pub fn remember(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() || self.history.first().is_some_and(|last| last == text) {
+            return;
+        }
+        self.history.insert(0, text.to_string());
+        self.history.truncate(HISTORY_LIMIT);
+    }
+
+    /// Shows the message before the shown one, or the newest one from a draft; false at
+    /// the oldest message or without history.
+    pub fn history_previous(&mut self) -> bool {
+        if self.history.is_empty() {
+            return false;
+        }
+        match self.history_index {
+            None => {
+                self.draft = self.text.clone();
+                self.history_index = Some(0);
+            }
+            Some(index) if index + 1 < self.history.len() => {
+                self.history_index = Some(index + 1);
+            }
+            Some(_) => return false,
+        }
+        let index = self.history_index.unwrap_or(0);
+        self.text = self.history[index].clone();
+        self.chosen = 0;
+        true
+    }
+
+    /// Shows the message after the shown one; past the newest one the saved draft comes
+    /// back. False without a shown history message.
+    pub fn history_next(&mut self) -> bool {
+        let Some(index) = self.history_index else {
+            return false;
+        };
+        if index == 0 {
+            self.history_index = None;
+            self.text = std::mem::take(&mut self.draft);
+        } else {
+            self.history_index = Some(index - 1);
+            self.text = self.history[index - 1].clone();
+        }
+        self.chosen = 0;
+        true
     }
 
     /// Keeps the selection of Ask AI for the next message, so that moving the caret in
@@ -63,6 +130,7 @@ impl Composer {
 
     /// Puts the mention of the selection in the box, once.
     pub fn mention_selection(&mut self) {
+        self.leave_history();
         if self
             .text
             .split_whitespace()
@@ -111,6 +179,7 @@ impl Composer {
 
     /// Puts `choice` in place of the mention being typed.
     pub fn complete(&mut self, choice: &str) {
+        self.leave_history();
         let start = self.text.rfind(char::is_whitespace).map_or(0, |at| at + 1);
         self.text.truncate(start);
         self.text.push('@');
@@ -184,5 +253,92 @@ mod tests {
             &parts[2],
             PromptPart::Snippet { lines: (2, 3), .. }
         ));
+    }
+
+    #[test]
+    fn history_keeps_trimmed_messages_newest_first_without_repeats_up_to_fifty() {
+        let mut composer = Composer::default();
+        for text in ["", "   ", "\n"] {
+            composer.remember(text);
+        }
+        assert!(!composer.history_previous(), "nothing was sent yet");
+
+        composer.remember("  first  ");
+        composer.remember("first");
+        composer.remember("second\n");
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "second");
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "first");
+        assert!(!composer.history_previous(), "the oldest stays in place");
+
+        let mut composer = Composer::default();
+        for index in 1..=60 {
+            composer.remember(&format!("message {index}"));
+        }
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "message 60");
+        for _ in 0..49 {
+            assert!(composer.history_previous());
+        }
+        assert_eq!(composer.text, "message 11");
+        assert!(!composer.history_previous(), "older messages fall off");
+    }
+
+    #[test]
+    fn history_arrows_go_from_the_draft_to_the_oldest_and_back() {
+        let mut composer = Composer::default();
+        composer.remember("first");
+        composer.remember("second");
+        composer.insert("multi\nline draft");
+
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "second");
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "first");
+        assert!(!composer.history_previous());
+        assert_eq!(composer.text, "first");
+
+        assert!(composer.history_next());
+        assert_eq!(composer.text, "second");
+        assert!(composer.history_next());
+        assert_eq!(composer.text, "multi\nline draft");
+        assert!(!composer.history_next(), "the draft is not history");
+        assert_eq!(composer.text, "multi\nline draft");
+
+        composer.take();
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "second");
+        assert!(composer.history_next());
+        assert_eq!(composer.text, "", "the empty draft comes back");
+    }
+
+    #[test]
+    fn editing_a_shown_history_message_starts_a_new_draft() {
+        let mut composer = Composer::default();
+        composer.remember("older");
+        composer.remember("newer");
+        composer.insert("draft");
+        composer.history_previous();
+        composer.insert("!");
+        assert_eq!(composer.text, "newer!");
+        assert!(
+            !composer.history_next(),
+            "the edited text is a draft, not a history entry"
+        );
+
+        composer.history_previous();
+        assert_eq!(composer.text, "newer");
+        assert!(composer.history_previous());
+        composer.backspace();
+        assert_eq!(composer.text, "olde");
+        assert!(!composer.history_next());
+        assert_eq!(composer.take(), "olde");
+
+        assert!(composer.history_previous());
+        assert_eq!(composer.text, "newer", "take keeps the history");
+        assert!(composer.history_next());
+        assert_eq!(composer.text, "", "take resets the view to a fresh draft");
+        assert!(!composer.history_next());
     }
 }

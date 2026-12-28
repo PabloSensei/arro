@@ -28,7 +28,6 @@
   <img alt="Rust" src="https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white">
   <img alt="GPUI" src="https://img.shields.io/badge/GPUI-DirectX%2011-1F1F23?style=for-the-badge">
   <img alt="Java" src="https://img.shields.io/badge/Java-8%E2%80%9325-EA580C?style=for-the-badge&logo=openjdk&logoColor=white">
-  <img alt="Eclipse JDT LS" src="https://img.shields.io/badge/Eclipse%20JDT%20LS-2C2255?style=for-the-badge&logo=eclipseide&logoColor=white">
   <img alt="tree-sitter" src="https://img.shields.io/badge/tree--sitter-1F1F23?style=for-the-badge">
   <img alt="Maven" src="https://img.shields.io/badge/Maven-C71A36?style=for-the-badge&logo=apachemaven&logoColor=white">
   <img alt="Gradle" src="https://img.shields.io/badge/Gradle-02303A?style=for-the-badge&logo=gradle&logoColor=white">
@@ -55,7 +54,7 @@
 
 - **Native and fast.** Rust from top to bottom and a GPU-rendered UI on GPUI. No Electron, no web view, no JavaScript in the interface.
 - **Feels like home for IntelliJ users.** The same shortcuts (Shift Shift, Ctrl+N, Alt+Enter, Ctrl+Alt+L, Shift+F10…), the same menus and the same tool windows, so moving over takes minutes, not weeks.
-- **Light.** The IDE itself stays small; the heavy lifting goes to the Eclipse JDT Language Server, which Arro starts, watches and restarts for you.
+- **Light.** The IDE itself stays small; Java analysis runs in arro-jls, Arro's own pure-Rust language server, without a JVM.
 - **AI-native.** Claude Code, Codex and any MCP client work with Arro, not around it. They read diagnostics, usages and the project structure from the IDE, set breakpoints and step through a test in Arro's own debugger. Their edits come to you as hunks to accept or reject, they build and run tests only with your permission, and **Fix with AI** sends an error to an agent from where you see it.
 - **Safe with code you just cloned.** A project you have not trusted yet opens in Safe Mode: you can read, search and use Git, but no build script, Maven or Gradle wrapper, compiler plugin or language server runs until you press Trust Project.
 - **Never freezes on a tool.** Builds, Git, the language server and the debugger all run outside the UI thread. A slow Maven import does not stop typing.
@@ -126,14 +125,12 @@ And the rest you expect from an IDE: a New Project wizard for Maven, Gradle and 
 
 Download the package or archive for your system from [Releases](https://github.com/PabloSensei/arro/releases/latest). Every file has a `.sha256` file next to it.
 
-Whichever system you use, install a JDK 25 or newer for the language server, for example [Eclipse Temurin 25](https://adoptium.net/temurin/releases/?version=25&package=jdk). Your projects can still build on their own JDK, from 8 to 25. The Java language server and the debugger are already in the archive.
+You need no JDK to open and edit Java files: arro-jls, the pure-Rust language server, is bundled and runs without a JVM. Building, running, testing and debugging need a project JDK, from 8 to 25; [Eclipse Temurin 25](https://adoptium.net/temurin/releases/?version=25&package=jdk) is one choice.
 
 ### Windows 11 x86-64
 
 1. Unpack `arro-<version>-windows-x86_64.zip`.
 2. Run `arro.exe` and open a folder with a Maven or Gradle project.
-
-`run-arro.cmd` finds the JDK and the bundled tools for you; starting `arro.exe` directly works too.
 
 ### Linux x86-64
 
@@ -161,7 +158,7 @@ On other distributions, or without root, use the archive:
 
 An archive installation updates itself.
 
-The window needs `libfontconfig`, `libwayland`, `libx11`, `libxcb` and `libxkbcommon` at run time. The archive includes `README.txt` with the JDK search paths and the servers it ships.
+The window needs `libfontconfig`, `libwayland`, `libx11`, `libxcb` and `libxkbcommon` at run time. The archive includes `README.txt` with the JDK search paths and the bundled language server.
 
 ### macOS (Apple silicon)
 
@@ -169,7 +166,7 @@ The window needs `libfontconfig`, `libwayland`, `libx11`, `libxcb` and `libxkbco
 2. The build is signed ad hoc, not notarized: the first start is stopped by Gatekeeper. Control-click `Arro.app`, choose Open and confirm, or run `xattr -dr com.apple.quarantine /Applications/Arro.app`.
 3. Open `Arro.app`, or run `open Arro.app --args /work/shop` for a project folder.
 
-An Intel build (`macos-x86_64`) is made when the release runner is an Intel Mac; the Apple silicon archive is the one published today. `README.txt` inside the bundle explains the JDK search and where Arro keeps its files.
+An Intel build (`macos-x86_64`) is made when the release runner is an Intel Mac; the Apple silicon archive is the one published today. `README.txt` inside the bundle explains the JDK search, the bundled language server and where Arro keeps its files.
 
 ### Updates and limitations
 
@@ -224,7 +221,7 @@ Found a problem? [Open an issue](https://github.com/PabloSensei/arro/issues/new)
 
 ## Acknowledgements
 
-Arro stands on the work of others: [GPUI](https://github.com/zed-industries/zed) by Zed Industries for the UI, the [Eclipse JDT Language Server](https://github.com/eclipse-jdtls/eclipse.jdt.ls) and [java-debug](https://github.com/microsoft/java-debug) for Java, [tree-sitter](https://tree-sitter.github.io/) for parsing, [Lucide](https://lucide.dev) for icon shapes, and the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts.
+Arro stands on the work of others: [GPUI](https://github.com/zed-industries/zed) by Zed Industries for the UI, [arro-jls](https://github.com/PabloSensei/arro-jls) for Java analysis, [tree-sitter](https://tree-sitter.github.io/) for parsing, [Lucide](https://lucide.dev) for icon shapes, and the [Inter](https://rsms.me/inter/) and [JetBrains Mono](https://www.jetbrains.com/lp/mono/) fonts.
 
 ## License
 

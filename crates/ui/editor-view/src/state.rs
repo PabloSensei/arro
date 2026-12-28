@@ -633,12 +633,23 @@ impl EditorState {
         edits
     }
 
+    /// The formatting edits of a save on their own, before the save asks the language
+    /// for its actions on the formatted text.
+    pub fn apply_save_format_edits(&mut self, edits: Vec<Edit>) -> Option<Change> {
+        self.catch_up();
+        if self.is_read_only() || edits.is_empty() {
+            return None;
+        }
+        let change = self.buffer.apply_batches(vec![edits]);
+        self.finish(change)
+    }
+
     /// The edits of the language a save made, with the save rules of `.editorconfig` and
     /// the settings after them, as one undo step. `edits` are in the coordinates of the
     /// text as it is now.
     pub fn apply_save_action_edits(&mut self, edits: Vec<Edit>) -> Option<Change> {
         self.catch_up();
-        if self.is_read_only() || edits.is_empty() {
+        if self.is_read_only() {
             return None;
         }
         let text = self.buffer.text();
@@ -653,6 +664,9 @@ impl EditorState {
             .map(|selection| transform_offset(selection.head, &edits))
             .collect();
         let local = self.save_edits(&after, &carets);
+        if edits.is_empty() && local.is_empty() {
+            return None;
+        }
         let appended = local
             .last()
             .is_some_and(|edit| edit.range == (after.len()..after.len()));

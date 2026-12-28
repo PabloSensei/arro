@@ -1,5 +1,5 @@
 //! Debugging without a window: the mock adapter of `lang-fixture` and the real debug
-//! plugin of jdtls on a copy of PetClinic.
+//! plugin of arro-jls on a copy of PetClinic.
 //!
 //! `cargo test -p java-lang --test debug` runs the mock scenario. The real ones need
 //! `IDE_CORPUS`, `MAVEN_USER_HOME` and the helpers
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use dap_client::{BreakpointSpec, Command as DebugCommand, DebugService, DebugState, Snapshot};
 use java_exec::{JavaTestProvider, JvmFlags};
-use java_lang::{DebugExtension, JavaDebugger, JavaProject, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, DebugExtension, JavaDebugger, JavaProject, Runtime, State};
 use java_project::{BuildEnv, Jdk};
 use platform::CanonPath;
 use proc_sup::ProcessSpec;
@@ -98,7 +98,7 @@ struct Fixture {
     probe: PathBuf,
     classes: PathBuf,
     settings: PathBuf,
-    config: JdtlsConfig,
+    config: ArroJlsConfig,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -170,17 +170,21 @@ fn fixture_for(build: Build) -> Fixture {
     .unwrap();
 
     let jdk = fs::canonicalize(corpus.join("jdk/25")).unwrap();
-    let tools = corpus.join("tools");
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus.join("jdk").join(version)).unwrap(),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
+    let executable = PathBuf::from(
+        std::env::var_os("ARRO_JLS_EXE").expect("set ARRO_JLS_EXE to the arro-jls executable"),
+    );
+    assert!(
+        executable.is_file(),
+        "arro-jls is not there: {}",
+        executable.display()
+    );
+    let config = ArroJlsConfig {
+        executable,
         java_home: jdk.clone(),
         project_root: root.clone(),
         state_dir,
@@ -189,12 +193,9 @@ fn fixture_for(build: Build) -> Fixture {
             runtime("JavaSE-25", "25", true),
         ],
         maven_settings: Some(settings.clone()),
-        gradle_home: None,
         gradle_user_home: None,
-        gradle_java_home: None,
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
 
     let classes = scratch.join("classes");
@@ -283,7 +284,7 @@ async fn ready(project: &JavaProject) {
         status.wait_for(|status| status.state == State::Ready),
     )
     .await;
-    waited.expect("jdtls did not get ready in time").unwrap();
+    waited.expect("arro-jls did not get ready in time").unwrap();
 }
 
 fn wait_for(

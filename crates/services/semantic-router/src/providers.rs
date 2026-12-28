@@ -544,6 +544,70 @@ async fn organize_edits(
     Ok(Some(actions))
 }
 
+/// Organize imports for a server that offers no organize action when every import is
+/// unused, only quick fixes that remove them one by one. The removal edits of those
+/// fixes make one organize answer, so Optimize Imports still takes the imports away.
+async fn removed_import_entries(
+    router: &Router,
+    place: &Place,
+    range: Range,
+    published: &Published,
+) -> Vec<ActionEntry> {
+    let actions = router
+        .code_actions(
+            place.clone(),
+            range,
+            published,
+            Some(vec![lsp::CodeActionKind::QUICKFIX]),
+        )
+        .await;
+    let Ok(Some(actions)) = actions else {
+        return Vec::new();
+    };
+    let mut changes: Vec<(Uri, Vec<lsp::TextEdit>)> = Vec::new();
+    for action in actions {
+        let lsp::CodeActionOrCommand::CodeAction(action) = action else {
+            continue;
+        };
+        if action.disabled.is_some()
+            || !action
+                .kind
+                .as_ref()
+                .is_some_and(|kind| kind.as_str().starts_with("quickfix"))
+            || !action.title.starts_with("Remove unused import")
+        {
+            continue;
+        }
+        let Some(edit) = action.edit else {
+            continue;
+        };
+        for (uri, edits) in edit.changes.into_iter().flatten() {
+            match changes.iter_mut().find(|(known, _)| *known == uri) {
+                Some((_, known)) => known.extend(edits),
+                None => changes.push((uri, edits)),
+            }
+        }
+    }
+    if changes.is_empty() {
+        return Vec::new();
+    }
+    let change = workspace_change(lsp::WorkspaceEdit {
+        changes: Some(changes.into_iter().collect()),
+        ..lsp::WorkspaceEdit::default()
+    });
+    vec![ActionEntry {
+        title: "Organize imports".to_owned(),
+        kind: Some(ActionKind::OrganizeImports),
+        code: Some("source.organizeImports".to_owned()),
+        preferred: false,
+        edits: change.edits,
+        renames: change.renames,
+        handle: None,
+        resolve: None,
+        rename: None,
+    }]
+}
+
 async fn action_entries(
     router: &Router,
     response: Option<lsp::CodeActionResponse>,
@@ -1792,6 +1856,9 @@ impl Provider<ActionQuery, Vec<ActionEntry>> for LspProviders {
                 }
                 Err(error) => return Some(Err(error)),
             };
+            if entries.is_empty() && query.only == Some(ActionKind::OrganizeImports) {
+                entries = removed_import_entries(&router, &place, range, &published).await;
+            }
             if asking_source {
                 for source in prompt_sources {
                     if entries
@@ -2266,6 +2333,7 @@ fn extract_command(kind: lang_api::ExtractKind) -> &'static str {
         lang_api::ExtractKind::Variable => "extractVariable",
         lang_api::ExtractKind::Constant => "extractConstant",
         lang_api::ExtractKind::Field => "extractField",
+        lang_api::ExtractKind::Parameter => "introduceParameter",
     }
 }
 
