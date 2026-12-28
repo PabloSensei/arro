@@ -2380,7 +2380,7 @@ fn uri_file_kind(uri: &str) -> Option<FileKind> {
     file_kind(&path)
 }
 
-/// The Java side of the window: the answers of jdtls, with the answers of the message
+/// The Java side of the window: the answers of the server, with the answers of the message
 /// bundles in front. A place that is a key does not reach the server, and the checks of
 /// both sides are shown together.
 pub(crate) struct JavaMessages {
@@ -2434,7 +2434,7 @@ impl JavaMessages {
     }
 
     /// The text of an open document. The disk is not read here: the caller may be the
-    /// interface thread, and a closed file is left to jdtls.
+    /// interface thread, and a closed file is left to arro-jls.
     fn text_of(&self, uri: &str) -> Option<Arc<str>> {
         let parsed = Uri::from_str(uri).ok()?;
         self.router.text(&parsed)
@@ -2442,7 +2442,7 @@ impl JavaMessages {
 
     /// The text and the caret when the caret looks like a key of a bundle: inside a
     /// string literal of its line, with a key call or a validation member before the
-    /// literal. Everything else goes to jdtls without a parse.
+    /// literal. Everything else goes to arro-jls without a parse.
     fn candidate(&self, uri: &str, point: TextPoint) -> Option<(Arc<str>, usize)> {
         let text = self.text_of(uri)?;
         let offset = offset_in(&text, point);
@@ -3465,7 +3465,7 @@ mod tests {
         );
         let _ = tokio::time::timeout(Duration::from_secs(30), replies.next()).await;
 
-        // The same caret outside a literal goes to jdtls without a parse on the caller.
+        // The same caret outside a literal goes to arro-jls without a parse on the caller.
         let java = java_messages(support.clone(), &uri, &text);
         let started = Instant::now();
         let mut replies = lang_api::ask(&java as &dyn Provider<DocumentSpot, CompletionList>, spot);

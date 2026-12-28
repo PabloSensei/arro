@@ -14,8 +14,8 @@ fn every_crate_of_the_binary_has_a_license_and_the_assets_are_named() {
     assert!(text.contains("Inter 4.1"));
     assert!(text.contains("JetBrains Mono 2.304"));
     assert!(text.contains("Apache-2.0"));
-    assert!(text.contains("EPL-2.0"));
-    assert!(text.contains("EPL-1.0"));
+    assert!(text.contains("arro-jls 0.2.0"));
+    assert!(text.contains("GPL-3.0-or-later"));
     assert!(text.contains("MIT-licensed"));
     assert!(text.contains("trademarks of JetBrains"));
     assert!(text.contains("no product logos"));

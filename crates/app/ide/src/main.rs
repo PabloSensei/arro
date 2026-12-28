@@ -347,9 +347,9 @@ fn migrate_recent_projects(state_dir: &Path) {
     }
 }
 
-/// Looks for the JDK of jdtls, jdtls and java-debug on its own thread while the
-/// settings and the project load: the search reads folders of the machine. It does
-/// not start the server; `language_server` does that after the join.
+/// Looks for arro-jls and a project JDK on its own thread while the settings and the
+/// project load: the search reads folders of the machine. It does not start the server;
+/// `language_server` does that after the join.
 fn find_toolchain() -> thread::JoinHandle<Result<Toolchain, Missing>> {
     thread::Builder::new()
         .name("java-setup".into())
@@ -359,23 +359,6 @@ fn find_toolchain() -> thread::JoinHandle<Result<Toolchain, Missing>> {
             java_lang::discover(&search)
         })
         .expect("the java-setup thread starts")
-}
-
-/// The `os` the Adoptium download page takes for this machine.
-fn jdk_download_os() -> &'static str {
-    if cfg!(target_os = "windows") {
-        "windows"
-    } else if cfg!(target_os = "macos") {
-        "mac"
-    } else {
-        "linux"
-    }
-}
-
-/// The download page of JDK 25 for one system: Adoptium names the systems `windows`,
-/// `linux` and `mac`, and a link of another system offers a build the machine cannot run.
-fn jdk_download_url_for(os: &str) -> String {
-    format!("https://adoptium.net/temurin/releases/?version=25&os={os}&arch=x64&package=jdk")
 }
 
 /// What the application starts for the window: the session while it lives, the server the
@@ -388,14 +371,13 @@ type LanguageStartup = (
     Option<Rc<dyn panels::LanguageStart>>,
 );
 
-/// Starts jdtls in the background. The session must live as long as the window.
+/// Starts arro-jls in the background. The session must live as long as the window.
 /// `toolchain` is what `find_toolchain` found; when it is missing, the status line
 /// names the tool and explains where it goes.
 fn language_server(
     launch: &Launch,
     toolchain: Result<Toolchain, Missing>,
     build_tools: &BuildTools,
-    max_heap_mb: Option<u32>,
     trust: Trust,
 ) -> LanguageStartup {
     let (sender, status) = futures_channel::mpsc::unbounded();
@@ -409,7 +391,7 @@ fn language_server(
         // once the user trusts the project.
         if let Ok(toolchain) = &toolchain {
             let config =
-                java_lang::config_of_with(toolchain, &launch.root, &launch.state_dir, build_tools);
+                java_lang::server_config(toolchain, &launch.root, &launch.state_dir, build_tools);
             // The language refuses an untrusted project before it starts anything.
             let _ = JavaSession::open(config, trust);
         }
@@ -417,7 +399,6 @@ fn language_server(
             root: launch.root.clone(),
             state_dir: launch.state_dir.clone(),
             build_tools: build_tools.clone(),
-            max_heap_mb,
             session: Arc::new(Mutex::new(None)),
         });
         return (None, none(status), None, Some(starter));
@@ -429,26 +410,18 @@ fn language_server(
             let text = format!("{}\n{}", missing.status_line(), missing.details());
             sender.unbounded_send(text).ok();
             let setup = panels::LanguageSetup {
-                download: (missing == Missing::Jdk).then(|| {
-                    (
-                        "Download JDK 25".into(),
-                        jdk_download_url_for(jdk_download_os()),
-                    )
-                }),
+                download: None,
                 check: Some(Box::new(JavaSetupCheck {
                     root: launch.root.clone(),
                     state_dir: launch.state_dir.clone(),
                     build_tools: build_tools.clone(),
-                    max_heap_mb,
                     session: Arc::new(Mutex::new(None)),
                 })),
             };
             return (None, none(status), Some(setup), None);
         }
     };
-    let mut config =
-        java_lang::config_of_with(&toolchain, &launch.root, &launch.state_dir, build_tools);
-    config.max_heap_mb = max_heap_mb;
+    let config = java_lang::server_config(&toolchain, &launch.root, &launch.state_dir, build_tools);
     match JavaSession::open(config, trust) {
         Ok(session) => {
             session.watch_status(move |text| {
@@ -476,7 +449,6 @@ struct JavaSetupCheck {
     root: PathBuf,
     state_dir: PathBuf,
     build_tools: BuildTools,
-    max_heap_mb: Option<u32>,
     session: Arc<Mutex<Option<JavaSession>>>,
 }
 
@@ -502,7 +474,6 @@ impl LanguageStart for JavaSetupCheck {
         let root = self.root.clone();
         let state_dir = self.state_dir.clone();
         let build_tools = self.build_tools.clone();
-        let max_heap_mb = self.max_heap_mb;
         let session = Arc::clone(&self.session);
         thread::spawn(move || {
             let exe = std::env::current_exe().ok();
@@ -511,8 +482,7 @@ impl LanguageStart for JavaSetupCheck {
                 let _ = started.unbounded_send(None);
                 return;
             };
-            let mut config = java_lang::config_of_with(&toolchain, &root, &state_dir, &build_tools);
-            config.max_heap_mb = max_heap_mb;
+            let config = java_lang::server_config(&toolchain, &root, &state_dir, &build_tools);
             let Ok(started_session) = JavaSession::open(config, Trust::Trusted) else {
                 let _ = started.unbounded_send(None);
                 return;
@@ -690,7 +660,7 @@ fn forget_replaced_tools() {
     let Ok(install) = updater::install_dir() else {
         return;
     };
-    for name in [java_lang::JDTLS_HOME, java_lang::DEBUG_PLUGIN] {
+    for name in [java_lang::ARRO_JLS] {
         let Some(value) = std::env::var_os(name) else {
             continue;
         };
@@ -731,6 +701,7 @@ fn main() -> ExitCode {
         .unwrap_or_else(state_folder);
     migrate_recent_projects(&state_dir);
     let logs = state_dir.join("logs");
+    migration::remove_old_server_state_in_background(state_dir.clone(), logs.clone());
     panic_log::install(logs.clone());
     let _ = platform::install_crash_handler(
         logs.clone(),
@@ -779,7 +750,7 @@ fn main() -> ExitCode {
         Ok((launch, project, args)) => {
             // The search started before the settings and the project were read, so
             // the window waits only for the slower of the two.
-            let toolchain = toolchain.join().unwrap_or(Err(Missing::Jdtls));
+            let toolchain = toolchain.join().unwrap_or(Err(Missing::ArroJls));
             let settings =
                 workspace::Settings::load(&launch.settings_dir.join(workspace::SETTINGS_FILE));
             panels::set_build_tool_names("Maven", "Gradle");
@@ -791,13 +762,8 @@ fn main() -> ExitCode {
             };
             let trust = trust_of(&launch.state_dir, &launch.root);
             let trusted = trust == Trust::Trusted;
-            let (session, server, setup, starter) = language_server(
-                &launch,
-                toolchain,
-                &settings.build_tools,
-                settings.language_max_heap(),
-                trust,
-            );
+            let (session, server, setup, starter) =
+                language_server(&launch, toolchain, &settings.build_tools, trust);
             let mut project = project;
             if let Some(session) = &session {
                 let debugger =
@@ -1108,37 +1074,5 @@ mod tests {
             .collect();
         assert!(keywords.contains(&"class"), "{keywords:?}");
         assert!(keywords.contains(&"int"), "{keywords:?}");
-    }
-
-    #[test]
-    fn the_jdk_download_link_takes_the_system() {
-        for (os, expected) in [
-            (
-                "windows",
-                "https://adoptium.net/temurin/releases/?version=25&os=windows&arch=x64&package=jdk",
-            ),
-            (
-                "linux",
-                "https://adoptium.net/temurin/releases/?version=25&os=linux&arch=x64&package=jdk",
-            ),
-            (
-                "mac",
-                "https://adoptium.net/temurin/releases/?version=25&os=mac&arch=x64&package=jdk",
-            ),
-        ] {
-            assert_eq!(jdk_download_url_for(os), expected, "{os}");
-        }
-    }
-
-    #[test]
-    fn the_download_link_of_this_machine_names_its_system() {
-        let expected = if cfg!(target_os = "windows") {
-            "windows"
-        } else if cfg!(target_os = "macos") {
-            "mac"
-        } else {
-            "linux"
-        };
-        assert_eq!(jdk_download_os(), expected);
     }
 }

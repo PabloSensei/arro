@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use base::Cancel;
 use futures_util::StreamExt;
-use jdtls_adapter::{ImportFailure, Jdtls, JdtlsConfig};
+use java_server::{ArroJls, ArroJlsConfig, ImportFailure};
 use lang_api::{
     Answer, CompletionList, Confidence, DefinitionPreview, DefinitionPreviewQuery,
     DisabledInspections, DocumentSpot, ExternalDoc, FileSymbol, FileSymbolsQuery,
@@ -32,13 +32,12 @@ use tokio::time::sleep;
 
 use crate::debug::DebugExtension;
 use crate::language::{JavaSyntax, LANGUAGE_ID, is_import_line};
-use crate::lombok::LombokSupport;
 use crate::messages::{JavaMessages, MessageBundles};
 use crate::refactor::{MemberRefactorings, RefactorForms};
 use crate::spring::SpringConfigSupport;
 use crate::spring_data::{NativeCompletion, NativeNavigation, SpringDataIndex};
 
-const SOURCE: SourceId = SourceId::new("jdtls");
+const SOURCE: SourceId = SourceId::new("arro-jls");
 
 const CLASS_FILE_CONTENTS: &str = "java/classFileContents";
 
@@ -53,14 +52,14 @@ impl fmt::Display for OpenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotTrusted => NotTrusted.fmt(f),
-            Self::Setup(error) => write!(f, "cannot prepare jdtls: {error}"),
+            Self::Setup(error) => write!(f, "cannot prepare the Java language server: {error}"),
         }
     }
 }
 
 impl std::error::Error for OpenError {}
 
-/// The text of a `jdt://` class, as jdtls decompiles or attaches it.
+/// The text of a compiled class, as the server provides it.
 pub(crate) struct ClassFiles {
     router: Arc<Router>,
     runtime: Handle,
@@ -98,7 +97,7 @@ pub struct JavaProject {
     sidecar: Sidecar,
     /// The server with its settings. Project Structure changes the runtimes here and
     /// asks the sidecar for a new process.
-    spec: Arc<Jdtls>,
+    spec: Arc<ArroJls>,
     router: Arc<Router>,
     pub(crate) root: PathBuf,
     runtime: Handle,
@@ -127,8 +126,8 @@ pub struct JavaProject {
     pub(crate) move_targets: crate::move_targets::MoveTargets,
     /// Change Signature: the server's signature with the levels the place allows.
     pub(crate) change_signature: crate::change_signature::ChangeSignatureSupport,
-    /// The Lombok agent: found in the project dependencies and applied with a restart.
-    lombok: Arc<LombokSupport>,
+    /// The local repositories of the build tools, for the Lombok jar and the sources.
+    repositories: java_project::LocalRepositories,
     /// Stack traces and thread dumps: the frames of a trace, and `jcmd` for a running
     /// program of the project.
     pub(crate) stack: crate::stack::StackService,
@@ -156,13 +155,11 @@ pub struct JavaProject {
 }
 
 /// The language server as the window sees it. A build file that appears or disappears can
-/// change the set of modules, and jdtls imports the new set only on a full import.
+/// change the set of modules, and the server imports the new set only on a full import.
 pub(crate) struct JavaServer {
     router: Arc<Router>,
     providers: Arc<LspProviders>,
     runtime: Handle,
-    /// A build file that changes can add or remove the Lombok dependency.
-    lombok: Arc<LombokSupport>,
     /// Bumped on every added or removed build file: a branch switch brings many at
     /// once, and only the import after the last of them runs.
     imports: Arc<std::sync::atomic::AtomicU64>,
@@ -207,9 +204,6 @@ impl lang_api::SemanticServer for JavaServer {
 
     fn file_changed(&self, uri: &str, change: lang_api::FileChange) {
         self.providers.file_changed(uri, change);
-        // The dependency may have appeared, disappeared or changed its version in this
-        // file, and the project model can be older than the save.
-        self.lombok.build_files_changed();
         if change == lang_api::FileChange::Changed {
             return;
         }
@@ -250,20 +244,20 @@ impl lang_api::SemanticServer for JavaServer {
 /// The latest project problems of the server, as the window reads them.
 pub(crate) struct ProjectProblems {
     failures: watch::Receiver<Option<ImportFailure>>,
-    spec: Arc<Jdtls>,
+    spec: Arc<ArroJls>,
     runtime: Handle,
 }
 
 impl ProjectProblems {
     fn list(
         failures: &watch::Receiver<Option<ImportFailure>>,
-        spec: &Jdtls,
+        spec: &Arc<ArroJls>,
     ) -> Vec<ProjectProblem> {
         let Some(failure) = failures.borrow().clone() else {
             return Vec::new();
         };
-        // Show Log opens the log of the messages of the server. The JVM output that is
-        // not a known warning joins it under its own heading before the window opens it.
+        // Show Log opens the log of the messages of the server. The server output that
+        // is not a known warning joins it under its own heading before the window opens it.
         spec.append_jvm_output();
         vec![ProjectProblem {
             file: (!failure.file.as_os_str().is_empty()).then_some(failure.file),
@@ -273,8 +267,8 @@ impl ProjectProblems {
             summary: failure.summary,
             log: Some(spec.log_file()),
             tool: failure.tool.map(|tool| match tool {
-                jdtls_adapter::BuildTool::Maven => 0,
-                jdtls_adapter::BuildTool::Gradle => 1,
+                java_server::BuildTool::Maven => 0,
+                java_server::BuildTool::Gradle => 1,
             }),
             retry: failure.retry,
         }]
@@ -424,19 +418,21 @@ fn documentation_root(text: &str) -> Option<String> {
 }
 
 impl JavaProject {
-    /// Starts jdtls for a trusted project and returns at once, on a tokio runtime.
-    pub fn open(config: JdtlsConfig, trust: Trust) -> Result<Self, OpenError> {
+    /// Starts arro-jls for a trusted project and returns at once, on a tokio runtime.
+    pub fn open(config: ArroJlsConfig, trust: Trust) -> Result<Self, OpenError> {
         if trust == Trust::Untrusted {
             return Err(OpenError::NotTrusted);
         }
         let root = config.project_root.clone();
         let cache = config.state_dir.clone();
         let offline = config.offline;
-        let repositories = crate::lombok::repositories(
-            config.maven_settings.as_deref(),
-            config.gradle_user_home.as_deref(),
+        let maven_settings = config.maven_settings.clone();
+        let gradle_user_home = config.gradle_user_home.clone();
+        let repositories = java_project::LocalRepositories::detect(
+            maven_settings.as_deref(),
+            gradle_user_home.as_deref(),
         );
-        let spec = Arc::new(Jdtls::new(config).map_err(OpenError::Setup)?);
+        let spec = Arc::new(ArroJls::new(config).map_err(OpenError::Setup)?);
         Self::start(
             spec,
             Arc::new(SupervisedLauncher),
@@ -450,15 +446,14 @@ impl JavaProject {
 
     /// Applies the choices of the user for the checks. A check that is off reaches the
     /// native providers, which then skip it before their work; the compiler problems go
-    /// to a `.prefs` file whose path changes with the choices, and the server reads it
-    /// when `workspace/didChangeConfiguration` brings the new path, without a restart.
+    /// to the server as plain settings, without a restart.
     /// False when no server setting changed.
     pub(crate) fn apply_inspection_settings(
         &self,
         settings: &lang_api::InspectionSettings,
     ) -> bool {
         self.checks.replace(settings);
-        let prefs = crate::inspections::jdt_prefs(settings);
+        let prefs = crate::inspections::compiler_prefs(settings);
         if !self.spec.set_inspection_prefs(prefs) {
             return false;
         }
@@ -470,13 +465,13 @@ impl JavaProject {
         true
     }
 
-    /// Applies the Inlay Hints settings of the window. jdtls reads them on its next
+    /// Applies the Inlay Hints settings of the window. The server reads them on its next
     /// answer, so the shown hints change without a restart of the server.
     pub(crate) fn apply_inlay_hint_settings(&self, settings: lang_api::InlayHintSettings) {
         let parameters = match settings.parameter_names {
-            lang_api::InlayParameterNames::None => jdtls_adapter::InlayParameterNames::None,
-            lang_api::InlayParameterNames::Literals => jdtls_adapter::InlayParameterNames::Literals,
-            lang_api::InlayParameterNames::All => jdtls_adapter::InlayParameterNames::All,
+            lang_api::InlayParameterNames::None => java_server::InlayParameterNames::None,
+            lang_api::InlayParameterNames::Literals => java_server::InlayParameterNames::Literals,
+            lang_api::InlayParameterNames::All => java_server::InlayParameterNames::All,
         };
         if !self.spec.set_inlay_hints(parameters, settings.type_hints) {
             return;
@@ -505,7 +500,7 @@ impl JavaProject {
     }
 
     fn start(
-        spec: Arc<Jdtls>,
+        spec: Arc<ArroJls>,
         launcher: Arc<dyn Launcher>,
         trust: Trust,
         root: PathBuf,
@@ -513,14 +508,8 @@ impl JavaProject {
         cache: PathBuf,
         offline: bool,
     ) -> Result<Self, OpenError> {
-        let failures = crate::session::follow_failures(
-            spec.watch_import_failure(),
-            spec.watch_import_starts(),
-            Arc::new(crate::session::ImportRetries::new(&cache)),
-            &Handle::current(),
-        );
         let problems = ProjectProblems {
-            failures,
+            failures: spec.watch_import_failure(),
             spec: spec.clone(),
             runtime: Handle::current(),
         };
@@ -528,24 +517,8 @@ impl JavaProject {
         let (published, revisions) = Published::new();
         let consumer: Arc<dyn ServerEvents> = published.clone();
         let autobuild = spec.autobuild();
-        // The build files name Lombok before the project model is read: the first start
-        // takes the agent, so a usual open does not start the server twice.
-        if let Some(found) = java_project::find_lombok_in_build_files(&root, &repositories)
-            && let Err(error) = spec.set_lombok(Some(jdtls_adapter::Lombok {
-                version: found.version,
-                jar: found.jar,
-            }))
-        {
-            eprintln!("the Lombok agent is not copied: {error}");
-        }
         let sidecar = Sidecar::start(spec.clone(), launcher, consumer, Limits::default(), trust)
             .map_err(|NotTrusted| OpenError::NotTrusted)?;
-        let lombok = Arc::new(LombokSupport::new(
-            root.clone(),
-            spec.clone(),
-            sidecar.reload_handle(),
-            repositories.clone(),
-        ));
         let model: Arc<std::sync::Mutex<Option<Arc<project_model::ProjectModel>>>> = Arc::default();
         let router = Router::new(sidecar.status());
         let migration_files = crate::migrations_language(root.clone());
@@ -558,7 +531,7 @@ impl JavaProject {
             router.clone(),
             Handle::current(),
             root.clone(),
-            repositories,
+            repositories.clone(),
             cache,
             model.clone(),
         );
@@ -604,7 +577,7 @@ impl JavaProject {
                 "changeSignature",
             )
             .with_override_methods("java/listOverridableMethods", "java/addOverridableMethods")
-            // With the prompt support off, jdtls lists no toString action; the two
+            // With the prompt support off, the server lists no toString action; the two
             // requests behind the prompt give the same edits without a dialog.
             .with_prompt_source(PromptSource {
                 kind: "source.generate.toString",
@@ -653,7 +626,6 @@ impl JavaProject {
             router: router.clone(),
             providers: providers.clone(),
             runtime: Handle::current(),
-            lombok: lombok.clone(),
             imports: Arc::default(),
             messages: messages.clone(),
             beans: beans.clone(),
@@ -710,6 +682,7 @@ impl JavaProject {
             class_files,
             library_sources,
             model,
+            repositories,
             problems,
             debug,
             forms,
@@ -717,7 +690,6 @@ impl JavaProject {
             move_members,
             move_targets,
             change_signature,
-            lombok,
             stack,
             spring,
             messages,
@@ -755,12 +727,6 @@ impl JavaProject {
         self.sidecar.request_stop()
     }
 
-    /// The most heap the server takes from its next start on. A running server keeps the
-    /// heap it started with.
-    pub(crate) fn set_max_heap_mb(&self, megabytes: Option<u32>) {
-        self.spec.set_max_heap_mb(megabytes);
-    }
-
     /// Project Structure chose another SDK: the server starts again with it. The state
     /// folder and the documents stay, so the window keeps working.
     pub fn set_project_jdk(&self, environment: &java_project::ResolvedEnvironment) -> bool {
@@ -771,23 +737,16 @@ impl JavaProject {
         self.sidecar.reload()
     }
 
-    /// The model of the project arrived. A Lombok jar in its dependencies is copied and
-    /// a running server starts again with it, and the configuration metadata of its
-    /// class path is read again. The test support sets the model the same way.
+    /// The model of the project arrived. The configuration metadata of its class path
+    /// is read again. The test support sets the model the same way.
     pub fn set_project_model(&self, model: &Arc<project_model::ProjectModel>) {
         if let Ok(mut stored) = self.model.lock() {
             *stored = Some(model.clone());
         }
-        self.lombok.project_model(model.clone());
         self.spring.set_model(model);
         self.messages.set_model(model);
         self.beans.set_model(model);
         self.data.set_model(model);
-    }
-
-    /// The version of Lombok the server runs with.
-    pub(crate) fn lombok_version(&self) -> Option<String> {
-        self.spec.lombok_version()
     }
 
     /// The Lombok jar the model names, with the repositories of this project.
@@ -795,16 +754,11 @@ impl JavaProject {
         &self,
         model: &project_model::ProjectModel,
     ) -> Option<java_project::Lombok> {
-        self.lombok.of(model)
+        java_project::find_lombok(model, &self.repositories)
     }
 
     pub(crate) fn lombok_repositories(&self) -> &java_project::LocalRepositories {
-        self.lombok.repositories()
-    }
-
-    /// A line for the notification of the window, once.
-    pub(crate) fn take_notice(&self) -> Option<String> {
-        self.lombok.take_note()
+        &self.repositories
     }
 
     pub fn router(&self) -> &Arc<Router> {

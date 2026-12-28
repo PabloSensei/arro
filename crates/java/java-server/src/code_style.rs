@@ -1,23 +1,10 @@
 //! The code style of a project that came from another IDE: the `.idea/codeStyles`
-//! options of one language, the Eclipse formatter profile the server reads and the
-//! import order its organizer keeps.
-//!
-//! The profile is an Eclipse XML file under the state folder of the server, named after
-//! its content, so a changed style is a new path that the running server reads without a
-//! restart.
+//! options of Java and the import order its organizer keeps.
 
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use roxmltree::Document;
 use text_core::idea_style::{CONFIG_FILE, DISABLED_FILE, PROJECT_FILE, STYLE_FOLDER};
-
-/// The name the generated Eclipse profile carries.
-pub const PROFILE_NAME: &str = "Arro Project";
-/// The version the profile names; the server upgrades an older profile on its own.
-const PROFILE_VERSION: u32 = 21;
-const FORMATTER_PREFIX: &str = "formatter-";
-const FORMATTER_SUFFIX: &str = ".xml";
 
 /// One entry of the import layout table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,17 +27,6 @@ pub struct ProjectStyle {
     pub names_count_to_use_import_on_demand: Option<u32>,
     pub packages_to_use_import_on_demand: Vec<String>,
     pub import_layout: Vec<ImportEntry>,
-}
-
-/// What a start prepares from the project style.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Prepared {
-    /// The Eclipse profile, when the project names any formatting option.
-    pub formatter: Option<PathBuf>,
-    /// The Eclipse preferences the organizer reads.
-    pub prefs: Vec<(String, String)>,
-    /// The package groups of the completion list.
-    pub import_order: Vec<String>,
 }
 
 impl ProjectStyle {
@@ -80,9 +56,9 @@ pub fn read_project_style(root: &Path) -> Option<ProjectStyle> {
             ProjectStyle::default()
         }
     };
-    // The formatter of the server is one for the whole project, so the file of the
-    // project root names its rules; a `.editorconfig` of a module still reaches the
-    // editor of that module.
+    // The style of the server is one for the whole project, so the file of the project
+    // root names its rules; a `.editorconfig` of a module still reaches the editor of
+    // that module.
     let probe = root.join("src").join("ArroProbe.java");
     let editorconfig = text_core::editorconfig::for_file(&probe);
     if let Some((tabs, size, tab_width)) = editorconfig.indentation() {
@@ -173,94 +149,6 @@ pub fn parse_project(text: &str) -> Option<ProjectStyle> {
     .then_some(style)
 }
 
-/// The Eclipse profile of the formatter options the project names.
-pub fn formatter_profile(style: &ProjectStyle) -> String {
-    let mut settings = String::new();
-    if let Some(tabs) = style.use_tabs {
-        push_setting(
-            &mut settings,
-            "org.eclipse.jdt.core.formatter.tabulation.char",
-            if tabs { "tab" } else { "space" },
-        );
-    }
-    if let Some(size) = style.tab_size.or(style.indent_size) {
-        push_setting(
-            &mut settings,
-            "org.eclipse.jdt.core.formatter.tabulation.size",
-            &size.to_string(),
-        );
-    }
-    if let Some(size) = style.indent_size {
-        push_setting(
-            &mut settings,
-            "org.eclipse.jdt.core.formatter.indentation.size",
-            &size.to_string(),
-        );
-    }
-    if let Some(continuation) = style.continuation_indent {
-        // Eclipse counts continuation levels, not columns.
-        let level = (continuation / style.indent_size.unwrap_or(4).max(1)).max(1);
-        push_setting(
-            &mut settings,
-            "org.eclipse.jdt.core.formatter.continuation_indentation",
-            &level.to_string(),
-        );
-    }
-    if let Some(margin) = style.right_margin {
-        push_setting(
-            &mut settings,
-            "org.eclipse.jdt.core.formatter.lineSplit",
-            &margin.to_string(),
-        );
-    }
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>\n\
-         <profiles version=\"{PROFILE_VERSION}\">\n\
-         <profile kind=\"CodeFormatterProfile\" name=\"{}\" version=\"{PROFILE_VERSION}\">\n\
-         {settings}\
-         </profile>\n\
-         </profiles>\n",
-        escape_xml(PROFILE_NAME)
-    )
-}
-
-/// The preferences the Eclipse import organizer reads: the group order, the count that
-/// turns imports into `*`, and the same count for static imports.
-pub fn import_prefs(style: &ProjectStyle) -> Vec<(String, String)> {
-    let mut prefs = Vec::new();
-    let order: Vec<&str> = style
-        .import_layout
-        .iter()
-        .filter_map(|entry| match entry {
-            ImportEntry::Package {
-                name,
-                static_import: false,
-            } => Some(name.as_str()),
-            _ => None,
-        })
-        .collect();
-    if !order.is_empty() {
-        prefs.push((
-            "org.eclipse.jdt.ui.importorder".to_owned(),
-            format!("{};", order.join(";")),
-        ));
-    }
-    let threshold = style
-        .names_count_to_use_import_on_demand
-        .or(style.class_count_to_use_import_on_demand);
-    if let Some(threshold) = threshold {
-        prefs.push((
-            "org.eclipse.jdt.ui.ondemandthreshold".to_owned(),
-            threshold.to_string(),
-        ));
-        prefs.push((
-            "org.eclipse.jdt.ui.staticondemandthreshold".to_owned(),
-            threshold.to_string(),
-        ));
-    }
-    prefs
-}
-
 /// The package groups of `java.completion.importOrder`.
 pub fn import_order(style: &ProjectStyle) -> Vec<String> {
     style
@@ -274,80 +162,6 @@ pub fn import_order(style: &ProjectStyle) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// Writes the formatter profile under the state folder and leaves the one of the
-/// previous style out. A project that names no formatting option gets no profile.
-pub fn prepare(state_dir: &Path, style: &ProjectStyle) -> Prepared {
-    let mut prepared = Prepared {
-        prefs: import_prefs(style),
-        import_order: import_order(style),
-        formatter: None,
-    };
-    if !style.formats() {
-        return prepared;
-    }
-    let profile = formatter_profile(style);
-    let path = state_dir.join(format!(
-        "{FORMATTER_PREFIX}{:016x}{FORMATTER_SUFFIX}",
-        hash(&profile)
-    ));
-    if let Some(parent) = path.parent()
-        && let Err(error) = std::fs::create_dir_all(parent)
-    {
-        eprintln!("the formatter profile of the project is not saved: {error}");
-        return prepared;
-    }
-    if let Err(error) = std::fs::write(&path, profile) {
-        eprintln!("the formatter profile of the project is not saved: {error}");
-        return prepared;
-    }
-    for entry in std::fs::read_dir(state_dir).into_iter().flatten().flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(FORMATTER_PREFIX)
-            && name.ends_with(FORMATTER_SUFFIX)
-            && entry.path() != path
-        {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
-    prepared.formatter = Some(path);
-    prepared
-}
-
-/// The text of a preferences file of the server, one `key=value` per line.
-pub fn prefs_text(prefs: &[(String, String)]) -> String {
-    prefs
-        .iter()
-        .map(|(key, value)| format!("{key}={value}\n"))
-        .collect()
-}
-
-fn push_setting(out: &mut String, id: &str, value: &str) {
-    let _ = writeln!(
-        out,
-        "<setting id=\"{}\" value=\"{}\"/>",
-        escape_xml(id),
-        escape_xml(value)
-    );
-}
-
-fn escape_xml(value: &str) -> String {
-    value
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
-fn hash(text: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in text.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
 }
 
 fn use_per_project(config: &Path) -> bool {
@@ -391,10 +205,7 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
-    use super::{
-        ImportEntry, PROFILE_NAME, ProjectStyle, formatter_profile, import_prefs, parse_project,
-        prepare, read_project_style,
-    };
+    use super::{ImportEntry, parse_project, read_project_style};
 
     const PROJECT: &str = r#"<code_scheme name="Project" version="173">
   <option name="RIGHT_MARGIN" value="100" />
@@ -471,48 +282,18 @@ mod tests {
     }
 
     #[test]
-    fn the_eclipse_profile_carries_the_sizes_and_the_margin() {
-        let profile = formatter_profile(&parse_project(PROJECT).unwrap());
-        assert!(profile.contains(&format!("name=\"{PROFILE_NAME}\"")));
-        assert!(profile.contains("tabulation.char\" value=\"tab\""));
-        assert!(profile.contains("tabulation.size\" value=\"2\""));
-        assert!(profile.contains("indentation.size\" value=\"2\""));
-        assert!(profile.contains("continuation_indentation\" value=\"2\""));
-        assert!(profile.contains("lineSplit\" value=\"100\""));
+    fn the_import_order_names_the_non_static_groups() {
+        let style = parse_project(PROJECT).unwrap();
+        assert_eq!(super::import_order(&style), ["javax", "java", "org", "com"]);
     }
 
     #[test]
-    fn the_import_preferences_name_the_order_and_the_star_count() {
-        let prefs = import_prefs(&parse_project(PROJECT).unwrap());
-        assert!(prefs.contains(&(
-            "org.eclipse.jdt.ui.importorder".to_owned(),
-            ";javax;java;org;com;".to_owned()
-        )));
-        assert!(prefs.contains(&(
-            "org.eclipse.jdt.ui.ondemandthreshold".to_owned(),
-            "3".to_owned()
-        )));
-        assert!(prefs.contains(&(
-            "org.eclipse.jdt.ui.staticondemandthreshold".to_owned(),
-            "3".to_owned()
-        )));
-    }
-
-    #[test]
-    fn the_prepared_profile_lands_in_the_state_folder_and_the_switch_turns_it_off() {
-        let root = test_support::scratch("jdtls-code-style");
+    fn the_project_style_is_read_and_the_switch_turns_it_off() {
+        let root = test_support::scratch("java-server-code-style");
         write(&root, ".idea/codeStyles/Project.xml", PROJECT);
         write(&root, ".idea/codeStyles/codeStyleConfig.xml", CONFIG_ON);
         let style = read_project_style(&root).unwrap();
-        let state = root.join("state");
-        let prepared = prepare(&state, &style);
-        let formatter = prepared.formatter.unwrap();
-        assert!(formatter.is_file());
-        assert_eq!(
-            fs::read_to_string(&formatter).unwrap(),
-            formatter_profile(&style)
-        );
-        assert!(!prepared.prefs.is_empty());
+        assert_eq!(style.indent_size, Some(2));
 
         fs::write(
             root.join(".idea/codeStyles/codeStyleConfig.xml"),
@@ -528,13 +309,18 @@ mod tests {
 
     #[test]
     fn editorconfig_wins_over_the_project_files_for_the_formatter() {
-        let root = test_support::scratch("jdtls-code-style-editorconfig");
+        let root = test_support::scratch("java-server-code-style-editorconfig");
         write(&root, ".idea/codeStyles/Project.xml", PROJECT);
         write(&root, ".idea/codeStyles/codeStyleConfig.xml", CONFIG_ON);
         write(
             &root,
             ".editorconfig",
-            "root = true\n[*.java]\nindent_style = space\nindent_size = 6\nmax_line_length = 80\n",
+            "root = true
+[*.java]
+indent_style = space
+indent_size = 6
+max_line_length = 80
+",
         );
         let style = read_project_style(&root).unwrap();
         assert_eq!(style.indent_size, Some(6));
@@ -550,7 +336,6 @@ mod tests {
     fn a_project_without_the_java_options_has_no_style() {
         let style = parse_project("<code_scheme name=\"Project\" />");
         assert_eq!(style, None);
-        let empty = ProjectStyle::default();
-        assert_eq!(prepare(Path::new("no-such-state"), &empty).formatter, None);
+        assert_eq!(read_project_style(Path::new("no-such-project")), None);
     }
 }

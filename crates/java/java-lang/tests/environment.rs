@@ -1,4 +1,4 @@
-//! Project Structure on a real jdtls: another SDK of the project changes what the server
+//! Project Structure on a real arro-jls: another SDK of the project changes what the server
 //! sees, without a restart of the window. The project is written here, so the corpus is
 //! only read.
 //!
@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use java_lang::{JavaProject, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, JavaProject, Runtime, State};
 use java_project::Jdk;
 use lang_api::{DiagnosticsQuery, LanguageSupport, Severity, ask};
 use lsp_client::uri::file_uri;
@@ -62,9 +62,9 @@ fn scratch(name: &str) -> PathBuf {
     path
 }
 
-fn project(name: &str) -> (PathBuf, PathBuf, JdtlsConfig) {
+fn project(name: &str) -> (PathBuf, PathBuf, ArroJlsConfig) {
     let root = scratch(name).join("project");
-    // No build file: jdtls makes an invisible project and takes the SDK that Project
+    // No build file: arro-jls makes an invisible project and takes the SDK that Project
     // Structure chose, which is what the server sees.
     let source = root.join("probe/Probe.java");
     fs::create_dir_all(source.parent().unwrap()).unwrap();
@@ -85,23 +85,18 @@ fn project(name: &str) -> (PathBuf, PathBuf, JdtlsConfig) {
         ),
     )
     .unwrap();
-    let tools = corpus().join("tools");
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus().join("jdk/25")).unwrap(),
+    let config = ArroJlsConfig {
+        executable: std::env::var_os("ARRO_JLS_EXE")
+            .map(PathBuf::from)
+            .expect("set ARRO_JLS_EXE to the arro-jls executable"),
         project_root: root.clone(),
         state_dir: state_dir.join("server"),
+        java_home: fs::canonicalize(corpus().join("jdk/25")).unwrap(),
         runtimes: vec![runtime("JavaSE-17", "17", true)],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: None,
-        gradle_java_home: None,
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
     (root, source, config)
 }
@@ -109,7 +104,7 @@ fn project(name: &str) -> (PathBuf, PathBuf, JdtlsConfig) {
 async fn until(status: &mut watch::Receiver<Status>, test: impl Fn(&Status) -> bool) -> Status {
     timeout(READY, status.wait_for(test))
         .await
-        .expect("jdtls did not get there in time")
+        .expect("the server did not get there in time")
         .unwrap()
         .clone()
 }
@@ -134,7 +129,7 @@ async fn wait_error(project: &JavaProject, uri: &str, wanted: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs the corpus with jdtls and its SDKs"]
+#[ignore = "needs the corpus with arro-jls and its SDKs"]
 async fn another_project_sdk_changes_what_the_server_sees() {
     let (_, source, config) = project("sdk-change");
     let project = JavaProject::open(config, Trust::Trusted).unwrap();

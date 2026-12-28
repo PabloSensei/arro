@@ -82,6 +82,8 @@ fn the_top_of_the_menu_is_the_groups_of_idea_in_order(cx: &mut TestAppContext) {
             "Ask AI...",
             "Explain Code",
             "Review Code",
+            "Write Tests",
+            "Find Bugs",
             "",
             "Cut",
             "Copy",

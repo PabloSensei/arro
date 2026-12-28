@@ -25,12 +25,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # The pinned language tools. `xtask dist` checks the SHA-256 of both files, so a
-  # different file stops the job instead of shipping another server.
-  JDTLS_ARCHIVE: jdt-language-server-1.63.0-202610191322.tar.gz
-  JDTLS_URL: https://download.eclipse.org/jdtls/snapshots/jdt-language-server-1.63.0-202610191322.tar.gz
-  DEBUG_ARCHIVE: vscjava.vscode-java-debug-0.60.0.vsix
-  DEBUG_URL: https://open-vsx.org/api/vscjava/vscode-java-debug/0.60.0/file/vscjava.vscode-java-debug-0.60.0.vsix
   MAVEN_VERSION: "3.9.11"
   JACOCO_VERSION: "0.8.15"
   ASM_VERSION: "9.10.1"
@@ -54,9 +48,12 @@ jobs:
 
       - name: Language tools
         run: |
-          mkdir -p "$RUNNER_TEMP/tools/download-jdtls" "$RUNNER_TEMP/tools/download-java-debug"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-jdtls/$JDTLS_ARCHIVE" "$JDTLS_URL"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-java-debug/$DEBUG_ARCHIVE" "$DEBUG_URL"
+          # The version and SHA-256 pins live in tools/xtask/src/java_server.rs.
+          version=$(grep -m1 '^pub(crate) const VERSION:' tools/xtask/src/java_server.rs | cut -d'"' -f2)
+          test -n "$version"
+          mkdir -p "$RUNNER_TEMP/tools/download-arro-jls"
+          archive="arro-jls-$version-linux-x86_64.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-arro-jls/$archive"             "https://github.com/PabloSensei/arro-jls/releases/download/v$version/$archive"
           # JaCoCo for Run with Coverage: `xtask dist` checks the SHA-256 of every jar.
           jacoco="$RUNNER_TEMP/tools/download-jacoco"
           mkdir -p "$jacoco/agent" "$jacoco/lib"
@@ -156,9 +153,17 @@ jobs:
 
       - name: Language tools
         run: |
-          mkdir -p "$RUNNER_TEMP/tools/download-jdtls" "$RUNNER_TEMP/tools/download-java-debug"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-jdtls/$JDTLS_ARCHIVE" "$JDTLS_URL"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-java-debug/$DEBUG_ARCHIVE" "$DEBUG_URL"
+          # The version and SHA-256 pins live in tools/xtask/src/java_server.rs.
+          version=$(grep -m1 '^pub(crate) const VERSION:' tools/xtask/src/java_server.rs | cut -d'"' -f2)
+          test -n "$version"
+          mkdir -p "$RUNNER_TEMP/tools/download-arro-jls"
+          case "$(uname -m)" in
+            arm64) platform=macos-aarch64 ;;
+            x86_64) platform=macos-x86_64 ;;
+            *) echo "no macOS arro-jls archive for $(uname -m)" >&2; exit 1 ;;
+          esac
+          archive="arro-jls-$version-$platform.tar.gz"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tools/download-arro-jls/$archive"             "https://github.com/PabloSensei/arro-jls/releases/download/v$version/$archive"
           # JaCoCo for Run with Coverage: `xtask dist` checks the SHA-256 of every jar.
           jacoco="$RUNNER_TEMP/tools/download-jacoco"
           mkdir -p "$jacoco/agent" "$jacoco/lib"
@@ -262,8 +267,14 @@ jobs:
           [ "$( { echo "$newest"; echo GLIBC_2.35; } | sort -V | tail -1)" = GLIBC_2.35 ]
           unzip -l "arro-$version-macos-aarch64.zip" | grep -q "Arro.app/Contents/MacOS/" \
             || { echo "the macOS archive has no Arro.app"; exit 1; }
+          unzip -l "arro-$version-macos-aarch64.zip" | grep -q "tools/arro-jls$" \
+            || { echo "the macOS archive has no arro-jls"; exit 1; }
           unzip -l "arro-$version-windows-x86_64.zip" | grep -q "arro.exe" \
             || { echo "the Windows archive has no arro.exe"; exit 1; }
+          unzip -l "arro-$version-windows-x86_64.zip" | grep -q "tools/arro-jls.exe$" \
+            || { echo "the Windows archive has no arro-jls"; exit 1; }
+          tar -tzf "arro-$version-linux-x86_64.tar.gz" | grep -q "tools/arro-jls$" \
+            || { echo "the Linux archive has no arro-jls"; exit 1; }
           deb="arro_${version}_amd64.deb"
           dpkg-deb --info "$deb" | grep -q "Version: $version" \
             || { echo "the package has another version"; exit 1; }

@@ -242,36 +242,22 @@ fn work_offline_reaches_the_build_tool_command_and_the_server_settings() {
     assert!(window_language::server_first_tool_offline(&config));
     assert_eq!(
         window_language::server_first_tool_settings_setting(&config).as_deref(),
-        Some(r"C:\tools\settings.xml".replace('\\', "/").as_str())
+        Some(r"C:\tools\settings.xml")
     );
 }
 
 #[test]
-fn the_second_build_tool_takes_its_distribution_and_user_home() {
+fn the_second_build_tool_takes_its_user_home_and_offline_setting() {
     install_names();
     let root = scratch("settings-second-tool-page");
     window_language::write_second_tool_project(&root);
-    let distribution = root.join("distribution");
     let user_home = root.join("user-home");
-    let jvm = root.join("jvm");
-    fs::create_dir_all(&distribution).unwrap();
     fs::create_dir_all(&user_home).unwrap();
-    window_language::write_fake_jdk(&jvm);
     let mut settings = Settings::default();
-    assert!(crate::settings_catalog::set_text(
-        &mut settings,
-        "build_tool_second_home_path",
-        &distribution.display().to_string()
-    ));
     assert!(crate::settings_catalog::set_text(
         &mut settings,
         "build_tool_second_user_home",
         &user_home.display().to_string()
-    ));
-    assert!(crate::settings_catalog::set_text(
-        &mut settings,
-        "build_tool_second_runtime_home",
-        &jvm.display().to_string()
     ));
     assert!(crate::settings_catalog::toggle(
         &mut settings,
@@ -280,32 +266,10 @@ fn the_second_build_tool_takes_its_distribution_and_user_home() {
 
     let config = window_language::config_with(&root, &root.join("state"), &settings.build_tools);
     assert_eq!(
-        window_language::server_second_tool_home(&config).as_deref(),
-        Some(distribution.display().to_string().as_str())
-    );
-    assert_eq!(
         window_language::server_second_tool_user_home(&config).as_deref(),
         Some(user_home.display().to_string().as_str())
     );
-    assert_eq!(
-        window_language::server_second_tool_jvm(&config).as_deref(),
-        Some(jvm.display().to_string().as_str())
-    );
     assert!(window_language::server_second_tool_offline(&config));
-    assert!(
-        !window_language::server_second_tool_wrapper(&config),
-        "a named distribution replaces the wrapper"
-    );
-    assert_eq!(
-        window_language::server_second_tool_home_setting(&config).as_deref(),
-        Some(
-            distribution
-                .display()
-                .to_string()
-                .replace('\\', "/")
-                .as_str()
-        )
-    );
 }
 
 #[cfg(windows)]

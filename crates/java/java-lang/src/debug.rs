@@ -15,7 +15,7 @@ use dap_client::{
     BreakpointSpec, DebugService, DebugSessionToken, Debugger, Launch, OutputLine, ReloadOutcome,
     Snapshot, output_sender,
 };
-use jdtls_adapter::Autobuild;
+use java_server::Autobuild;
 use lang_api::{Answer, Confidence, DebugProcess, Provider, Reply, SourceId};
 use lsp_client::lsp_types::Uri;
 use lsp_client::uri::file_uri;

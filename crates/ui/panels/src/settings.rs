@@ -1050,11 +1050,6 @@ impl SettingsView {
             semantic
                 .0
                 .set_dependency_updates(current.check_dependency_updates);
-            if saved.language_max_heap_megabytes != current.language_max_heap_megabytes {
-                semantic
-                    .0
-                    .set_max_heap_megabytes(current.language_max_heap());
-            }
         }
         self.saved = current.clone();
         self.draft = current;

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use java_lang::{JavaProject, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, JavaProject, Runtime, State};
 use lang_api::{
     ChangeSignatureRequest, Confidence, DiagnosticEntry, DiagnosticsQuery, DocumentEdit,
     DocumentSpot, LanguageSupport, MethodSignature, Replies, Severity, SignatureParameter,
@@ -92,10 +92,10 @@ fn gradle_home() -> Option<PathBuf> {
 
 struct Fixture {
     root: PathBuf,
-    config: JdtlsConfig,
+    config: ArroJlsConfig,
 }
 
-/// A private copy of a project with `extra` files, and a clean jdtls state.
+/// A private copy of a project with `extra` files, and a clean arro-jls state.
 fn fixture(project: &str, name: &str, extra: &[(&str, &str)]) -> Fixture {
     let corpus = corpus();
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -128,31 +128,26 @@ fn fixture(project: &str, name: &str, extra: &[(&str, &str)]) -> Fixture {
     )
     .unwrap();
 
-    let tools = corpus.join("tools");
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus.join("jdk").join(version)).unwrap(),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
+    let config = ArroJlsConfig {
+        executable: std::env::var_os("ARRO_JLS_EXE")
+            .map(PathBuf::from)
+            .expect("set ARRO_JLS_EXE to the arro-jls executable"),
         project_root: root.clone(),
         state_dir,
+        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
         runtimes: vec![
-            runtime("JavaSE-17", "17", false),
-            runtime("JavaSE-25", "25", true),
+            runtime("JavaSE-17", "17", true),
+            runtime("JavaSE-25", "25", false),
         ],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: gradle_home(),
-        gradle_java_home: Some(fs::canonicalize(corpus.join("jdk").join("17")).unwrap()),
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
     Fixture { root, config }
 }
@@ -165,12 +160,12 @@ async fn until(status: &mut watch::Receiver<Status>, test: impl Fn(&Status) -> b
         }),
     )
     .await
-    .expect("jdtls did not get there in time")
+    .expect("arro-jls did not get there in time")
     .unwrap()
     .clone();
     assert!(
         test(&found),
-        "jdtls stopped before it was ready: {:?} {:?}",
+        "arro-jls stopped before it was ready: {:?} {:?}",
         found.state,
         found.last_error
     );
@@ -397,7 +392,7 @@ async fn wait_clean(project: &JavaProject, uris: &[String], rounds: usize) {
 }
 
 #[tokio::test]
-#[ignore = "starts jdtls on a copy of a real project"]
+#[ignore = "starts arro-jls on a copy of a real project"]
 async fn change_signature_adds_and_reorders_parameters() {
     let module = |path: &str| {
         format!("apollo-common/src/main/java/com/ctrip/framework/apollo/common/{path}")

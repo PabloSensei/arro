@@ -1,5 +1,5 @@
 //! The facade the application uses to reach everything about the language: syntax for the
-//! editor, and `lang-api` traits over one open project backed by jdtls.
+//! editor, and `lang-api` traits over one open project backed by arro-jls.
 
 mod beans;
 mod build_scripts;
@@ -19,7 +19,6 @@ mod jshell;
 mod language;
 mod library_place;
 mod live_templates;
-mod lombok;
 mod members;
 mod messages;
 mod migrations;
@@ -61,7 +60,7 @@ use project_model::BuildSystem;
 use runner::{RunConfigProvider, TestProvider, TestSite};
 use syntax::LanguageConfig;
 
-pub use jdtls_adapter::{ImportFailure, JdtlsConfig, Runtime};
+pub use java_server::{ArroJlsConfig, ImportFailure, Runtime};
 pub use language::{JavaSyntax, LANGUAGE_ID};
 pub use live_templates::templates_for;
 pub use messages::{MessageBundles, message_bundles};
@@ -69,8 +68,8 @@ pub use migrations::{MigrationFiles, migrations_language};
 pub use project::{JavaProject, OpenError};
 pub use project_model::BuildTools;
 pub use session::{
-    DEBUG_PLUGIN, JAVA_HOME, JDTLS_HOME, JavaSession, MAVEN_SETTINGS, OFFLINE, config_from_env,
-    config_of, config_of_with, open_error_text, project_state_dir, status_line, status_text,
+    ARRO_JLS, JAVA_HOME, JavaSession, MAVEN_SETTINGS, OFFLINE, open_error_text, project_state_dir,
+    server_config, status_line, status_text,
 };
 pub use setup::{Missing, Search, Toolchain, discover};
 pub use sidecar::{State, Status, Trust};
@@ -327,20 +326,16 @@ mod tests {
     #[test]
     fn an_untrusted_project_starts_nothing_and_touches_no_disk() {
         let missing = PathBuf::from(r"Z:\does\not\exist");
-        let config = JdtlsConfig {
-            jdtls_home: missing.clone(),
-            debug_plugin: missing.clone(),
+        let config = ArroJlsConfig {
+            executable: missing.clone(),
             java_home: missing.clone(),
             project_root: missing.clone(),
             state_dir: missing,
             runtimes: Vec::new(),
             maven_settings: None,
-            gradle_home: None,
             gradle_user_home: None,
-            gradle_java_home: None,
             offline: true,
             environment: HashMap::new(),
-            max_heap_mb: None,
         };
         let outcome = JavaProject::open(config, Trust::Untrusted);
         assert!(matches!(outcome, Err(OpenError::NotTrusted)));

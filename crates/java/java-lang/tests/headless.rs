@@ -1,4 +1,4 @@
-//! The whole path against a real jdtls, without a window, through the `lang-api` traits.
+//! The whole path against a real arro-jls, without a window, through the `lang-api` traits.
 //!
 //! cargo test -p java-lang --test headless -- --ignored --test-threads=1
 //!
@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use java_lang::{JavaProject, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, JavaProject, Runtime, State};
 use lang_api::{
     ActionApplyProvider, ActionApplyRequest, ActionEntry, ActionField, ActionKind,
     ActionParametersProvider, ActionParametersQuery, ActionQuery, Confidence, DiagnosticsQuery,
@@ -87,10 +87,10 @@ fn copy_tree(from: &Path, to: &Path, inside_sources: bool) {
 
 struct Fixture {
     probe: PathBuf,
-    config: JdtlsConfig,
+    config: ArroJlsConfig,
 }
 
-/// A private copy of a project with the probe class, and a clean jdtls state.
+/// A private copy of a project with the probe class, and a clean arro-jls state.
 fn fixture(project: &str, module: &str, drop: &[&str]) -> Fixture {
     let corpus = corpus();
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -122,31 +122,26 @@ fn fixture(project: &str, module: &str, drop: &[&str]) -> Fixture {
     );
     fs::write(&settings, xml).unwrap();
 
-    let tools = corpus.join("tools");
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus.join("jdk").join(version)).unwrap(),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
+    let config = ArroJlsConfig {
+        executable: std::env::var_os("ARRO_JLS_EXE")
+            .map(PathBuf::from)
+            .expect("set ARRO_JLS_EXE to the arro-jls executable"),
         project_root: root.clone(),
         state_dir,
+        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
         runtimes: vec![
             runtime("JavaSE-17", "17", false),
             runtime("JavaSE-25", "25", true),
         ],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: None,
-        gradle_java_home: None,
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
     Fixture { probe, config }
 }
@@ -154,7 +149,7 @@ fn fixture(project: &str, module: &str, drop: &[&str]) -> Fixture {
 async fn until(status: &mut watch::Receiver<Status>, test: impl Fn(&Status) -> bool) -> Status {
     let waited = timeout(READY, status.wait_for(test)).await;
     waited
-        .expect("jdtls did not get there in time")
+        .expect("arro-jls did not get there in time")
         .unwrap()
         .clone()
 }
@@ -897,7 +892,7 @@ async fn check_refactorings(fixture: Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn refactorings() {
     check_refactorings(fixture(
         "petclinic",
@@ -908,7 +903,7 @@ async fn refactorings() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn petclinic() {
     check_project(fixture(
         "petclinic",
@@ -919,14 +914,14 @@ async fn petclinic() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn apollo() {
     check_project(fixture("apollo", "apollo-common", &[])).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
-async fn dropping_the_project_ends_jdtls() {
+#[ignore = "runs arro-jls on a corpus project"]
+async fn dropping_the_project_ends_arro_jls() {
     let fixture = fixture("petclinic", ".", &["build.gradle", "settings.gradle"]);
     let project = JavaProject::open(fixture.config, Trust::Trusted).unwrap();
     let mut status = project.status();
@@ -1121,7 +1116,7 @@ async fn check_extract_interface(fixture: Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn extract_interface_creates_the_file_and_implements_it() {
     check_extract_interface(fixture(
         "petclinic",
@@ -1131,7 +1126,7 @@ async fn extract_interface_creates_the_file_and_implements_it() {
     .await;
 }
 
-/// Pull Members Up is not a command of jdtls 1.63: its refactorings at a method of a
+/// Pull Members Up is not a command of arro-jls 1.63: its refactorings at a method of a
 /// subclass never move it to the superclass. The test records that, so a version of
 /// the server that gains the refactoring fails here and the row can be added.
 async fn check_no_pull_up(fixture: Fixture) {
@@ -1172,8 +1167,8 @@ async fn check_no_pull_up(fixture: Fixture) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
-async fn pull_members_up_has_no_action_in_jdtls() {
+#[ignore = "runs arro-jls on a corpus project"]
+async fn pull_members_up_has_no_action_in_arro_jls() {
     check_no_pull_up(fixture(
         "petclinic",
         ".",
@@ -1184,10 +1179,10 @@ async fn pull_members_up_has_no_action_in_jdtls() {
 
 /// The member refactorings are computed from the trees of the project, but the
 /// provider lives on `JavaProject`, so this test runs the whole path over a real
-/// jdtls. The method moves as an abstract declaration and the subclass keeps its
+/// arro-jls. The method moves as an abstract declaration and the subclass keeps its
 /// body, which is the `make abstract` option of the form.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn pull_members_up_moves_the_method_of_the_java_layer() {
     let Fixture { probe, config } = fixture("petclinic", ".", &["build.gradle", "settings.gradle"]);
     let base_path = probe.with_file_name("Base.java");
@@ -1279,7 +1274,7 @@ async fn pull_members_up_moves_the_method_of_the_java_layer() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn move_members_moves_a_static_method_between_two_classes() {
     let Fixture { probe, config } = fixture("petclinic", ".", &["build.gradle", "settings.gradle"]);
     let mover_path = probe.with_file_name("StaticMover.java");
@@ -1411,7 +1406,7 @@ async fn move_members_moves_a_static_method_between_two_classes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a corpus project"]
+#[ignore = "runs arro-jls on a corpus project"]
 async fn move_targets_moves_an_instance_method_to_a_parameter() {
     let Fixture { probe, config } = fixture("petclinic", ".", &["build.gradle", "settings.gradle"]);
     let mover_path = probe.with_file_name("InstanceMover.java");

@@ -565,7 +565,7 @@ impl EditorView {
             code.starts_with("refactor.introduce.parameter")
                 && !code.starts_with("refactor.introduce.parameter.object")
         });
-        if (entry.rename.is_some() && introduces_a_name) || introduces_parameter {
+        if introduces_a_name || introduces_parameter {
             self.start_extract_name(version, entry, label, asked, cx);
             return;
         }

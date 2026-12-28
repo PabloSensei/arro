@@ -75,14 +75,21 @@ pub fn path_key(path: &Path) -> PathBuf {
 /// project must not make it talk to a share of somebody else.
 pub fn is_remote_path(path: &Path) -> bool {
     let text = path.to_string_lossy();
-    if text.starts_with("\\\\") || text.starts_with("//") {
+    // `canonicalize` on Windows returns verbatim paths (`\\?\C:\...`), which are
+    // local even though they start with two backslashes.
+    if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        if rest.starts_with("UNC\\") {
+            return true;
+        }
+    } else if text.starts_with("\\\\") || text.starts_with("//") {
         return true;
     }
     let Some(Component::Prefix(prefix)) = path.components().next() else {
         return false;
     };
-    let Prefix::Disk(letter) = prefix.kind() else {
-        return false;
+    let letter = match prefix.kind() {
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => letter,
+        _ => return false,
     };
     let root: Vec<u16> = format!("{}:\\", letter as char)
         .encode_utf16()

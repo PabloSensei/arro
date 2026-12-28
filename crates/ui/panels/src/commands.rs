@@ -14,7 +14,7 @@ use workspace::{
     DATABASE_TOOL, DEBUG_TOOL, DOCUMENTATION_TOOL, DockSide, RUN_TOOL, TERMINAL_TOOL, Workspace,
 };
 
-use crate::agents::{ASK_AI, EXPLAIN_CODE, REVIEW_CODE};
+use crate::agents::{ASK_AI, EXPLAIN_CODE, FIND_BUGS, REVIEW_CODE, WRITE_TESTS};
 use crate::choice::{ChoiceDialog, DialogChoice};
 use crate::database_panel::ActiveDatabase;
 use crate::debug::{ActiveDebug, DebugPanel};
@@ -64,6 +64,24 @@ fn console_panel(cx: &App, window: &Window) -> Option<Entity<RunPanel>> {
         panel.takes_input() && panel.focus().contains_focused(window, cx)
     };
     ready.then_some(panel)
+}
+
+/// Local History: Put Label on `path`: the file or folder of the tree row, or the active
+/// editor of the command.
+pub(crate) fn put_label_at(
+    path: &Path,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let path = path.to_path_buf();
+    let submit = move |label: String, cx: &mut App| {
+        let label = label.trim().to_string();
+        if !label.is_empty() {
+            crate::history::put_label(&path, label, cx);
+        }
+    };
+    Prompt::show("Put Label", "Label name", submit, workspace, window, cx)
 }
 
 pub fn register(
@@ -421,14 +439,11 @@ pub fn register(
         "local_history.put_label",
         "Local History: Put Label",
         |workspace, window, cx| {
-            let root = workspace.root().to_path_buf();
-            let submit = move |label: String, cx: &mut App| {
-                let label = label.trim().to_string();
-                if !label.is_empty() {
-                    crate::history::put_label(&root, label, cx);
-                }
-            };
-            Prompt::show("Put Label", "Label name", submit, workspace, window, cx)
+            let path = workspace
+                .active_editor()
+                .map(|(path, _)| path)
+                .unwrap_or_else(|| workspace.root().to_path_buf());
+            put_label_at(&path, workspace, window, cx);
         },
     );
 
@@ -466,6 +481,8 @@ pub fn register(
     }
     workspace.register_command(EXPLAIN_CODE, "Explain Code", crate::agents::explain_code);
     workspace.register_command(REVIEW_CODE, "Review Code", crate::agents::review_code);
+    workspace.register_command(WRITE_TESTS, "Write Tests", crate::agents::write_tests);
+    workspace.register_command(FIND_BUGS, "Find Bugs", crate::agents::find_bugs);
     // Explain Plan of the SQL console: Ctrl+Shift+E is Recent Locations in the keymap.
     workspace.register_command(
         crate::database_panel::EXPLAIN_PLAN,

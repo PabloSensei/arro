@@ -197,6 +197,87 @@ fn introduced_name_place(
     })
 }
 
+/// The place of the name a server writes straight into the edits of an extract action,
+/// without a rename command. The edit that replaces the selected expression or statement
+/// with the new name or a call of it gives the name and its place in the text after the
+/// edits. `None` when no such edit is found.
+fn introduced_rename_place(
+    entry: &ActionEntry,
+    uri: &str,
+    text: &str,
+    expression: Option<&Range<usize>>,
+) -> Option<RenamePosition> {
+    let code = entry.code.as_deref().unwrap_or_default();
+    let extracts = code.starts_with("refactor.extract.function")
+        || code.starts_with("refactor.extract.variable")
+        || code.starts_with("refactor.extract.constant")
+        || code.starts_with("refactor.extract.field")
+        || (code.starts_with("refactor.introduce.parameter")
+            && !code.starts_with("refactor.introduce.parameter.object"));
+    if !extracts {
+        return None;
+    }
+    let source = entry.edits.iter().find(|source| source.uri == uri)?;
+    let crlf = text.contains("\r\n");
+    let mut ranges: Vec<(usize, usize, String, usize)> = source
+        .edits
+        .iter()
+        .enumerate()
+        .map(|(index, edit)| {
+            let start = lang_api::offset_in(text, edit.span.start);
+            let end = lang_api::offset_in(text, edit.span.end).max(start);
+            let new_text = if crlf || !edit.text.contains('\r') {
+                edit.text.clone()
+            } else {
+                edit.text.replace("\r\n", "\n").replace('\r', "\n")
+            };
+            (start, end, new_text, index)
+        })
+        .collect();
+    ranges.sort_by_key(|(start, end, _, index)| (*start, *end, *index));
+    let wanted = expression.map(|range| (range.start, range.end));
+    let mut target = None;
+    for (position, (start, end, new_text, _)) in ranges.iter().enumerate() {
+        if start == end {
+            continue;
+        }
+        if wanted.is_some_and(|(from, to)| *start < to && from < *end) || wanted.is_none() {
+            if let Some(name) = new_text.trim_start().split(|c: char| !is_word(c)).next()
+                && !name.is_empty()
+            {
+                target = Some((position, name.to_owned()));
+                break;
+            }
+        }
+    }
+    let (target, name) = target?;
+    let after = apply_to_text(text, &source.edits);
+    let mut cursor = 0usize;
+    let mut at = 0usize;
+    for (position, (start, end, new_text, _)) in ranges.iter().enumerate() {
+        let start = (*start).max(at);
+        cursor += start - at;
+        if position == target {
+            let lead = new_text.len() - new_text.trim_start().len();
+            let offset = cursor + lead;
+            if !after
+                .get(offset..offset + name.len())
+                .is_some_and(|found| found == name)
+            {
+                return None;
+            }
+            return Some(RenamePosition {
+                uri: uri.to_owned(),
+                offset: after[..offset].encode_utf16().count() as u32,
+                length: name.encode_utf16().count() as u32,
+            });
+        }
+        cursor += new_text.len();
+        at = (*end).max(start);
+    }
+    None
+}
+
 /// The name a parameter hint shows: its label without the colon after it, when the label is
 /// a name.
 fn parameter_label(label: &str) -> Option<String> {
@@ -523,9 +604,9 @@ fn package_parts(name: &str) -> Vec<String> {
         .collect()
 }
 
-/// The Eclipse path of a destination: first the project, then the folders under it.
+/// The default path of a destination: first the project, then the folders under it.
 /// The server puts the source root and the package in it.
-fn eclipse_path(detail: Option<&str>) -> Option<Vec<String>> {
+fn destination_path(detail: Option<&str>) -> Option<Vec<String>> {
     let detail = detail?;
     let path = detail
         .split_whitespace()
@@ -541,7 +622,7 @@ fn eclipse_path(detail: Option<&str>) -> Option<Vec<String>> {
 /// The ends of a folder path a destination can mean. The server may print the project
 /// and the source root only, or the package folder as well.
 fn destination_suffixes(destination: &MoveDestination) -> Vec<Vec<String>> {
-    let Some(path) = eclipse_path(destination.detail.as_deref()) else {
+    let Some(path) = destination_path(destination.detail.as_deref()) else {
         return Vec::new();
     };
     let package = package_parts(&destination.name);
@@ -591,7 +672,7 @@ fn under_source_root(destinations: &[MoveDestination], folder: &Path) -> bool {
                 && target.len() >= root.len()
                 && target[..root.len()] == root[..];
         }
-        let Some(mut root) = eclipse_path(destination.detail.as_deref()) else {
+        let Some(mut root) = destination_path(destination.detail.as_deref()) else {
             return false;
         };
         if ends_with(&root, &package) {
@@ -1907,13 +1988,19 @@ impl EditorView {
                     .filter(|range| range.start <= caret && caret <= range.end)
                     .min_by_key(|range| range.len())
             });
-        let placed = match (role, expression.as_ref()) {
-            (Some(NameRole::Parameter), Some(expression)) => entry
-                .rename
-                .clone()
-                .or_else(|| introduced_name_place(&entry, &lsp.uri, &text, expression)),
-            _ => entry.rename.clone(),
-        };
+        let placed = entry
+            .rename
+            .clone()
+            .or_else(|| {
+                (role == Some(NameRole::Parameter))
+                    .then(|| {
+                        expression.as_ref().and_then(|expression| {
+                            introduced_name_place(&entry, &lsp.uri, &text, expression)
+                        })
+                    })
+                    .flatten()
+            })
+            .or_else(|| introduced_rename_place(&entry, &lsp.uri, &text, expression.as_ref()));
         let Some(rename) = placed else {
             apply(self, cx);
             return;
@@ -2799,7 +2886,8 @@ impl EditorView {
             Refactoring::ExtractVariable => Some(ExtractKind::Variable),
             Refactoring::ExtractConstant => Some(ExtractKind::Constant),
             Refactoring::ExtractField => Some(ExtractKind::Field),
-            Refactoring::IntroduceParameter | Refactoring::Inline => None,
+            Refactoring::IntroduceParameter => Some(ExtractKind::Parameter),
+            Refactoring::Inline => None,
         };
         let empty = span.start == span.end;
         let provider = self

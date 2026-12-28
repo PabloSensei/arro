@@ -232,11 +232,11 @@ fn fresh_cache(root: &Path, log: PathBuf, retry: bool) -> ProjectProblem {
         line: 0,
         severity: Severity::Error,
         message: "Could not run build action.\nCaused by: The specified initialization script \
-                  'C:\\state\\server\\demo\\config\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\init\\init.gradle' \
+                  'C:\\state\\server\\demo\\config\\cache\\57\\0\\.cp\\gradle\\init\\init.gradle' \
                   does not exist."
             .to_owned(),
         summary: "The specified initialization script \
-                  'C:\\state\\server\\demo\\config\\org.eclipse.osgi\\57\\0\\.cp\\gradle\\init\\init.gradle' \
+                  'C:\\state\\server\\demo\\config\\cache\\57\\0\\.cp\\gradle\\init\\init.gradle' \
                   does not exist"
             .to_owned(),
         log: Some(log),

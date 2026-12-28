@@ -126,7 +126,7 @@ pub fn run(
 
     let jacoco = dist::jacoco_lib(&tools)?;
     helpers::run_with(&root, &out.join("helpers"), None, Some(&jacoco))?;
-    let java = dist::install_java_tools_linux(&out, &tools)?;
+    let java = dist::install_java_tools_for(&out, &tools, "linux-x86_64")?;
     dist::install_coverage_agent(&out, &tools)?;
 
     let commit =
@@ -146,10 +146,6 @@ pub fn run(
     text.push_str(&linux_paths(&dist::java_notice(&java)));
     dist::write_unix_text(&out.join("NOTICE.txt"), &text)?;
     dist::write_unix_text(&out.join("LICENSE.txt"), dist::PROJECT_LICENSE)?;
-    dist::write_unix_text(
-        &java.debug.join("extension").join("EPL-1.0.txt"),
-        dist::EPL_1_0,
-    )?;
     dist::write_unix_text(&out.join("arro.desktop"), DESKTOP)?;
     fs::copy(
         root.join("crates/app/ide/resources/arro-256.png"),
@@ -764,7 +760,8 @@ fn next_id() -> u64 {
 /// The texts of the Windows folder with the paths, the binary and the target of the
 /// Linux build.
 fn linux_paths(text: &str) -> String {
-    text.replace("arro.exe", BINARY)
+    text.replace("arro-jls.exe", "arro-jls")
+        .replace("arro.exe", BINARY)
         .replace("x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu")
         .replace('\\', "/")
 }

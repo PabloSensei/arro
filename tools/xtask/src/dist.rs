@@ -9,7 +9,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::{Result, cargo, conpty, helpers, notice};
+use crate::{Result, cargo, conpty, helpers, java_server, notice};
 
 const EXE: &str = "arro.exe";
 /// The helper that sends Ctrl+C to a program Arro runs, see `proc_sup::Process::interrupt`.
@@ -17,28 +17,10 @@ const CTRL_HELPER: &str = "ide-ctrl.exe";
 const PDB: &str = "arro.pdb";
 const PLATFORM: &str = "x86_64-pc-windows-msvc";
 const README_TEMPLATE: &str = include_str!("../../../dist/README.txt");
-const RUN_ARRO_TEMPLATE: &str = include_str!("../../../dist/run-arro.cmd");
-/// The Eclipse Public License 1.0 as published at https://www.eclipse.org/legal/epl-v10.html.
-/// The java-debug archive declares this license but carries no copy of it.
-pub(crate) const EPL_1_0: &str = include_str!("../../../dist/licenses/EPL-1.0.txt");
 /// The license of Arro itself, the GPL-3.0 text of `LICENSE`: every build carries it as
 /// `LICENSE.txt`, as the GPL asks of whoever distributes the program.
 pub(crate) const PROJECT_LICENSE: &str = include_str!("../../../LICENSE");
 
-/// The pinned archives of the language tools. The versions and hashes are part of
-/// the release, as they are for ConPTY; a different file is an error, not a warning.
-const JDTLS_ARCHIVE: &str = "jdt-language-server-1.63.0-202610191322.tar.gz";
-const JDTLS_VERSION: &str = "1.63.0";
-const JDTLS_SHA256: &str = "b1f2abe0b3cccb462cf64fb4a5587c7d09df60cf8be7748b152cbd89d018bdc4";
-const JDTLS_SOURCE: &str = "https://github.com/eclipse-jdtls/eclipse.jdt.ls";
-const JDTLS_DOWNLOAD: &str = "https://download.eclipse.org/jdtls/snapshots/";
-const DEBUG_ARCHIVE: &str = "vscjava.vscode-java-debug-0.60.0.vsix";
-const DEBUG_VERSION: &str = "0.60.0";
-const DEBUG_PLUGIN_VERSION: &str = "0.53.2";
-const DEBUG_SHA256: &str = "f09ebe358a7b08b3c17b21b8d8207b0649acad120eb6f1604dc4f15379f59d66";
-const DEBUG_SOURCE: &str = "https://github.com/microsoft/java-debug";
-const DEBUG_DOWNLOAD: &str =
-    "https://marketplace.visualstudio.com/items?itemName=vscjava.vscode-java-debug";
 /// JaCoCo for Run with Coverage: the agent that runs and test runs start with, and the
 /// parts the report helper links to. Maven Central serves each file at
 /// `<MAVEN_CENTRAL>/<path>/<file>`; the hashes pin them as they pin the servers.
@@ -82,10 +64,9 @@ const JACOCO_FILES: [(&str, &str, &str, &str); 5] = [
     ),
 ];
 
-/// What the language tools take in the output folder.
+/// What the arro-jls archive leaves in the output folder.
 pub(crate) struct JavaTools {
-    pub(crate) jdtls: PathBuf,
-    pub(crate) debug: PathBuf,
+    pub(crate) license: PathBuf,
 }
 
 pub fn run(
@@ -149,7 +130,7 @@ pub fn run(
     let jacoco = jacoco_lib(&tools)?;
     helpers::run_with(&root, &helpers_dir, None, Some(&jacoco))?;
 
-    let java_tools = install_java_tools(&out, &tools, JDTLS_SHA256, DEBUG_SHA256)?;
+    let java_tools = install_java_tools(&out, &tools)?;
     install_coverage_agent(&out, &tools)?;
 
     let commit = git(&root, &["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".into());
@@ -160,16 +141,11 @@ pub fn run(
         .replace("{{COMMIT}}", &commit)
         .replace("{{DATE}}", &date);
     write_text(&out.join("README.txt"), &readme)?;
-    write_text(&out.join("run-arro.cmd"), RUN_ARRO_TEMPLATE)?;
     write_text(&out.join("THIRD-PARTY.txt"), &third_party(&root)?)?;
     let mut notice = notice::render(conpty);
     notice.push_str(&java_notice(&java_tools));
     write_text(&out.join("NOTICE.txt"), &notice)?;
     write_text(&out.join("LICENSE.txt"), PROJECT_LICENSE)?;
-    write_text(
-        &java_tools.debug.join("extension").join("EPL-1.0.txt"),
-        EPL_1_0,
-    )?;
 
     println!("dist: {} (commit {commit}, {date})", out.display());
     if zip {
@@ -225,7 +201,6 @@ fn remove_old(out: &Path) -> Result {
         "arro-mcp.exe",
         CTRL_HELPER,
         "README.txt",
-        "run-arro.cmd",
         "THIRD-PARTY.txt",
         "NOTICE.txt",
         "LICENSE.txt",
@@ -247,43 +222,94 @@ fn remove_old(out: &Path) -> Result {
     Ok(())
 }
 
-/// The folder with `download-jdtls` and `download-java-debug`: `--tools DIR` or
+/// The folder with `download-arro-jls` and `download-jacoco`: `--tools DIR` or
 /// `$IDE_CORPUS/tools`.
 pub(crate) fn tools_directory(tools: Option<&Path>) -> Result<PathBuf> {
     match tools {
         Some(dir) => absolute(dir),
         None => {
             let corpus = env::var_os("IDE_CORPUS").ok_or(
-                "set IDE_CORPUS to the folder with tools/download-jdtls and \
-                 tools/download-java-debug, or pass --tools DIR",
+                "set IDE_CORPUS to the folder with tools/download-arro-jls and \
+                 tools/download-jacoco, or pass --tools DIR",
             )?;
             Ok(PathBuf::from(corpus).join("tools"))
         }
     }
 }
 
-/// Unpacks the two pinned archives into `<out>\tools` in the layout `setup.rs` and
-/// `run-arro.cmd` search: `jdtls-<version>` and
-/// `vscode-java-debug-<version>\extension\server\...jar`.
-pub(crate) fn install_java_tools(
+/// Installs the pinned arro-jls archive of this machine into `<out>/tools`.
+pub(crate) fn install_java_tools(out: &Path, tools: &Path) -> Result<JavaTools> {
+    install_java_tools_for(out, tools, java_server::current_platform())
+}
+
+/// Installs the pinned arro-jls archive of `platform`; the platform is fixed by the
+/// target of the dist build.
+pub(crate) fn install_java_tools_for(
     out: &Path,
     tools: &Path,
-    jdtls_sha256: &str,
-    debug_sha256: &str,
+    platform: &str,
 ) -> Result<JavaTools> {
-    install_java_tools_for(out, tools, jdtls_sha256, debug_sha256, "config_win")
+    let asset = java_server::asset(platform)?;
+    install_server_archive(out, tools, &asset)
 }
 
-/// The macOS bundle keeps the servers inside `Contents/Resources/tools`, with the
-/// configuration folder `config_mac`.
-pub(crate) fn install_java_tools_macos(out: &Path, tools: &Path) -> Result<JavaTools> {
-    install_java_tools_for(out, tools, JDTLS_SHA256, DEBUG_SHA256, "config_mac")
+/// Installs one pinned archive: checks its SHA-256, unpacks it and copies the binary
+/// and its license into `<out>/tools`.
+pub(crate) fn install_server_archive(
+    out: &Path,
+    tools: &Path,
+    asset: &java_server::Asset,
+) -> Result<JavaTools> {
+    let archive = tools.join("download-arro-jls").join(&asset.archive);
+    verify_archive(&archive, asset.sha256, &asset.download, "arro-jls")?;
+    let unpacked = out.join(format!(".unpack-arro-jls-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&unpacked);
+    let result = (|| -> Result<JavaTools> {
+        unpack(&archive, &unpacked)?;
+        let binary = find_file(&unpacked, asset.binary).ok_or_else(|| {
+            format!(
+                "the arro-jls archive {} has no {}",
+                asset.archive, asset.binary
+            )
+        })?;
+        let license = find_file(&unpacked, "LICENSE")
+            .ok_or_else(|| format!("the arro-jls archive {} has no LICENSE", asset.archive))?;
+        let base = out.join("tools");
+        fs::create_dir_all(&base)?;
+        let server = base.join(asset.binary);
+        fs::copy(&binary, &server)?;
+        make_executable(&server)?;
+        let target_license = base.join("arro-jls-LICENSE.txt");
+        fs::copy(&license, &target_license)?;
+        println!("dist: {}", server.display());
+        Ok(JavaTools {
+            license: target_license,
+        })
+    })();
+    let _ = fs::remove_dir_all(&unpacked);
+    result
 }
 
-/// The Linux folder keeps `tools` next to the program, with the configuration folder
-/// `config_linux`.
-pub(crate) fn install_java_tools_linux(out: &Path, tools: &Path) -> Result<JavaTools> {
-    install_java_tools_for(out, tools, JDTLS_SHA256, DEBUG_SHA256, "config_linux")
+/// A file named `name` anywhere under `folder`, case-insensitively.
+fn find_file(folder: &Path, name: &str) -> Option<PathBuf> {
+    let mut pending = vec![folder.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        let Ok(entries) = fs::read_dir(next) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|file| file.to_string_lossy().eq_ignore_ascii_case(name))
+            {
+                return Some(path);
+            }
+        }
+    }
+    None
 }
 
 /// Checks the pinned JaCoCo files in `tools/download-jacoco` and returns the folder of
@@ -316,44 +342,19 @@ pub(crate) fn install_coverage_agent(out: &Path, tools: &Path) -> Result<PathBuf
     Ok(target)
 }
 
-/// The same servers with the configuration folder of another system, which is all that
-/// differs between the releases of jdtls.
-pub(crate) fn install_java_tools_for(
-    out: &Path,
-    tools: &Path,
-    jdtls_sha256: &str,
-    debug_sha256: &str,
-    config: &str,
-) -> Result<JavaTools> {
-    let jdtls_archive = tools.join("download-jdtls").join(JDTLS_ARCHIVE);
-    let debug_archive = tools.join("download-java-debug").join(DEBUG_ARCHIVE);
-    verify_archive(
-        &jdtls_archive,
-        jdtls_sha256,
-        JDTLS_DOWNLOAD,
-        "Eclipse JDT Language Server",
-    )?;
-    verify_archive(
-        &debug_archive,
-        debug_sha256,
-        DEBUG_DOWNLOAD,
-        "vscode-java-debug",
-    )?;
-
-    let base = out.join("tools");
-    fs::create_dir_all(&base)?;
-    let jdtls = base.join(format!("jdtls-{JDTLS_VERSION}"));
-    let debug = base.join(format!("vscode-java-debug-{DEBUG_VERSION}"));
-    unpack_jdtls(out, &jdtls_archive, &jdtls, config)?;
-    unpack_debug(out, &debug_archive, &debug)?;
-    println!("dist: {}", jdtls.display());
-    println!("dist: {}", debug.display());
-    Ok(JavaTools { jdtls, debug })
-}
-
 /// A missing or different archive stops `dist`: the release must name the file the
 /// user has to fetch, not ship a different server.
 pub(crate) fn verify_archive(path: &Path, expected: &str, download: &str, what: &str) -> Result {
+    if expected.starts_with("PLACEHOLDER")
+        || expected.len() != 64
+        || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "the pinned SHA-256 of {what} is still a placeholder; fill it in \
+             tools/xtask/src/java_server.rs"
+        )
+        .into());
+    }
     if !path.is_file() {
         return Err(format!(
             "{} is missing. Download {what} and put the archive there: {download}",
@@ -370,75 +371,6 @@ pub(crate) fn verify_archive(path: &Path, expected: &str, download: &str, what: 
         .into());
     }
     Ok(())
-}
-
-fn unpack_jdtls(out: &Path, archive: &Path, target: &Path, config: &str) -> Result {
-    let unpacked = out.join(format!(".unpack-jdtls-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&unpacked);
-    let result = (|| -> Result {
-        unpack(archive, &unpacked)?;
-        // The release keeps the full EPL text in the launcher feature. It joins the
-        // license files of the root, so the notice can read it from the distribution.
-        extract_epl(&unpacked);
-        fs::create_dir_all(target)?;
-        for name in ["bin", "features", "plugins", config] {
-            let from = unpacked.join(name);
-            if from.is_dir() {
-                fs::rename(&from, target.join(name))?;
-            }
-        }
-        for entry in fs::read_dir(&unpacked)? {
-            let path = entry?.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                continue;
-            };
-            if path.is_file() && is_license_file(name) {
-                fs::rename(&path, target.join(name))?;
-            }
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&unpacked);
-    result
-}
-
-fn unpack_debug(out: &Path, archive: &Path, target: &Path) -> Result {
-    let unpacked = out.join(format!(".unpack-debug-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&unpacked);
-    let result = (|| -> Result {
-        unpack(archive, &unpacked)?;
-        let extension = unpacked.join("extension");
-        let server = target.join("extension").join("server");
-        fs::create_dir_all(&server)?;
-        let license = extension.join("LICENSE.txt");
-        if license.is_file() {
-            fs::copy(&license, target.join("extension").join("LICENSE.txt"))?;
-        }
-        let mut jars: Vec<PathBuf> = fs::read_dir(extension.join("server"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| {
-                let name = path
-                    .file_name()
-                    .map(|name| name.to_string_lossy())
-                    .unwrap_or_default();
-                path.is_file()
-                    && name.starts_with("com.microsoft.java.debug.plugin-")
-                    && name.ends_with(".jar")
-            })
-            .collect();
-        jars.sort();
-        let jar = jars
-            .pop()
-            .ok_or("the java-debug archive has no com.microsoft.java.debug.plugin-*.jar")?;
-        let name = jar.file_name().ok_or("the java-debug jar has no name")?;
-        fs::copy(&jar, server.join(name))?;
-        Ok(())
-    })();
-    let _ = fs::remove_dir_all(&unpacked);
-    result
 }
 
 /// Unpacks `archive`. The Windows `tar.exe` reads both `.tar.gz` and the zip inside a
@@ -475,54 +407,6 @@ fn is_zip(archive: &Path) -> bool {
                 .iter()
                 .any(|zip| extension.eq_ignore_ascii_case(zip))
         })
-}
-
-/// Reads `epl-2.0.html` out of the Equinox launcher feature into the root of the
-/// unpacked release. A release without that file is not an error: the notice then
-/// points at the EPL page instead.
-fn extract_epl(unpacked: &Path) {
-    let features = unpacked.join("features");
-    let Ok(entries) = fs::read_dir(&features) else {
-        return;
-    };
-    let Some(feature) = entries.flatten().map(|entry| entry.path()).find(|path| {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_default();
-        name.starts_with("org.eclipse.equinox.executable_") && name.ends_with(".jar")
-    }) else {
-        return;
-    };
-    let mut command = if cfg!(windows) {
-        let mut command = Command::new(tar());
-        command
-            .args(["-x", "-f"])
-            .arg(feature)
-            .arg("-C")
-            .arg(unpacked)
-            .arg("epl-2.0.html");
-        command
-    } else {
-        let mut command = Command::new("unzip");
-        command
-            .args(["-q", "-o"])
-            .arg(feature)
-            .arg("epl-2.0.html")
-            .arg("-d")
-            .arg(unpacked);
-        command
-    };
-    let _ = command.output();
-}
-
-/// The license files of the archive root, such as `LICENSE` and `NOTICE`. The release
-/// keeps the rest of its root next to them.
-fn is_license_file(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    ["license", "notice", "copying", "epl-", "about"]
-        .iter()
-        .any(|prefix| name.starts_with(prefix))
 }
 
 pub(crate) fn build_release(root: &Path) -> Result {
@@ -792,17 +676,12 @@ fn render_third_party(groups: &BTreeMap<String, Vec<String>>) -> String {
     text.push_str("BUNDLED JAVA TOOLS\n");
     text.push_str("==================\n\n");
     text.push_str(&format!(
-        "jdtls {JDTLS_VERSION}, the Eclipse JDT Language Server, is bundled in\n\
-         tools\\jdtls-{JDTLS_VERSION}. It is licensed under EPL-2.0; the full text is in\n\
-         tools\\jdtls-{JDTLS_VERSION}\\epl-2.0.html. Sources: {JDTLS_SOURCE}\n\n"
-    ));
-    text.push_str(&format!(
-        "java-debug {DEBUG_VERSION} is bundled in tools\\vscode-java-debug-{DEBUG_VERSION}.\n\
-         The com.microsoft.java.debug.plugin jar {DEBUG_PLUGIN_VERSION} is licensed under\n\
-         EPL-1.0; the extension around it is MIT-licensed. Its dependencies include\n\
-         commons-io 2.19.0 (Apache-2.0), RxJava 2.2.21 (Apache-2.0) and Reactive Streams\n\
-         1.0.4 (MIT-0), inside the plugin jar's lib folder.\n\
-         Sources: {DEBUG_SOURCE}\n\n"
+        "arro-jls {version}, the pure-Rust Java language server of Arro, is bundled in\n\
+         tools\\arro-jls.exe. It is licensed under the GNU General Public License, version 3\n\
+         or later (GPL-3.0-or-later); the license text is in tools\\arro-jls-LICENSE.txt.\n\
+         Sources: {source}\n\n",
+        version = java_server::VERSION,
+        source = java_server::SOURCE,
     ));
     text.push_str("BUNDLED ASSETS\n");
     text.push_str("==============\n\n");
@@ -824,73 +703,36 @@ fn render_third_party(groups: &BTreeMap<String, Vec<String>>) -> String {
     text
 }
 
-/// The part of `NOTICE.txt` about the bundled language tools. The full texts come
-/// from the archives themselves: the EPL-2.0 page extracted from the launcher feature
-/// and the MIT license of the java-debug extension.
+/// The part of `NOTICE.txt` about the bundled language server and JaCoCo.
 pub(crate) fn java_notice(tools: &JavaTools) -> String {
     let mut text = String::new();
-    text.push_str("\nJava language tools\n-------------------\n\n");
+    text.push_str("\nJava language server\n-------------------\n\n");
     text.push_str(&format!(
-        "jdtls {JDTLS_VERSION}, the Eclipse JDT Language Server, is bundled in\n\
-         tools\\jdtls-{JDTLS_VERSION}. It is licensed under the Eclipse Public License 2.0\n\
-         (EPL-2.0). Sources: {JDTLS_SOURCE}\n\n"
+        "arro-jls {version}, the pure-Rust Java language server of Arro, is bundled in\n\
+         tools\\arro-jls.exe. It is licensed under the GNU General Public License, version 3\n\
+         or later (GPL-3.0-or-later). Sources: {source}\n\n\
+         The license text from its archive follows.\n\n",
+        version = java_server::VERSION,
+        source = java_server::SOURCE,
     ));
-    let epl = tools.jdtls.join("epl-2.0.html");
-    match fs::read_to_string(&epl) {
+    match fs::read_to_string(&tools.license) {
         Ok(license) => {
-            text.push_str("The full EPL-2.0 text from the release archive follows.\n\n");
             text.push_str(&license);
             text.push('\n');
         }
         Err(_) => {
             text.push_str(
-                "The full EPL-2.0 text is available at https://www.eclipse.org/legal/epl-2.0/.\n\n",
+                "The license text is in tools\\arro-jls-LICENSE.txt and at \
+                 https://www.gnu.org/licenses/gpl-3.0.html.\n\n",
             );
         }
     }
-    text.push_str(&format!(
-        "\njava-debug {DEBUG_VERSION} is bundled in\n\
-         tools\\vscode-java-debug-{DEBUG_VERSION}. The com.microsoft.java.debug.plugin jar\n\
-         {DEBUG_PLUGIN_VERSION} declares Eclipse Public License 1.0 (EPL-1.0) in its\n\
-         manifest. Sources: {DEBUG_SOURCE}\n\n\
-         The release archive carries no copy of that license; the full EPL-1.0 text from\n\
-         https://www.eclipse.org/legal/epl-v10.html follows and is also in\n\
-         tools\\vscode-java-debug-{DEBUG_VERSION}\\extension\\EPL-1.0.txt.\n\n"
-    ));
-    text.push_str(EPL_1_0);
-    text.push('\n');
-    let license = tools.debug.join("extension").join("LICENSE.txt");
-    match fs::read_to_string(&license) {
-        Ok(license) => {
-            text.push_str(
-                "The vscode-java-debug extension around the plugin is MIT-licensed; the text\n\
-                 from the archive follows.\n\n",
-            );
-            text.push_str(&license);
-            text.push('\n');
-        }
-        Err(_) => {
-            text.push_str(
-                "The vscode-java-debug extension around the plugin is MIT-licensed.\n\
-                 See https://github.com/microsoft/vscode-java-debug\n",
-            );
-        }
-    }
-    text.push_str(
-        "\nThe plugin jar carries its dependencies in its lib folder: Apache Commons IO\n\
-         2.19.0 and RxJava 2.2.21 under the Apache License 2.0, whose text is in this file,\n\
-         and Reactive Streams 1.0.4 under MIT No Attribution (MIT-0). The NOTICE of\n\
-         Apache Commons IO follows.\n\n\
-         \x20 Apache Commons IO\n\
-         \x20 Copyright 2002-2025 The Apache Software Foundation\n\n\
-         \x20 This product includes software developed at\n\
-         \x20 The Apache Software Foundation (https://www.apache.org/).\n",
-    );
     text.push_str(&format!(
         "\nJaCoCo {JACOCO_VERSION} runs Run with Coverage: its agent is bundled in\n\
          tools\\coverage, and org.jacoco.core with ASM {ASM_VERSION} (asm, asm-commons,\n\
          asm-tree) in helpers\\coverage. JaCoCo is licensed under the Eclipse Public\n\
-         License 2.0 (EPL-2.0), whose text is above. Sources: {JACOCO_SOURCE}\n\n\
+         License 2.0 (EPL-2.0), https://www.eclipse.org/legal/epl-2.0/. Sources:\n\
+         {JACOCO_SOURCE}\n\n\
          ASM is licensed under the BSD 3-Clause License; its text follows.\n\n"
     ));
     text.push_str(ASM_LICENSE);
@@ -898,506 +740,134 @@ pub(crate) fn java_notice(tools: &JavaTools) -> String {
     text
 }
 
-#[cfg(windows)]
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::ffi::OsStr;
-    use std::os::windows::process::CommandExt;
+    use std::collections::BTreeMap;
 
+    use super::*;
     use test_support::TempDir;
 
-    trait Script {
-        /// The launcher script of the test, inside the folder of the test.
-        fn write_script(&self) -> PathBuf;
-    }
+    const TEST_HASH: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-    impl Script for TempDir {
-        fn write_script(&self) -> PathBuf {
-            let script = self.path().join("run-arro.cmd");
-            write_text(&script, RUN_ARRO_TEMPLATE).unwrap();
-            script
+    fn fake_asset(_platform: &str) -> java_server::Asset {
+        let platform = if cfg!(windows) {
+            "windows-x86_64"
+        } else {
+            "linux-x86_64"
+        };
+        let (extension, binary) = if cfg!(windows) {
+            ("zip", "arro-jls.exe")
+        } else {
+            ("tar.gz", "arro-jls")
+        };
+        let archive = format!("arro-jls-{}-{platform}.{extension}", java_server::VERSION);
+        java_server::Asset {
+            archive: archive.clone(),
+            sha256: TEST_HASH,
+            download: format!("https://example.invalid/{archive}"),
+            binary,
         }
     }
 
-    fn tool_layout(root: &Path) -> (PathBuf, PathBuf) {
-        let jdtls = root.join("tools").join("jdtls-1.2.3");
-        fs::create_dir_all(jdtls.join("plugins")).unwrap();
-        let plugin = root
-            .join("tools")
-            .join("vscode-java-debug-0.53.1")
-            .join("extension")
-            .join("server")
-            .join("com.microsoft.java.debug.plugin-0.53.1.jar");
-        fs::create_dir_all(plugin.parent().unwrap()).unwrap();
-        fs::write(&plugin, b"").unwrap();
-        (jdtls, plugin)
-    }
-
-    /// A JDK folder the script can identify: the version lives in `release`, as in a
-    /// real installation.
-    fn jdk(dir: &Path, version: &str) -> PathBuf {
-        fs::create_dir_all(dir).unwrap();
-        fs::write(
-            dir.join("release"),
-            format!("IMPLEMENTOR=\"test\"\nJAVA_VERSION=\"{version}\"\n"),
-        )
-        .unwrap();
-        dir.to_owned()
-    }
-
-    fn run_script(script: &Path, envs: &[(&str, &OsStr)], removed: &[&str]) -> (String, String) {
-        let mut command = Command::new("cmd");
-        command
-            .arg("/D")
-            .arg("/C")
-            .raw_arg(format!("\"{}\" --print-paths", script.display()));
-        for name in removed {
-            command.env_remove(name);
-        }
-        for (name, value) in envs {
-            command.env(name, value);
-        }
-        let output = command.output().unwrap();
-        (
-            String::from_utf8_lossy(&output.stdout).replace('\r', ""),
-            String::from_utf8_lossy(&output.stderr).replace('\r', ""),
-        )
-    }
-
-    const REMOVED: &[&str] = &[
-        "IDE_JAVA_HOME",
-        "IDE_JDTLS_HOME",
-        "IDE_JAVA_DEBUG_PLUGIN",
-        "IDE_TOOLS",
-        "IDE_PROGRAM_FILES",
-        "JAVA_HOME",
-        "LOCALAPPDATA",
-        "ProgramFiles",
-        "PROGRAMFILES",
-        "ProgramFiles(x86)",
-    ];
-
-    #[test]
-    fn finds_tools_next_to_the_binary() {
-        let temp = TempDir::new("beside");
-        let java_home = jdk(&temp.path().join("jdk-25"), "25.0.5");
-        let (jdtls, plugin) = tool_layout(temp.path());
-        let empty = temp.path().join("ProgramFiles");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("JAVA_HOME", java_home.as_os_str()),
-                ("IDE_PROGRAM_FILES", empty.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert_eq!(
-            stdout,
-            format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME={}\nSTATUS=ready\n",
-                java_home.display(),
-                jdtls.display(),
-                plugin.display(),
-                java_home.display()
-            ),
-            "{stderr}"
-        );
-    }
-
-    #[test]
-    fn finds_tools_in_ide_tools_and_uses_the_newest_jdk() {
-        let temp = TempDir::new("tools with space");
-        let tools = temp.path().join("third-party");
-        let (jdtls, plugin) = tool_layout(&tools);
-        let program_files = temp.path().join("ProgramFiles");
-        let corretto = program_files.join("Amazon Corretto");
-        jdk(&corretto.join("jdk-8.0.412_08"), "1.8.0_492");
-        jdk(&corretto.join("jdk17.0.9_9"), "17.0.9");
-        let new = jdk(&corretto.join("jdk25.0.5_11"), "25.0.5");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_TOOLS", tools.as_os_str()),
-                ("IDE_PROGRAM_FILES", program_files.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert_eq!(
-            stdout,
-            format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME=\nSTATUS=ready\n",
-                new.display(),
-                jdtls.display(),
-                plugin.display()
-            ),
-            "{stderr}"
-        );
-    }
-
-    #[test]
-    fn environment_variables_win_over_the_search() {
-        let temp = TempDir::new("overrides");
-        let jdk = jdk(&temp.path().join("custom-jdk"), "25.0.4");
-        let jdtls = temp.path().join("custom-jdtls");
-        let plugin = temp.path().join("custom-debug.jar");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_JAVA_HOME", jdk.as_os_str()),
-                ("IDE_JDTLS_HOME", jdtls.as_os_str()),
-                ("IDE_JAVA_DEBUG_PLUGIN", plugin.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert_eq!(
-            stdout,
-            format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME=\nSTATUS=ready\n",
-                jdk.display(),
-                jdtls.display(),
-                plugin.display()
-            ),
-            "{stderr}"
-        );
-    }
-
-    #[test]
-    fn without_jdtls_it_reports_one_line_and_still_lists_the_paths() {
-        let temp = TempDir::new("missing");
-        let program_files = temp.path().join("ProgramFiles");
-        let java = jdk(&program_files.join("Java").join("jdk-25"), "25.0.1");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[("IDE_PROGRAM_FILES", program_files.as_os_str())],
-            REMOVED,
-        );
-        assert!(
-            stdout.contains(&format!("IDE_JAVA_HOME={}\n", java.display())),
-            "{stdout}{stderr}"
-        );
-        assert!(stdout.contains("IDE_JDTLS_HOME=\n"), "{stdout}{stderr}");
-        assert!(stdout.contains("JAVA_HOME=\n"), "{stdout}{stderr}");
-        assert!(stdout.contains("STATUS=no-jdtls\n"), "{stdout}{stderr}");
-        assert_eq!(
-            stdout
-                .lines()
-                .filter(|line| line.starts_with("run-arro:"))
-                .count(),
-            1,
-            "{stdout}{stderr}"
-        );
-        assert!(stdout.contains("jdtls not found"), "{stdout}{stderr}");
-    }
-
-    #[test]
-    fn java_home_17_is_skipped_for_corretto_25_and_left_unchanged() {
-        let temp = TempDir::new("java-home-old");
-        let tools = temp.path().join("tools");
-        let (jdtls, plugin) = tool_layout(&tools);
-        let program_files = temp.path().join("ProgramFiles");
-        let corretto = jdk(
-            &program_files.join("Amazon Corretto").join("jdk25.0.5_11"),
-            "25.0.5",
-        );
-        let java_home = jdk(&temp.path().join("jdk-17.0.20.1"), "17.0.20.1");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_TOOLS", tools.as_os_str()),
-                ("IDE_PROGRAM_FILES", program_files.as_os_str()),
-                ("JAVA_HOME", java_home.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert_eq!(
-            stdout,
-            format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME={}\nSTATUS=ready\n",
-                corretto.display(),
-                jdtls.display(),
-                plugin.display(),
-                java_home.display()
-            ),
-            "{stderr}"
-        );
-    }
-
-    #[test]
-    fn without_a_jdk_25_it_starts_without_jdtls() {
-        let temp = TempDir::new("no-jdk-25");
-        let tools = temp.path().join("tools");
-        tool_layout(&tools);
-        let program_files = temp.path().join("ProgramFiles");
-        jdk(
-            &program_files.join("Amazon Corretto").join("jdk-8.0.412_08"),
-            "1.8.0_492",
-        );
-        let java_home = jdk(&temp.path().join("jdk-17.0.20.1"), "17.0.20.1");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_TOOLS", tools.as_os_str()),
-                ("IDE_PROGRAM_FILES", program_files.as_os_str()),
-                ("JAVA_HOME", java_home.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert!(stdout.contains("IDE_JAVA_HOME=\n"), "{stdout}{stderr}");
-        assert!(
-            stdout.contains(&format!("JAVA_HOME={}\n", java_home.display())),
-            "{stdout}{stderr}"
-        );
-        assert!(stdout.contains("STATUS=no-jdtls\n"), "{stdout}{stderr}");
-        assert_eq!(
-            stdout
-                .lines()
-                .filter(|line| line.starts_with("run-arro:"))
-                .count(),
-            1,
-            "{stdout}{stderr}"
-        );
-        assert!(stdout.contains("JDK 25 or newer"), "{stdout}{stderr}");
-    }
-
-    #[test]
-    fn ide_java_home_below_25_is_used_with_one_warning() {
-        let temp = TempDir::new("explicit-old-jdk");
-        let tools = temp.path().join("tools");
-        let (jdtls, plugin) = tool_layout(&tools);
-        let chosen = jdk(&temp.path().join("jdk-17.0.20.1"), "17.0.20.1");
-        let program_files = temp.path().join("ProgramFiles");
-        jdk(
-            &program_files.join("Amazon Corretto").join("jdk25.0.5_11"),
-            "25.0.5",
-        );
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_JAVA_HOME", chosen.as_os_str()),
-                ("IDE_TOOLS", tools.as_os_str()),
-                ("IDE_PROGRAM_FILES", program_files.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert!(
-            stdout.contains(&format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME=\n",
-                chosen.display(),
-                jdtls.display(),
-                plugin.display()
-            )),
-            "{stdout}{stderr}"
-        );
-        let warnings: Vec<&str> = stdout
-            .lines()
-            .filter(|line| line.starts_with("run-arro:"))
-            .collect();
-        assert_eq!(warnings.len(), 1, "{stdout}{stderr}");
-        assert!(warnings[0].contains("IDE_JAVA_HOME"), "{stdout}{stderr}");
-        assert!(warnings[0].contains("25 or newer"), "{stdout}{stderr}");
-        assert!(stdout.contains("STATUS=ready\n"), "{stdout}{stderr}");
-    }
-
-    #[test]
-    fn searches_adoptium_and_local_programs_for_the_newest_jdk() {
-        let temp = TempDir::new("more-roots");
-        let tools = temp.path().join("tools");
-        let (jdtls, plugin) = tool_layout(&tools);
-        let program_files = temp.path().join("ProgramFiles");
-        jdk(
-            &program_files.join("Eclipse Adoptium").join("jdk-25.0.5"),
-            "25.0.5",
-        );
-        let local = temp.path().join("LocalAppData");
-        let newest = jdk(&local.join("Programs").join("jdk-26"), "26.0.1");
-        let script = temp.write_script();
-        let (stdout, stderr) = run_script(
-            &script,
-            &[
-                ("IDE_TOOLS", tools.as_os_str()),
-                ("IDE_PROGRAM_FILES", program_files.as_os_str()),
-                ("LOCALAPPDATA", local.as_os_str()),
-            ],
-            REMOVED,
-        );
-        assert_eq!(
-            stdout,
-            format!(
-                "IDE_JAVA_HOME={}\nIDE_JDTLS_HOME={}\nIDE_JAVA_DEBUG_PLUGIN={}\nJAVA_HOME=\nSTATUS=ready\n",
-                newest.display(),
-                jdtls.display(),
-                plugin.display()
-            ),
-            "{stderr}"
-        );
-    }
-
-    fn archive(tree: &Path, archive: &Path, zip: bool) {
+    fn archive(tree: &Path, archive_file: &Path) {
         let mut command = Command::new(tar());
-        if zip {
+        if is_zip(archive_file) {
             command.args(["-a", "-c", "-f"]);
         } else {
             command.args(["-c", "-z", "-f"]);
         }
-        command.arg(archive).arg("-C").arg(tree).arg(".");
-        assert!(command.status().unwrap().success(), "{}", archive.display());
+        command.arg(archive_file).arg("-C").arg(tree).arg(".");
+        assert!(
+            command.status().unwrap().success(),
+            "{}",
+            archive_file.display()
+        );
     }
 
-    /// The release archives of the test: the same folder names inside, a different
-    /// version in the names of the files.
-    fn fake_archives(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
-        let jdtls_tree = root.join("jdtls-tree");
-        for folder in [
-            "bin",
-            "features",
-            "plugins",
-            "config_win",
-            "config_linux",
-            "config_mac",
-        ] {
-            fs::create_dir_all(jdtls_tree.join(folder)).unwrap();
-        }
-        fs::write(jdtls_tree.join("bin/jdtls.bat"), b"jdtls").unwrap();
-        fs::write(jdtls_tree.join("config_win/settings"), b"win").unwrap();
-        fs::write(jdtls_tree.join("config_linux/settings"), b"linux").unwrap();
-        fs::write(jdtls_tree.join("config_mac/settings"), b"mac").unwrap();
-        fs::write(
-            jdtls_tree.join("plugins/org.eclipse.equinox.launcher_9.9.9.jar"),
-            b"launcher",
-        )
-        .unwrap();
-        fs::write(jdtls_tree.join("LICENSE.txt"), b"the license").unwrap();
-        let feature = jdtls_tree.join("features/org.eclipse.equinox.executable_9.9.9.jar");
-        let license_tree = root.join("license-tree");
-        fs::create_dir_all(&license_tree).unwrap();
-        fs::write(license_tree.join("epl-2.0.html"), b"the EPL text").unwrap();
-        let mut command = Command::new(tar());
-        command
-            .args(["-a", "-c", "-f"])
-            .arg(&feature)
-            .arg("-C")
-            .arg(&license_tree)
-            .arg("epl-2.0.html");
-        assert!(command.status().unwrap().success());
-
-        let debug_tree = root.join("debug-tree");
-        fs::create_dir_all(debug_tree.join("extension/server")).unwrap();
-        fs::write(
-            debug_tree.join("extension/server/com.microsoft.java.debug.plugin-9.9.9.jar"),
-            b"plugin",
-        )
-        .unwrap();
-        fs::write(debug_tree.join("extension/LICENSE.txt"), b"the MIT text").unwrap();
-        fs::write(debug_tree.join("extension/other.txt"), b"not copied").unwrap();
-
-        let jdtls = root.join(JDTLS_ARCHIVE);
-        let debug = root.join(DEBUG_ARCHIVE);
-        archive(&jdtls_tree, &jdtls, false);
-        archive(&debug_tree, &debug, true);
-        (jdtls, debug, root.join("tools"))
+    fn fake_archive(root: &Path, asset: &java_server::Asset) -> PathBuf {
+        let platform = asset.archive.split('-').nth(3).unwrap_or("windows-x86_64");
+        let folder = root.join(format!("arro-jls-{}-{platform}", java_server::VERSION));
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join(asset.binary), b"server").unwrap();
+        fs::write(folder.join("LICENSE"), b"the license").unwrap();
+        fs::write(folder.join("README.md"), b"the readme").unwrap();
+        let archive_file = root.join(&asset.archive);
+        archive(&folder, &archive_file);
+        archive_file
     }
 
     #[test]
-    fn the_archives_are_unpacked_into_the_layout_the_search_expects() {
-        let temp = TempDir::new("java-tools");
-        let (jdtls, debug, tools) = fake_archives(temp.path());
-        fs::create_dir_all(tools.join("download-jdtls")).unwrap();
-        fs::create_dir_all(tools.join("download-java-debug")).unwrap();
-        fs::copy(&jdtls, tools.join("download-jdtls").join(JDTLS_ARCHIVE)).unwrap();
+    fn the_archive_is_unpacked_into_the_layout_the_search_expects() {
+        let temp = TempDir::new("java-server-tools");
+        let mut asset = fake_asset("windows-x86_64");
+        let source = fake_archive(temp.path(), &asset);
+        asset.sha256 = Box::leak(conpty::sha256_file(&source).unwrap().into_boxed_str());
+        let tools = temp.path().join("tools");
+        fs::create_dir_all(tools.join("download-arro-jls")).unwrap();
         fs::copy(
-            &debug,
-            tools.join("download-java-debug").join(DEBUG_ARCHIVE),
+            &source,
+            tools.join("download-arro-jls").join(&asset.archive),
         )
         .unwrap();
         let out = temp.path().join("out");
 
-        let installed = install_java_tools(
-            &out,
-            &tools,
-            &conpty::sha256_file(&jdtls).unwrap(),
-            &conpty::sha256_file(&debug).unwrap(),
-        )
-        .unwrap();
+        let installed = install_server_archive(&out, &tools, &asset).unwrap();
 
-        assert!(installed.jdtls.join("bin/jdtls.bat").is_file());
-        assert!(installed.jdtls.join("config_win/settings").is_file());
+        let server = out.join("tools").join(asset.binary);
+        assert!(server.is_file());
+        assert_eq!(fs::read(&server).unwrap(), b"server");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_ne!(
+                fs::metadata(&server).unwrap().permissions().mode() & 0o111,
+                0,
+                "the language server is executable"
+            );
+        }
+        assert_eq!(fs::read(&installed.license).unwrap(), b"the license");
         assert!(
-            installed
-                .jdtls
-                .join("plugins/org.eclipse.equinox.launcher_9.9.9.jar")
-                .is_file()
-        );
-        assert!(installed.jdtls.join("LICENSE.txt").is_file());
-        assert!(installed.jdtls.join("epl-2.0.html").is_file());
-        assert!(!installed.jdtls.join("config_linux").exists());
-        assert!(!installed.jdtls.join("config_mac").exists());
-        assert!(
-            installed
-                .debug
-                .join("extension/server/com.microsoft.java.debug.plugin-9.9.9.jar")
-                .is_file()
-        );
-        assert!(installed.debug.join("extension/LICENSE.txt").is_file());
-        assert!(!installed.debug.join("extension/other.txt").exists());
-        assert!(
-            !out.join(format!(".unpack-jdtls-{}", std::process::id()))
+            !out.join(format!(".unpack-arro-jls-{}", std::process::id()))
                 .exists()
         );
     }
 
     #[test]
     fn a_wrong_hash_names_the_archive() {
-        let temp = TempDir::new("java-tools-hash");
-        let (jdtls, debug, tools) = fake_archives(temp.path());
-        fs::create_dir_all(tools.join("download-jdtls")).unwrap();
-        fs::create_dir_all(tools.join("download-java-debug")).unwrap();
-        fs::copy(&jdtls, tools.join("download-jdtls").join(JDTLS_ARCHIVE)).unwrap();
+        let temp = TempDir::new("java-server-hash");
+        let asset = fake_asset("windows-x86_64");
+        let source = fake_archive(temp.path(), &asset);
+        let tools = temp.path().join("tools");
+        fs::create_dir_all(tools.join("download-arro-jls")).unwrap();
         fs::copy(
-            &debug,
-            tools.join("download-java-debug").join(DEBUG_ARCHIVE),
+            &source,
+            tools.join("download-arro-jls").join(&asset.archive),
         )
         .unwrap();
 
-        let error = install_java_tools(
-            &temp.path().join("out"),
-            &tools,
-            &"00".repeat(32),
-            &conpty::sha256_file(&debug).unwrap(),
-        )
-        .err()
-        .expect("a different archive is an error")
-        .to_string();
-        assert!(error.contains(JDTLS_ARCHIVE), "{error}");
+        let error = install_server_archive(&temp.path().join("out"), &tools, &asset)
+            .err()
+            .expect("a different archive is an error")
+            .to_string();
+        assert!(error.contains(&asset.archive), "{error}");
         assert!(error.contains("SHA-256"), "{error}");
     }
 
     #[test]
     fn a_missing_archive_names_the_file_and_its_page() {
-        let temp = TempDir::new("java-tools-missing");
+        let temp = TempDir::new("java-server-missing");
+        let asset = fake_asset("windows-x86_64");
         let tools = temp.path().join("tools");
-        let error = install_java_tools(
-            &temp.path().join("out"),
-            &tools,
-            &"00".repeat(32),
-            &"00".repeat(32),
-        )
-        .err()
-        .expect("a missing archive is an error")
-        .to_string();
-        assert!(error.contains(JDTLS_ARCHIVE), "{error}");
-        assert!(error.contains(JDTLS_DOWNLOAD), "{error}");
+        let error = install_server_archive(&temp.path().join("out"), &tools, &asset)
+            .err()
+            .expect("a missing archive is an error")
+            .to_string();
+        assert!(error.contains(&asset.archive), "{error}");
+        assert!(error.contains(&asset.download), "{error}");
     }
 
     #[test]
-    fn third_party_groups_by_license_and_mentions_the_separate_servers() {
+    fn third_party_groups_by_license_and_mentions_the_language_server() {
         let mut groups = BTreeMap::new();
         groups.insert("MIT".to_owned(), vec!["b 2".to_owned(), "a 1".to_owned()]);
         let text = render_third_party(&groups);
@@ -1405,26 +875,26 @@ mod tests {
         let first = text.find("  a 1").unwrap();
         let second = text.find("  b 2").unwrap();
         assert!(first < second);
-        assert!(text.contains("EPL-2.0"));
-        assert!(text.contains("EPL-1.0"));
-        assert!(text.contains("commons-io"));
-        assert!(text.contains("RxJava"));
-        assert!(text.contains("Reactive Streams"));
+        assert!(text.contains("arro-jls 0.2.0"));
+        assert!(text.contains("GPL-3.0-or-later"));
+        assert!(text.contains("arro-jls-LICENSE.txt"));
     }
 
     #[test]
-    fn notice_carries_the_full_epl_1_0_text() {
-        let temp = TempDir::new("epl10");
-        let tools = JavaTools {
-            jdtls: temp.path().join("jdtls"),
-            debug: temp.path().join("debug"),
-        };
+    fn notice_carries_the_server_license_and_the_coverage_licenses() {
+        let temp = TempDir::new("java-server-notice");
+        let license = temp.path().join("LICENSE");
+        fs::write(&license, "GNU GENERAL PUBLIC LICENSE\nVersion 3\n").unwrap();
+        let tools = JavaTools { license };
         let text = java_notice(&tools);
-        assert!(text.contains("Eclipse Public License - v 1.0"));
-        assert!(text.contains("laws of the State of New York"));
-        assert!(text.contains("extension\\EPL-1.0.txt"));
-        assert!(text.contains("tools\\coverage"));
-        assert!(text.contains("Copyright (c) 2000-2011 INRIA, France Telecom"));
+        assert!(text.contains("arro-jls 0.2.0"), "{text}");
+        assert!(text.contains("GPL-3.0-or-later"), "{text}");
+        assert!(text.contains("GNU GENERAL PUBLIC LICENSE"), "{text}");
+        assert!(text.contains("tools\\coverage"), "{text}");
+        assert!(
+            text.contains("Copyright (c) 2000-2011 INRIA, France Telecom"),
+            "{text}"
+        );
     }
 
     #[test]

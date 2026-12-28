@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use futures_util::future::join_all;
-use java_lang::{JavaProject, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, JavaProject, Runtime, State};
 use lang_api::{
     DiagnosticEntry, DiagnosticsQuery, DocumentEdit, DocumentSpot, FileChange, LanguageSupport,
     MoveKind, MoveQuery, MoveRequest, RenameQuery, Replies, Severity, SymbolQuery, TextPoint,
@@ -156,10 +156,10 @@ fn patch_for_import(project: &str, root: &Path) {
 
 struct Fixture {
     root: PathBuf,
-    config: JdtlsConfig,
+    config: ArroJlsConfig,
 }
 
-/// A private copy of a project with `extra` files, and a clean jdtls state.
+/// A private copy of a project with `extra` files, and a clean arro-jls state.
 fn fixture(project: &str, name: &str, extra: &[(&str, &str)]) -> Fixture {
     let corpus = corpus();
     let scratch = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -192,33 +192,26 @@ fn fixture(project: &str, name: &str, extra: &[(&str, &str)]) -> Fixture {
     )
     .unwrap();
 
-    let tools = corpus.join("tools");
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus.join("jdk").join(version)).unwrap(),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
+    let config = ArroJlsConfig {
+        executable: std::env::var_os("ARRO_JLS_EXE")
+            .map(PathBuf::from)
+            .expect("set ARRO_JLS_EXE to the arro-jls executable"),
         project_root: root.clone(),
         state_dir,
+        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
         runtimes: vec![
-            runtime("JavaSE-17", "17", false),
-            runtime("JavaSE-25", "25", true),
+            runtime("JavaSE-17", "17", true),
+            runtime("JavaSE-25", "25", false),
         ],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: gradle_home(),
-        gradle_java_home: Some(fs::canonicalize(corpus.join("jdk").join("17")).unwrap()),
-        // The Gradle reactor needs one plugin artifact that the prepared cache may not
-        // hold yet; only the Maven reactor stays offline.
         offline: project == "apollo",
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
     Fixture { root, config }
 }
@@ -231,12 +224,12 @@ async fn until(status: &mut watch::Receiver<Status>, test: impl Fn(&Status) -> b
         }),
     )
     .await
-    .expect("jdtls did not get there in time")
+    .expect("arro-jls did not get there in time")
     .unwrap()
     .clone();
     assert!(
         test(&found),
-        "jdtls stopped before it was ready: {:?} {:?}",
+        "arro-jls stopped before it was ready: {:?} {:?}",
         found.state,
         found.last_error
     );
@@ -559,7 +552,7 @@ async fn change_signature(
         }
         sleep(Duration::from_millis(250)).await;
     }
-    assert!(offered, "jdtls offered no change signature action");
+    assert!(offered, "arro-jls offered no change signature action");
 
     let context = code_action_context(uri, span);
     let mut info = Value::Null;
@@ -568,7 +561,7 @@ async fn change_signature(
             .router()
             .extension("java/getChangeSignatureInfo", context.clone())
             .await
-            .expect("jdtls answers the change signature info");
+            .expect("arro-jls answers the change signature info");
         if reply
             .get("methodIdentifier")
             .and_then(Value::as_str)
@@ -614,7 +607,7 @@ async fn change_signature(
         .router()
         .extension("java/getRefactorEdit", params)
         .await
-        .expect("jdtls answers the change signature refactoring");
+        .expect("arro-jls answers the change signature refactoring");
     if let Some(error) = reply.get("errorMessage").and_then(Value::as_str) {
         panic!("change signature failed: {error}");
     }
@@ -754,7 +747,7 @@ async fn apollo() {
         })
         .unwrap_or_else(|| {
             panic!(
-                "jdtls listed no package of another module: {:?}",
+                "arro-jls listed no package of another module: {:?}",
                 destinations
                     .iter()
                     .map(|destination| (&destination.name, &destination.detail))
@@ -991,31 +984,26 @@ fn maven_reactor(name: &str, modules: &[&str]) -> Fixture {
     )
     .unwrap();
     let corpus = corpus();
-    let tools = corpus.join("tools");
     let runtime = |name: &str, version: &str, default| Runtime {
         name: name.to_owned(),
         home: fs::canonicalize(corpus.join("jdk").join(version)).unwrap(),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: tools.join("jdtls-1.63.0"),
-        debug_plugin: tools.join(
-            "vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
-        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
+    let config = ArroJlsConfig {
+        executable: std::env::var_os("ARRO_JLS_EXE")
+            .map(PathBuf::from)
+            .expect("set ARRO_JLS_EXE to the arro-jls executable"),
         project_root: root.clone(),
         state_dir,
+        java_home: fs::canonicalize(corpus.join("jdk").join("25")).unwrap(),
         runtimes: vec![
             runtime("JavaSE-17", "17", true),
             runtime("JavaSE-25", "25", false),
         ],
         maven_settings: Some(settings),
-        gradle_home: None,
         gradle_user_home: gradle_home(),
-        gradle_java_home: Some(fs::canonicalize(corpus.join("jdk").join("17")).unwrap()),
         offline: true,
         environment: HashMap::new(),
-        max_heap_mb: None,
     };
     Fixture { root, config }
 }
@@ -1064,13 +1052,13 @@ public class {class} {{
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a multi-module corpus project"]
+#[ignore = "runs arro-jls on a multi-module corpus project"]
 async fn apollo_multimodule() {
     apollo().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a multi-module corpus project"]
+#[ignore = "runs arro-jls on a multi-module corpus project"]
 async fn dgs_gradle_multimodule() {
     dgs().await;
 }
@@ -1079,7 +1067,7 @@ async fn dgs_gradle_multimodule() {
 /// server as a created file and a changed one, and the class of the module is then
 /// visible.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "runs jdtls on a scratch Maven reactor"]
+#[ignore = "runs arro-jls on a scratch Maven reactor"]
 async fn a_created_module_pom_is_imported() {
     let fixture = maven_reactor("maven-new-module", &["one", "two"]);
     let root = fixture.root.clone();

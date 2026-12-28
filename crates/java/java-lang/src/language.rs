@@ -238,7 +238,7 @@ impl LanguageSupport for JavaProject {
     }
 
     fn watches_file(&self, path: &Path) -> bool {
-        jdtls_adapter::is_build_file(path)
+        java_server::is_build_file(path)
     }
 
     fn server_ready(&self) -> bool {
@@ -397,10 +397,6 @@ impl LanguageSupport for JavaProject {
 
     fn set_dependency_updates(&self, enabled: bool) {
         self.build_scripts.set_enabled(enabled);
-    }
-
-    fn set_max_heap_megabytes(&self, megabytes: Option<u32>) {
-        self.set_max_heap_mb(megabytes);
     }
 
     fn semantic_tokens(&self) -> Option<&SemanticTokensProvider> {

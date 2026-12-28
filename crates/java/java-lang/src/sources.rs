@@ -19,7 +19,7 @@ use tokio::runtime::Handle;
 
 use java_project::{LocalRepositories, SourceLocation};
 
-const SOURCE: SourceId = SourceId::new("jdtls");
+const SOURCE: SourceId = SourceId::new("arro-jls");
 const TIMEOUT: Duration = Duration::from_secs(30);
 const RESOLVE: &str = "java.project.resolveSourceAttachment";
 const ATTACH: &str = "java.project.updateSourceAttachment";

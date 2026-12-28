@@ -11,7 +11,7 @@ members = [
 exclude = ["spikes", "vendor"]
 
 [workspace.package]
-version = "0.1.38"
+version = "0.2.0"
 edition = "2024"
 publish = false
 
@@ -32,7 +32,7 @@ grep-searcher = "0.1"
 ignore = "0.4"
 java-exec = { path = "crates/java/java-exec" }
 java-project = { path = "crates/java/java-project" }
-jdtls-adapter = { path = "crates/java/jdtls-adapter" }
+java-server = { path = "crates/java/java-server" }
 lang-api = { path = "crates/services/lang-api" }
 lsp-client = { path = "crates/services/lsp-client" }
 notify = "=9.0.0-rc.7"

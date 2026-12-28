@@ -14,7 +14,6 @@ const FORBIDDEN_WORDS: &[&str] = &[
     "maven",
     "gradle",
     "jdt",
-    "jdtls",
     "jdwp",
     "classpath",
     "surefire",
@@ -481,6 +480,5 @@ mod tests {
     fn finds_the_scheme_of_library_addresses_but_not_the_language_server_name() {
         assert_eq!(forbidden_words("jdt://contents/a.jar/X.class"), ["jdt"]);
         assert_eq!(forbidden_words("org.eclipse.jdt.core"), ["jdt"]);
-        assert_eq!(forbidden_words("jdtls"), ["jdtls"]);
     }
 }

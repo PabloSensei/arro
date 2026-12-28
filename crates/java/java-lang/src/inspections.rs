@@ -145,7 +145,7 @@ const NATIVE: &[(&str, &str, &str, InspectionLevel)] = &[
     ),
 ];
 
-/// The compiler problems of Eclipse JDT that the server takes from its settings. The id
+/// The compiler problems the server takes from its settings as plain settings. The id
 /// is the key of the `.prefs` file the server reads, and the title follows the names of
 /// IDEA where they agree.
 const JDT: &[(&str, &str, InspectionLevel)] = &[
@@ -297,8 +297,8 @@ pub fn catalog() -> Vec<InspectionInfo> {
         .collect()
 }
 
-/// The check a diagnostic code names. The server gives the numeric `IProblem` ids of
-/// Eclipse; a native provider gives its own id.
+/// The check a diagnostic code names. The server gives the numeric problem ids; a
+/// native provider gives its own id.
 pub fn inspection_of(code: Option<&str>, message: &str) -> Option<InspectionInfo> {
     let code = code?;
     let catalog = catalog();
@@ -311,7 +311,7 @@ pub fn inspection_of(code: Option<&str>, message: &str) -> Option<InspectionInfo
 
 /// The `.prefs` lines of the settings the user changed. Only the compiler problems of
 /// the server go here; the native checks are filtered in the editor.
-pub fn jdt_prefs(settings: &InspectionSettings) -> Vec<(String, String)> {
+pub fn compiler_prefs(settings: &InspectionSettings) -> Vec<(String, String)> {
     settings
         .inspections
         .iter()
@@ -493,7 +493,7 @@ mod tests {
             Some(InspectionLevel::Error),
         );
 
-        let prefs = jdt_prefs(&settings);
+        let prefs = compiler_prefs(&settings);
 
         assert_eq!(
             prefs,

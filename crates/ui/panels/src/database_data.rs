@@ -260,6 +260,7 @@ pub(crate) enum DataExportFormat {
     Csv,
     Tsv,
     Json,
+    Sql,
 }
 
 impl DataExportFormat {
@@ -269,6 +270,7 @@ impl DataExportFormat {
             Self::Csv => "CSV",
             Self::Tsv => "TSV",
             Self::Json => "JSON",
+            Self::Sql => "SQL",
         }
     }
 
@@ -278,6 +280,7 @@ impl DataExportFormat {
             Self::Csv => "csv",
             Self::Tsv => "tsv",
             Self::Json => "json",
+            Self::Sql => "sql",
         }
     }
 }
@@ -289,7 +292,9 @@ pub(crate) fn export_file_name(table: &str, format: DataExportFormat) -> String 
 }
 
 /// The whole table as the text of `format`: the columns first in CSV and TSV, and one
-/// object by column for every row in JSON.
+/// object by column for every row in JSON. SQL needs the table and its dialect, so the
+/// window renders it through [`render_sql_export`]; SQL here uses an empty table and the
+/// default dialect.
 pub(crate) fn render_data_export(
     format: DataExportFormat,
     columns: &[Column],
@@ -305,7 +310,34 @@ pub(crate) fn render_data_export(
         }
         DataExportFormat::Tsv => render_tsv(columns, rows),
         DataExportFormat::Json => render_json(columns, rows),
+        DataExportFormat::Sql => {
+            render_sql_export(&TableRef::default(), Dialect::default(), columns, rows)
+        }
     }
+}
+
+/// The whole table as a script of `INSERT` statements of `dialect`, one statement per row
+/// after a comment that names the table.
+pub(crate) fn render_sql_export(
+    table: &TableRef,
+    dialect: Dialect,
+    columns: &[Column],
+    rows: &[Vec<Value>],
+) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let name = if table.schema.is_empty() {
+        table.name.clone()
+    } else {
+        format!("{}.{}", table.schema, table.name)
+    };
+    let mut text = format!("-- Export {name}\n");
+    for row in rows {
+        text.push_str(&insert_literal(dialect, table, columns, row));
+        text.push_str(";\n");
+    }
+    text
 }
 
 /// One field of a TSV file: a backslash, a tab and a line break are written as escapes, so
@@ -348,6 +380,23 @@ fn render_tsv(columns: &[Column], rows: &[Vec<Value>]) -> String {
         text.push('\n');
     }
     text
+}
+
+/// The cells of a copy as TSV: the names of the columns first, as Export Data writes them,
+/// and an empty cell for a cell that the selection does not take.
+pub(crate) fn render_copied_tsv(columns: &[Column], rows: &[Vec<Option<Value>>]) -> String {
+    let rows: Vec<Vec<Value>> = rows
+        .iter()
+        .map(|row| filled(row, Value::Text(String::new())))
+        .collect();
+    render_tsv(columns, &rows)
+}
+
+/// The cells of a copy as a JSON array of objects, one object per row; a cell that the
+/// selection does not take is `null`.
+pub(crate) fn render_copied_json(columns: &[Column], rows: &[Vec<Option<Value>>]) -> String {
+    let rows: Vec<Vec<Value>> = rows.iter().map(|row| filled(row, Value::Null)).collect();
+    render_json(columns, &rows)
 }
 
 fn render_json(columns: &[Column], rows: &[Vec<Value>]) -> String {
@@ -1664,6 +1713,26 @@ impl DatabaseDataView {
         )));
     }
 
+    fn copy_as_tsv(&mut self, cx: &mut Context<Self>) {
+        let Some(copied) = self.copied() else {
+            return;
+        };
+        cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(render_copied_tsv(
+            &copied.columns,
+            &copied.rows,
+        )));
+    }
+
+    fn copy_as_json(&mut self, cx: &mut Context<Self>) {
+        let Some(copied) = self.copied() else {
+            return;
+        };
+        cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(render_copied_json(
+            &copied.columns,
+            &copied.rows,
+        )));
+    }
+
     /// The whole table as a file of `format`: the system save dialog picks its path, and
     /// the text is written off the thread that draws the grid.
     fn export_data(
@@ -1695,7 +1764,12 @@ impl DatabaseDataView {
         let directory = workspace.read(cx).root().to_path_buf();
         let name = export_file_name(&self.table.name, format);
         let chosen = cx.prompt_for_new_path(&directory, Some(&name));
-        let text = render_data_export(format, &columns, &rows);
+        let text = match format {
+            DataExportFormat::Sql => {
+                render_sql_export(&self.table_ref(), self.dialect, &columns, &rows)
+            }
+            other => render_data_export(other, &columns, &rows),
+        };
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = chosen.await else {
                 return;
@@ -2098,11 +2172,14 @@ impl DatabaseDataView {
         let copy = view.clone();
         let insert = view.clone();
         let out = view.clone();
+        let tsv = view.clone();
+        let json = view.clone();
         let null = view.clone();
         let export: Vec<MenuEntry> = [
             DataExportFormat::Csv,
             DataExportFormat::Tsv,
             DataExportFormat::Json,
+            DataExportFormat::Sql,
         ]
         .into_iter()
         .map(|format| {
@@ -2122,6 +2199,12 @@ impl DatabaseDataView {
             }),
             MenuEntry::new("Copy as CSV", move |_, cx| {
                 out.update(cx, |view, cx| view.copy_as_csv(cx));
+            }),
+            MenuEntry::new("Copy as TSV", move |_, cx| {
+                tsv.update(cx, |view, cx| view.copy_as_tsv(cx));
+            }),
+            MenuEntry::new("Copy as JSON", move |_, cx| {
+                json.update(cx, |view, cx| view.copy_as_json(cx));
             }),
             MenuEntry::submenu("Export Data…", export),
         ];

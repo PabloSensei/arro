@@ -56,6 +56,61 @@ fn drop_jdtls_caches(state: &std::path::Path) -> Option<String> {
         .map(|error| format!("could not remove {}: {error}", jdtls.display()))
 }
 
+/// Removes the state folder of the removed Java language server from Arro's own state
+/// folder. Only `jdtls` directly under `state_dir` is touched: a file, a link or any
+/// other name stays.
+pub fn remove_old_server_state(state_dir: &std::path::Path) -> Option<String> {
+    let old = state_dir.join("jdtls");
+    let metadata = std::fs::symlink_metadata(&old).ok()?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() || is_reparse_point(&metadata) {
+        return None;
+    }
+    std::fs::remove_dir_all(&old)
+        .err()
+        .map(|error| format!("could not remove {}: {error}", old.display()))
+}
+
+/// A junction or another reparse point must never lead the removal outside the state
+/// folder.
+#[cfg(windows)]
+fn is_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Runs [`remove_old_server_state`] on its own thread, so the first start does not wait
+/// for a large cache folder. A failure is written to the log of the migration.
+pub fn remove_old_server_state_in_background(
+    state_dir: std::path::PathBuf,
+    logs: std::path::PathBuf,
+) {
+    let old = state_dir.join("jdtls");
+    if std::fs::symlink_metadata(&old).is_err() {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("old-server-state".into())
+        .spawn(move || {
+            let Some(reason) = remove_old_server_state(&state_dir) else {
+                return;
+            };
+            let _ = std::fs::create_dir_all(&logs);
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs.join("migration.log"))
+            {
+                use std::io::Write;
+                let _ = writeln!(file, "{reason}");
+            }
+        });
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::take_over_old_folders;
@@ -128,5 +183,45 @@ mod tests {
         assert!(take_over_old_folders().is_empty());
         assert!(base::app::folder_under(&local).join("projects").is_dir());
         assert!(!local.join("ide").exists());
+    }
+
+    #[test]
+    fn the_old_server_state_is_removed_and_nothing_else() {
+        let root = test_support::TempDir::new("app-old-server-state");
+        let state = root.path().join("state");
+        let old = state.join("jdtls").join("project-1");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("cache.bin"), b"old").unwrap();
+        std::fs::create_dir_all(state.join("java").join("project-1")).unwrap();
+        std::fs::write(state.join("java").join("project-1").join("keep"), b"new").unwrap();
+        std::fs::write(state.join("keep.txt"), b"keep").unwrap();
+
+        assert!(super::remove_old_server_state(&state).is_none());
+        assert!(!state.join("jdtls").exists());
+        assert!(state.join("java").join("project-1").join("keep").is_file());
+        assert!(state.join("keep.txt").is_file());
+
+        // A second call finds nothing and changes nothing.
+        assert!(super::remove_old_server_state(&state).is_none());
+        assert!(state.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn the_old_server_state_is_removed_in_the_background() {
+        let root = test_support::TempDir::new("app-old-server-state-bg");
+        let state = root.path().join("state");
+        let old = state.join("jdtls").join("project-1");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("cache.bin"), b"old").unwrap();
+        std::fs::write(state.join("keep.txt"), b"keep").unwrap();
+
+        super::remove_old_server_state_in_background(state.clone(), root.path().join("logs"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while state.join("jdtls").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(!state.join("jdtls").exists());
+        assert!(state.join("keep.txt").is_file());
+        assert!(!root.path().join("logs").join("migration.log").exists());
     }
 }

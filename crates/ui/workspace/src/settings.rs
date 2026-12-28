@@ -21,11 +21,6 @@ const DEFAULT_MEMORY_LOW_MEGABYTES: u32 = 512;
 pub const MEMORY_LOW_STEP_MB: u32 = 64;
 /// The largest memory floor the settings may hold, in megabytes.
 pub const MAX_MEMORY_LOW_MEGABYTES: u32 = 1024 * 1024;
-/// The smallest heap the language server takes when a heap is set; a smaller one stops
-/// the server from starting.
-pub const MIN_LANGUAGE_MAX_HEAP_MB: u32 = 256;
-/// The largest heap the language server takes when a heap is set, in megabytes.
-pub const MAX_LANGUAGE_MAX_HEAP_MB: u32 = 65_536;
 /// The reach of Alt+Shift+= and Alt+Shift+-.
 pub const MIN_UI_SCALE: f32 = 0.8;
 pub const MAX_UI_SCALE: f32 = 2.;
@@ -545,9 +540,6 @@ pub struct Settings {
     /// Whether the memory check stops a language server. Unset, the check is on, except on
     /// a virtual machine, whose host adds memory on demand; a choice of the user always wins.
     pub memory_low_check: Option<bool>,
-    /// The most heap the language server takes, in megabytes, from its next start. Zero
-    /// lets the language server choose it from the size of the machine.
-    pub language_max_heap_megabytes: u32,
     /// Reformat File dialog: organize the imports as well.
     pub reformat_optimize_imports: bool,
     /// Reformat File dialog: only the lines changed since the last commit.
@@ -747,7 +739,6 @@ impl Default for Settings {
             memory_low_percent: DEFAULT_MEMORY_LOW_PERCENT,
             memory_low_megabytes: DEFAULT_MEMORY_LOW_MEGABYTES,
             memory_low_check: None,
-            language_max_heap_megabytes: 0,
             reformat_optimize_imports: false,
             reformat_only_changed: false,
             reformat_selection: false,
@@ -856,11 +847,6 @@ impl Settings {
         ::platform::MemoryThresholds::new(self.memory_low_percent, self.memory_low_megabytes)
     }
 
-    /// The heap the language server takes at its next start, or `None` when it chooses.
-    pub fn language_max_heap(&self) -> Option<u32> {
-        (self.language_max_heap_megabytes > 0).then_some(self.language_max_heap_megabytes)
-    }
-
     /// A damaged or missing file is not an error: the defaults come back.
     pub fn load(path: &Path) -> Self {
         Self::load_with_theme_choice(path, false)
@@ -929,11 +915,6 @@ impl Settings {
         }
         self.memory_low_percent = self.memory_low_percent.clamp(0., 100.);
         self.memory_low_megabytes = self.memory_low_megabytes.min(MAX_MEMORY_LOW_MEGABYTES);
-        if self.language_max_heap_megabytes != 0 {
-            self.language_max_heap_megabytes = self
-                .language_max_heap_megabytes
-                .clamp(MIN_LANGUAGE_MAX_HEAP_MB, MAX_LANGUAGE_MAX_HEAP_MB);
-        }
         if !self.ui_scale.is_finite() {
             self.ui_scale = DEFAULT_UI_SCALE;
         }
@@ -1282,13 +1263,12 @@ mod tests {
     }
 
     #[test]
-    fn the_memory_and_heap_settings_round_trip() {
+    fn the_memory_settings_round_trip() {
         let dir = test_support::scratch("settings-memory-heap");
         let file = dir.join("settings.json");
         let settings = Settings {
             memory_low_megabytes: 1024,
             memory_low_percent: 10.,
-            language_max_heap_megabytes: 3072,
             ..Settings::default()
         };
         settings.save(&file).unwrap();
@@ -1296,7 +1276,6 @@ mod tests {
         let loaded = Settings::load(&file);
         assert_eq!(loaded.memory_low_megabytes, 1024);
         assert_eq!(loaded.memory_low_percent, 10.);
-        assert_eq!(loaded.language_max_heap(), Some(3072));
         assert_eq!(
             loaded.memory_low_check, None,
             "no choice is written by default"
@@ -1375,15 +1354,15 @@ mod tests {
     }
 
     #[test]
-    fn a_heap_below_the_floor_is_raised_and_zero_lets_the_server_choose() {
-        let dir = test_support::scratch("settings-heap-limits");
+    fn the_removed_server_heap_setting_is_ignored_without_an_error() {
+        let dir = test_support::scratch("settings-old-heap");
         let file = dir.join("settings.json");
-        std::fs::write(&file, r#"{"language_max_heap_megabytes": 64}"#).unwrap();
-        assert_eq!(
-            Settings::load(&file).language_max_heap(),
-            Some(super::MIN_LANGUAGE_MAX_HEAP_MB)
-        );
-        std::fs::write(&file, r#"{"language_max_heap_megabytes": 0}"#).unwrap();
-        assert_eq!(Settings::load(&file).language_max_heap(), None);
+        std::fs::write(
+            &file,
+            r#"{"language_max_heap_megabytes": 3072, "font_size": 18.0}"#,
+        )
+        .unwrap();
+        let loaded = Settings::load(&file);
+        assert_eq!(loaded.font_size, 18.0);
     }
 }

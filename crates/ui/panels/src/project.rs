@@ -3385,10 +3385,12 @@ impl ProjectPanel {
             Self::later(window, history_panel.clone(), cx, show);
         });
         let label_workspace = self.workspace.clone();
+        let label_path = path.clone();
         let label = MenuEntry::new("Put Label...", move |window, cx| {
+            let path = label_path.clone();
             label_workspace
                 .update(cx, |workspace, cx| {
-                    workspace.run_command("local_history.put_label", window, cx);
+                    crate::commands::put_label_at(&path, workspace, window, cx);
                 })
                 .ok();
         });

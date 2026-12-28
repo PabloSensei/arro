@@ -13,13 +13,14 @@ database.workspace = true
 java-exec.workspace = true
 java-lang = { path = "../../crates/java/java-lang" }
 java-project.workspace = true
-jdtls-adapter.workspace = true
+java-server.workspace = true
 lang-api.workspace = true
 lsp-client.workspace = true
 platform.workspace = true
 proc-sup.workspace = true
 project-model.workspace = true
 runner.workspace = true
+sidecar.workspace = true
 syntax = { path = "../../crates/editor/syntax" }
 templates = { path = "../../crates/editor/templates" }
 test-support = { path = "../test-support" }

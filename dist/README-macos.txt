@@ -60,28 +60,22 @@ turned off in System Settings for the whole system.
 What you need besides this bundle
 ---------------------------------
 
-Only a JDK for jdtls: JDK 25 or newer, which runs jdtls 1.63. jdtls and java-debug are
-already inside the bundle, so they do not have to be installed separately. The JDK does
-not have to be the project's JDK: the project builds on its own JDK, and jdtls runs on
-the JDK 25+ that is found.
+Arro edits Java without a JDK: arro-jls, the language server, is inside the bundle
+and runs without a JVM. A project JDK, from 8 to 25, is needed to build, run, test
+and debug the project.
 
-Download Eclipse Temurin 25 for macOS from
+Arro looks for the project JDK in /Library/Java/JavaVirtualMachines, the folders of
+Temurin and Corretto there, then JAVA_HOME. The version is read from the release file
+at the root of the JDK. IDE_JAVA_HOME names the project JDK directly and wins over the
+search. Without a JDK, the editor, search, the project and the terminal work; building,
+running and debugging need a project JDK.
 
-  https://adoptium.net/temurin/releases/?version=25&os=mac&arch=aarch64&package=jdk
+The language server lives in
 
-Arro searches /Library/Java/JavaVirtualMachines, the folders of Temurin and Corretto
-there, and then JAVA_HOME when it is 25 or newer. A JDK named by IDE_JAVA_HOME wins over
-the search.
+  Arro.app/Contents/Resources/tools/arro-jls
+  Arro.app/Contents/Resources/tools/arro-jls-LICENSE.txt
 
-Without a JDK 25+ Arro still starts: the editor, search, the project and the terminal
-work, while the Java features that need the server are unavailable. The status bar then
-says which piece was not found; a click on that line opens a balloon with a "Download
-JDK 25" link and a "Check again" button.
-
-The bundled servers live in
-
-  Arro.app/Contents/Resources/tools/jdtls-1.63.0/
-  Arro.app/Contents/Resources/tools/vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar
+Arro finds it in the resources of the bundle or by IDE_ARRO_JLS.
 
 Starting
 --------
@@ -93,11 +87,9 @@ Starting
 
 Variables that Arro reads:
 
-  IDE_JAVA_HOME          the JDK for jdtls, 25 or newer;
-  IDE_JDTLS_HOME         the jdtls folder;
-  IDE_JAVA_DEBUG_PLUGIN  the java-debug jar;
-  IDE_TOOLS              another folder with jdtls-* and vscode-java-debug-*;
-  JAVA_HOME              the project's JDK, used as is.
+  IDE_ARRO_JLS           the arro-jls executable;
+  IDE_JAVA_HOME          the project's JDK;
+  JAVA_HOME              the project's JDK, used when nothing else is found.
 
 Keys
 ----
@@ -139,13 +131,13 @@ Licenses and third-party components
 
 Arro is free software under the GNU General Public License, version 3 or later;
 LICENSE.txt holds its text, and the source is at https://github.com/PabloSensei/arro.
-THIRD-PARTY.txt lists the crates with their
-versions and licenses. The bundled jdtls (EPL-2.0) and java-debug (EPL-1.0 for the
-plugin, MIT for the extension) are listed there with links to their sources; the full
-EPL-2.0 text is in tools/jdtls-1.63.0/epl-2.0.html and the EPL-1.0 text of java-debug
-is in tools/vscode-java-debug-0.60.0/extension/EPL-1.0.txt. NOTICE.txt holds those
-texts, the Lucide license for the icons, the intellij-community notice for the default
-keymap and the OFL texts of the Inter and JetBrains Mono fonts.
+THIRD-PARTY.txt lists the crates with their versions and licenses. The bundled
+language server Contents/Resources/tools/arro-jls (GPL-3.0-or-later) is listed there
+with a link to its source, and its license text is in
+Contents/Resources/tools/arro-jls-LICENSE.txt. NOTICE.txt holds that text, the JaCoCo
+and ASM notices of the coverage report helper, the Lucide license for the icons, the
+intellij-community notice for the default keymap and the OFL texts of the Inter and
+JetBrains Mono fonts.
 
 IntelliJ IDEA and JetBrains are trademarks of JetBrains s.r.o. Arro is not affiliated
 with JetBrains; the bundle contains no JetBrains or IntelliJ IDEA logos.

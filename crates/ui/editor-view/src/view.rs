@@ -1351,6 +1351,17 @@ fn lines_span(store: &RopeStore, lines: std::ops::Range<u32>) -> TextSpan {
     }
 }
 
+/// Whether an edit overlaps one of the lines the format may touch.
+fn edit_in_ranges(store: &RopeStore, edit: &DocumentEdit, ranges: &[TextSpan]) -> bool {
+    let start = crate::semantic::offset_at(store, edit.span.start);
+    let end = crate::semantic::offset_at(store, edit.span.end).max(start);
+    ranges.iter().any(|range| {
+        let range_start = crate::semantic::offset_at(store, range.start);
+        let range_end = crate::semantic::offset_at(store, range.end).max(range_start);
+        start <= range_end && end >= range_start
+    })
+}
+
 /// Whether the text carries the markers of a merge conflict, which a formatter must not
 /// touch.
 fn has_conflict_markers(text: &str) -> bool {
@@ -1373,42 +1384,28 @@ const SAVE_SERVER_SLOW: &str =
 const SAVE_SERVER_MISSING: &str =
     "The language server is not ready; the file was saved without the actions on save";
 
-/// The questions a save puts to the language before it writes.
-struct SaveActionRequests {
-    /// The text version the answers belong to.
+/// The questions a save puts to the language before it writes. Formatting goes first:
+/// the imports and cleanup actions are asked about the formatted text, so their edits
+/// share its coordinates.
+struct SavePlan {
+    /// The text version the questions belong to.
     version: u64,
     /// Whole-file or per-range formatting answers.
     format: Vec<Replies<Vec<DocumentEdit>>>,
-    /// Organize Imports and Code Cleanup answers.
-    actions: Vec<Replies<Vec<lang_api::ActionEntry>>>,
+    /// Organize Imports and Code Cleanup to ask after formatting.
+    actions: Vec<ActionKind>,
     /// The lines the format may touch; empty for the whole file.
     ranges: Vec<TextSpan>,
     /// A provider the settings wanted but the language does not offer.
     missing: bool,
 }
 
-/// What the language answered for a save.
-struct SaveActionOutcome {
-    version: u64,
-    /// `None` when the answer did not come in time.
-    edits: Option<Vec<DocumentEdit>>,
-    ranges: Vec<TextSpan>,
-    note: Option<&'static str>,
-}
-
-/// Awaits every answer of a save under one deadline, so a slow provider costs the wait
+/// Awaits every formatting answer under one deadline, so a slow provider costs the wait
 /// of the whole group rather than its own.
-async fn collect_save_actions(
-    requests: SaveActionRequests,
+async fn collect_save_format(
+    format: Vec<Replies<Vec<DocumentEdit>>>,
     deadline: impl std::future::Future<Output = ()>,
-) -> SaveActionOutcome {
-    let SaveActionRequests {
-        version,
-        format,
-        actions,
-        ranges,
-        missing,
-    } = requests;
+) -> Option<Vec<DocumentEdit>> {
     let answers = async move {
         let mut edits = Vec::new();
         for mut replies in format {
@@ -1416,6 +1413,21 @@ async fn collect_save_actions(
                 edits.extend(answer.value);
             }
         }
+        edits
+    };
+    match select(Box::pin(answers), Box::pin(deadline)).await {
+        Either::Left((edits, _)) => Some(edits),
+        Either::Right(_) => None,
+    }
+}
+
+/// Awaits every action answer under one deadline and gives their edits.
+async fn collect_save_actions(
+    actions: Vec<Replies<Vec<lang_api::ActionEntry>>>,
+    deadline: impl std::future::Future<Output = ()>,
+) -> Option<Vec<DocumentEdit>> {
+    let answers = async move {
+        let mut edits = Vec::new();
         for mut replies in actions {
             if let Some(answer) = replies.next().await
                 && let Some(entry) = answer.value.into_iter().next()
@@ -1427,20 +1439,9 @@ async fn collect_save_actions(
         }
         edits
     };
-    let answer = select(Box::pin(answers), Box::pin(deadline)).await;
-    match answer {
-        Either::Left((edits, _)) => SaveActionOutcome {
-            version,
-            edits: Some(edits),
-            ranges,
-            note: missing.then_some(SAVE_SERVER_MISSING),
-        },
-        Either::Right(_) => SaveActionOutcome {
-            version,
-            edits: None,
-            ranges,
-            note: Some(SAVE_SERVER_SLOW),
-        },
+    match select(Box::pin(answers), Box::pin(deadline)).await {
+        Either::Left((edits, _)) => Some(edits),
+        Either::Right(_) => None,
     }
 }
 
@@ -3409,27 +3410,58 @@ impl EditorView {
     }
 
     pub fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(requests) = self.save_action_requests() else {
+        let Some(plan) = self.save_plan() else {
             self.write_save(cx);
             return;
         };
         // The count covers the wait for the language: an external change of the file
         // during it is a change against a save that has not written yet.
         self.saving.fetch_add(1, Ordering::SeqCst);
-        let mut guard = SavingGuard::new(self.saving.clone());
+        let guard = SavingGuard::new(self.saving.clone());
+        let SavePlan {
+            version,
+            format,
+            actions,
+            ranges,
+            missing,
+        } = plan;
+        if format.is_empty() {
+            self.start_save_actions(version, actions, ranges, missing, false, guard, cx);
+            return;
+        }
         let deadline = cx.background_executor().timer(SAVE_ACTIONS_TIMEOUT);
         cx.spawn(async move |this, cx| {
-            let outcome = collect_save_actions(requests, deadline).await;
-            guard.finish();
-            this.update(cx, |this, cx| this.finish_save_actions(outcome, cx))
-                .ok();
+            let answer = collect_save_format(format, deadline).await;
+            this.update(cx, |this, cx| match answer {
+                Some(edits) => {
+                    let applied = this.apply_save_format(version, &ranges, edits, cx);
+                    let next = this
+                        .state
+                        .as_ref()
+                        .map(EditorState::version)
+                        .unwrap_or(version);
+                    this.start_save_actions(next, actions, ranges, missing, applied, guard, cx);
+                }
+                None => {
+                    this.finish_save_result(
+                        version,
+                        None,
+                        ranges,
+                        guard,
+                        false,
+                        Some(SAVE_SERVER_SLOW),
+                        cx,
+                    );
+                }
+            })
+            .ok();
         })
         .detach();
     }
 
     /// The questions the settings of actions on save put to the language, `None` when a
     /// save has nothing to ask or may not touch the file.
-    fn save_action_requests(&self) -> Option<SaveActionRequests> {
+    fn save_plan(&self) -> Option<SavePlan> {
         let actions = &self.options.actions_on_save;
         if !actions.any() || !actions.matches(&self.path) {
             return None;
@@ -3492,72 +3524,189 @@ impl EditorView {
                 missing = true;
             }
         }
-        let mut replies = Vec::new();
+        let mut kinds = Vec::new();
         if actions.optimize_imports || actions.cleanup {
-            match support.actions() {
-                Some(provider) => {
-                    let store = state.store();
-                    let span = whole_span(&store);
-                    if actions.optimize_imports {
-                        replies.push(ask(
-                            provider,
-                            ActionQuery {
-                                uri: uri.clone(),
-                                version: version as i32,
-                                span,
-                                only: Some(ActionKind::OrganizeImports),
-                            },
-                        ));
-                    }
-                    if actions.cleanup {
-                        replies.push(ask(
-                            provider,
-                            ActionQuery {
-                                uri: uri.clone(),
-                                version: version as i32,
-                                span,
-                                only: Some(ActionKind::FixAll),
-                            },
-                        ));
-                    }
+            if support.actions().is_some() {
+                if actions.optimize_imports {
+                    kinds.push(ActionKind::OrganizeImports);
                 }
-                None => missing = true,
+                if actions.cleanup {
+                    kinds.push(ActionKind::FixAll);
+                }
+            } else {
+                missing = true;
             }
         }
-        // With no request to wait for, the note of the missing provider is the answer.
-        Some(SaveActionRequests {
+        Some(SavePlan {
             version,
             format,
-            actions: replies,
+            actions: kinds,
             ranges,
             missing,
         })
     }
 
+    /// Applies the formatting answer to the buffer, so the server sees the formatted text
+    /// before it is asked for the actions. `true` when the text changed.
+    fn apply_save_format(
+        &mut self,
+        version: u64,
+        ranges: &[TextSpan],
+        edits: Vec<DocumentEdit>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.state.as_ref().map(EditorState::version);
+        if current != Some(version) {
+            return false;
+        }
+        let Some(state) = &self.state else {
+            return false;
+        };
+        let store = state.store();
+        let edits: Vec<DocumentEdit> = if ranges.is_empty() {
+            edits
+        } else {
+            edits
+                .into_iter()
+                .filter(|edit| edit_in_ranges(&store, edit, ranges))
+                .collect()
+        };
+        let Some(edits) = crate::actions::server_edits(&store, edits) else {
+            return false;
+        };
+        let scroll = (self.scroll_top, self.scroll_left);
+        let change = self
+            .state
+            .as_mut()
+            .and_then(|state| state.apply_save_format_edits(edits));
+        if change.is_some() {
+            self.changed(change, cx);
+            self.scroll_top = scroll.0;
+            self.scroll_left = scroll.1;
+            self.autoscroll = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Asks the actions of the save about the current text, then finishes the save.
+    fn start_save_actions(
+        &mut self,
+        version: u64,
+        kinds: Vec<ActionKind>,
+        ranges: Vec<TextSpan>,
+        missing: bool,
+        format_applied: bool,
+        guard: SavingGuard,
+        cx: &mut Context<Self>,
+    ) {
+        let note = missing.then_some(SAVE_SERVER_MISSING);
+        let current = self.state.as_ref().map(EditorState::version);
+        let Some(lsp) = self.lsp.as_ref() else {
+            self.finish_save_result(
+                version,
+                Some(Vec::new()),
+                ranges,
+                guard,
+                format_applied,
+                note,
+                cx,
+            );
+            return;
+        };
+        let Some(state) = self.state.as_ref() else {
+            self.finish_save_result(
+                version,
+                Some(Vec::new()),
+                ranges,
+                guard,
+                format_applied,
+                note,
+                cx,
+            );
+            return;
+        };
+        if kinds.is_empty() || current != Some(version) {
+            self.finish_save_result(
+                version,
+                Some(Vec::new()),
+                ranges,
+                guard,
+                format_applied,
+                note,
+                cx,
+            );
+            return;
+        }
+        let Some(provider) = lsp.support.actions() else {
+            self.finish_save_result(
+                version,
+                Some(Vec::new()),
+                ranges,
+                guard,
+                format_applied,
+                note,
+                cx,
+            );
+            return;
+        };
+        let uri = lsp.uri.clone();
+        let span = whole_span(&state.store());
+        let replies: Vec<_> = kinds
+            .into_iter()
+            .map(|kind| {
+                ask(
+                    provider,
+                    ActionQuery {
+                        uri: uri.clone(),
+                        version: version as i32,
+                        span,
+                        only: Some(kind),
+                    },
+                )
+            })
+            .collect();
+        let deadline = cx.background_executor().timer(SAVE_ACTIONS_TIMEOUT);
+        cx.spawn(async move |this, cx| {
+            let answer = collect_save_actions(replies, deadline).await;
+            this.update(cx, |this, cx| {
+                let (edits, note) = match answer {
+                    Some(edits) => (Some(edits), note),
+                    None => (None, Some(SAVE_SERVER_SLOW)),
+                };
+                this.finish_save_result(version, edits, ranges, guard, format_applied, note, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The language answered or the wait is over: the edits of the save go into the
     /// buffer as one undo step, then the text is written.
-    fn finish_save_actions(&mut self, outcome: SaveActionOutcome, cx: &mut Context<Self>) {
+    fn finish_save_result(
+        &mut self,
+        version: u64,
+        edits: Option<Vec<DocumentEdit>>,
+        ranges: Vec<TextSpan>,
+        mut guard: SavingGuard,
+        format_applied: bool,
+        note: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        guard.finish();
         let current = self.state.as_ref().map(EditorState::version);
-        if current == Some(outcome.version)
-            && let Some(edits) = outcome.edits
+        if current == Some(version)
+            && let Some(edits) = edits
             && let Some(state) = &self.state
         {
             let store = state.store();
-            let edits: Vec<DocumentEdit> = if outcome.ranges.is_empty() {
+            let edits: Vec<DocumentEdit> = if ranges.is_empty() {
                 edits
             } else {
                 edits
                     .into_iter()
-                    .filter(|edit| {
-                        let start = crate::semantic::offset_at(&store, edit.span.start);
-                        let end = crate::semantic::offset_at(&store, edit.span.end).max(start);
-                        outcome.ranges.iter().any(|range| {
-                            let range_start = crate::semantic::offset_at(&store, range.start);
-                            let range_end =
-                                crate::semantic::offset_at(&store, range.end).max(range_start);
-                            start <= range_end && end >= range_start
-                        })
-                    })
+                    .filter(|edit| edit_in_ranges(&store, edit, &ranges))
                     .collect()
             };
             if let Some(edits) = crate::actions::server_edits(&store, edits) {
@@ -3567,6 +3716,11 @@ impl EditorView {
                     .as_mut()
                     .and_then(|state| state.apply_save_action_edits(edits));
                 if change.is_some() {
+                    if format_applied {
+                        if let Some(state) = self.state.as_mut() {
+                            state.merge_last_undo(2);
+                        }
+                    }
                     self.changed(change, cx);
                     self.scroll_top = scroll.0;
                     self.scroll_left = scroll.1;
@@ -3574,7 +3728,7 @@ impl EditorView {
                 }
             }
         }
-        if let Some(note) = outcome.note {
+        if let Some(note) = note {
             cx.emit(EditorEvent::SaveNote(note.into()));
         }
         self.write_save(cx);

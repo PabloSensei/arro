@@ -36,13 +36,10 @@ impl JavaEnvironment {
         }
     }
 
-    /// The Lombok version of the project: from the server when it already learned it,
-    /// from the model, and from the build files before the first sync.
+    /// The Lombok version of the project: from the model, and from the build files
+    /// before the first sync.
     fn lombok_version(&self) -> Option<String> {
         if let Some(project) = &self.project {
-            if let Some(version) = project.lombok_version() {
-                return Some(version);
-            }
             let model = self
                 .model
                 .lock()
@@ -198,12 +195,6 @@ impl EnvironmentProvider for JavaEnvironment {
             }
         };
         set_language_level(&file, &text, level)
-    }
-
-    fn take_notice(&self) -> Option<String> {
-        self.project
-            .as_ref()
-            .and_then(|project| project.take_notice())
     }
 
     fn runtime_at(&self, home: &Path) -> Result<RuntimeInfo, String> {

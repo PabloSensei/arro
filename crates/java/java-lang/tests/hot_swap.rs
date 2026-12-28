@@ -1,4 +1,4 @@
-//! Hot swap on the real pair: jdtls with `java-debug`, a Maven and a Gradle project
+//! Hot swap on the real pair: arro-jls with `debugger`, a Maven and a Gradle project
 //! built by the tool itself, and a program that keeps calling a method of a class with a
 //! lambda.
 //!
@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use base::Cancel;
 use dap_client::{Command as DebugCommand, DebugService, DebugState, Debugger, Snapshot};
 use java_exec::JvmFlags;
-use java_lang::{JavaSession, JdtlsConfig, Runtime, State};
+use java_lang::{ArroJlsConfig, JavaSession, Runtime, State};
 use java_project::{BuildEnv, Jdk};
 use platform::CanonPath;
 use proc_sup::ProcessSpec;
@@ -201,6 +201,11 @@ fn write_project(tool: Tool) -> PathBuf {
                 fs::copy(wrapper_source.join(name), wrapper.join(name))
                     .unwrap_or_else(|error| panic!("the corpus has the Gradle wrapper: {error}"));
             }
+            let petclinic = corpus().join("src/petclinic");
+            for name in ["gradlew", "gradlew.bat"] {
+                fs::copy(petclinic.join(name), root.join(name))
+                    .unwrap_or_else(|error| panic!("the corpus has the Gradle launcher: {error}"));
+            }
             fs::write(
                 root.join("settings.gradle"),
                 "rootProject.name = 'hot-swap'\n",
@@ -258,11 +263,16 @@ fn fixture(tool: Tool) -> Fixture {
         home: jdk(version),
         default,
     };
-    let config = JdtlsConfig {
-        jdtls_home: corpus().join("tools/jdtls-1.63.0"),
-        debug_plugin: corpus().join(
-            "tools/vscode-java-debug-0.60.0/extension/server/com.microsoft.java.debug.plugin-0.53.2.jar",
-        ),
+    let executable = PathBuf::from(
+        std::env::var_os("ARRO_JLS_EXE").expect("set ARRO_JLS_EXE to the arro-jls executable"),
+    );
+    assert!(
+        executable.is_file(),
+        "arro-jls is not there: {}",
+        executable.display()
+    );
+    let config = ArroJlsConfig {
+        executable,
         java_home: jdk("25"),
         project_root: root.clone(),
         state_dir: state_dir.clone(),
@@ -271,14 +281,11 @@ fn fixture(tool: Tool) -> Fixture {
             runtime("JavaSE-21", "21", true),
         ],
         maven_settings: (tool == Tool::Maven).then_some(settings),
-        gradle_home: None,
         gradle_user_home: gradle_home(),
-        gradle_java_home: Some(jdk21.home.clone()),
         offline: tool == Tool::Maven,
         environment: std::collections::HashMap::new(),
-        max_heap_mb: None,
     };
-    let session = JavaSession::open(config, sidecar::Trust::Trusted).expect("jdtls starts");
+    let session = JavaSession::open(config, sidecar::Trust::Trusted).expect("arro-jls starts");
     wait_ready(&session);
     let entry = root.join("src/main/java/demo/App.java");
     let uri = CanonPath::new(&entry)
@@ -300,9 +307,8 @@ fn fixture(tool: Tool) -> Fixture {
         );
         std::thread::sleep(Duration::from_millis(200));
     }
-    // The import may compile in the background; this waits for that build, then the
-    // tool writes again, and the debuggee runs from a copy of the tool output.
-    build_workspace_for(&session);
+    // The tool writes again after the initial clean build, and the debuggee runs from
+    // a copy of the tool output.
     touch_path(&root.join("src/main/java/demo/App.java"));
     run(&tool_system, &root, false);
     let outputs = tool.outputs(&root);
@@ -340,7 +346,7 @@ fn wait_ready(session: &JavaSession) {
         )
         .await
     });
-    ready.expect("jdtls did not get ready in time").unwrap();
+    ready.expect("arro-jls did not get ready in time").unwrap();
 }
 
 /// Build Project as the window runs it: the command of the tool, waited to the end.
@@ -362,17 +368,6 @@ fn touch_path(path: &Path) {
         .unwrap()
         .set_modified(std::time::SystemTime::now())
         .unwrap();
-}
-
-/// Waits for the build jobs of the server, including the one of a fresh import.
-fn build_workspace_for(session: &JavaSession) {
-    let reply = session.handle().block_on(async {
-        let router = session.project().router().clone();
-        router
-            .extension("java/buildWorkspace", serde_json::json!(false))
-            .await
-    });
-    assert!(reply.is_ok(), "java/buildWorkspace failed: {reply:?}");
 }
 
 fn start(fixture: &Fixture) -> Debugger {
@@ -431,7 +426,7 @@ fn output_count(snapshot: &Snapshot, text: &str) -> usize {
         .count()
 }
 
-/// Tells jdtls about the change the way the editor does on save: the first time the
+/// Tells arro-jls about the change the way the editor does on save: the first time the
 /// document opens with the old text, then the full new text arrives and is saved.
 fn notify_source(fixture: &Fixture, open: bool, version: i32, text: &str) {
     let path = fixture.root.join("src/main/java/demo/App.java");
@@ -585,7 +580,7 @@ fn hot_swap_on(tool: Tool) {
     let root_marker = fixture.root.display().to_string();
     wait_no_processes(&root_marker, "the debuggee");
     let state_marker = fixture.state_dir.display().to_string();
-    wait_no_processes(&state_marker, "jdtls");
+    wait_no_processes(&state_marker, "arro-jls");
 }
 
 fn is_running(process_id: u32) -> bool {

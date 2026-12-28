@@ -2827,4 +2827,16 @@ mod window_tests_ai_actions;
 mod database_data_export_tests;
 
 #[cfg(test)]
+mod database_data_export_sql_tests;
+
+#[cfg(test)]
 mod window_tests_database_export;
+
+#[cfg(test)]
+mod window_tests_ai_history;
+
+#[cfg(test)]
+mod window_tests_ai_copy;
+
+#[cfg(test)]
+mod window_tests_t0579;
