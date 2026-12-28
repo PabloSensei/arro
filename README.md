@@ -5,8 +5,8 @@
 <h1 align="center">Arro</h1>
 
 <p align="center">
-  <b>A fast, native, open-source Java IDE written in Rust, built around AI agents.</b><br>
-  IntelliJ-style workflow and shortcuts, a GPU-rendered UI, and a fraction of the memory.
+  <b>A fast, native, open-source Java IDE with its own Java engine. All in Rust, no JVM inside, built around AI agents.</b><br>
+  IntelliJ-style workflow and shortcuts, a GPU-rendered UI, and Java analysis in about 50 MB of memory.
 </p>
 
 <p align="center">
@@ -36,6 +36,7 @@
 
 <p align="center">
   <a href="https://github.com/PabloSensei/arro/releases/latest"><b>Download</b></a> ·
+  <a href="#its-own-java-engine">Java engine</a> ·
   <a href="#features">Features</a> ·
   <a href="#install">Install</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -50,11 +51,37 @@
 > [!NOTE]
 > **Arro is young.** It is used for real work every day, but expect rough edges and changes between versions. Bug reports are very welcome.
 
+## Its own Java engine
+
+Java IDEs usually need a Java process of their own to understand your code. Arro does not. Completion, errors, navigation, refactoring and the debugger come from [**arro-jls**](https://github.com/PabloSensei/arro-jls), a Java language server written from scratch in Rust for Arro. It is in the download, and there is nothing to set up.
+
+<p align="center">
+  <img src=".github/readme/quick-fix.png" alt="Alt+Enter on an unhandled FileNotFoundException in Arro: add it to the throws clause or surround the statement with try/catch" width="80%">
+</p>
+
+- **Ready at once.** One executable of about 5 MB and no JVM to start. Unpack Arro and edit Java without installing a JDK.
+- **Light.** About 50 MB for a project of 100,000 lines, where Eclipse JDT LS, the server Arro used before, takes about 890 MB.
+- **Answers while you type.** Errors follow an edit within milliseconds, and completion works inside unfinished statements, lambdas and long call chains.
+- **Checked against javac.** On Spring PetClinic, DGS Framework, Apollo, Guava and all 15,066 source files of JDK 25 it marks no correct code as an error.
+- **Knows real projects.** Maven and Gradle, Java up to 25 with records, sealed types and pattern matching, Lombok without an agent, and classes written in Kotlin, Groovy and Scala next to your Java.
+- **Debugs too.** Breakpoints with conditions and log messages, stepping, expressions, returning to an earlier frame and hot swap, for programs on Java 8 to 25.
+- **Safe.** The engine itself never runs a build script or an annotation processor and never goes online.
+
+| Project of 100,000 lines | arro-jls 0.2.0 | Eclipse JDT LS 1.63 |
+|---|---:|---:|
+| Memory | **54 MB** | 890 MB |
+| Completion | **3.4 ms** | 17 ms |
+| Find usages | **4.7 ms** | 165 ms |
+| Open a file to its errors | **16 ms** | 1,747 ms |
+| Edit to fresh errors | **0.8 ms** | 460 ms |
+
+Medians on a generated project on a Windows 11 desktop; [how it was measured](https://github.com/PabloSensei/arro-jls#benchmarks). Real code is harder: in Guava, completion right after an edit takes about 20 ms and memory grows to about 190 MB. The two are not equal in features: Eclipse JDT LS contains a full Java compiler, while arro-jls finds most of the errors `javac` reports and stays silent when it is not sure. Keep running your build. arro-jls also works in Neovim, Helix and other editors with LSP.
+
 ## Why Arro
 
 - **Native and fast.** Rust from top to bottom and a GPU-rendered UI on GPUI. No Electron, no web view, no JavaScript in the interface.
 - **Feels like home for IntelliJ users.** The same shortcuts (Shift Shift, Ctrl+N, Alt+Enter, Ctrl+Alt+L, Shift+F10…), the same menus and the same tool windows, so moving over takes minutes, not weeks.
-- **Light.** The IDE itself stays small; Java analysis runs in arro-jls, Arro's own pure-Rust language server, without a JVM.
+- **No JVM inside.** The IDE, the Java analysis and the debugger are native programs. A JDK is only for building, running and debugging your project.
 - **AI-native.** Claude Code, Codex and any MCP client work with Arro, not around it. They read diagnostics, usages and the project structure from the IDE, set breakpoints and step through a test in Arro's own debugger. Their edits come to you as hunks to accept or reject, they build and run tests only with your permission, and **Fix with AI** sends an error to an agent from where you see it.
 - **Safe with code you just cloned.** A project you have not trusted yet opens in Safe Mode: you can read, search and use Git, but no build script, Maven or Gradle wrapper, compiler plugin or language server runs until you press Trust Project.
 - **Never freezes on a tool.** Builds, Git, the language server and the debugger all run outside the UI thread. A slow Maven import does not stop typing.
@@ -198,7 +225,8 @@ The Rust toolchain is pinned in [`rust-toolchain.toml`](rust-toolchain.toml). `c
 | Area | State |
 |---|---|
 | Editor, navigation, refactoring | ✅ Works every day |
-| Maven and Gradle, run, tests, debugger | ✅ Works |
+| Java analysis and debugging in arro-jls | 🚧 New in 0.2.0, finds most of the errors `javac` reports |
+| Maven and Gradle, run, tests | ✅ Works |
 | Git | ✅ Works |
 | Spring: configuration, beans, endpoints, message bundles, Actuator | 🚧 New, works on Spring PetClinic |
 | Database console, HTTP client, profiler, JShell | 🚧 New |
