@@ -103,7 +103,7 @@ fn answer(mut stream: TcpStream, address: std::net::SocketAddr) {
 fn release_body(address: std::net::SocketAddr) -> String {
     let archive = crate::window_tests_about::release_archive();
     format!(
-        r#"{{"tag_name":"v0.2.0","name":"Arro 0.2.0","body":"Faster startup.","html_url":"","prerelease":false,"draft":false,"assets":[
+        r#"{{"tag_name":"v99.0.0","name":"Arro 99.0.0","body":"Faster startup.","html_url":"","prerelease":false,"draft":false,"assets":[
         {{"name":"{archive}","browser_download_url":"http://{address}/arro.zip"}},
         {{"name":"{archive}.sha256","browser_download_url":"http://{address}/arro.zip.sha256"}}
     ]}}"#
@@ -356,7 +356,7 @@ fn every_action_of_the_chrome_leaves_the_workspace_free(cx: &mut TestAppContext)
             .read_with(cx, |workspace, _| {
                 workspace
                     .last_notification()
-                    .is_some_and(|(title, _)| title.contains("Arro 0.2.0 is available"))
+                    .is_some_and(|(title, _)| title.contains("Arro 99.0.0 is available"))
             })
             .unwrap()
     });
@@ -368,7 +368,7 @@ fn every_action_of_the_chrome_leaves_the_workspace_free(cx: &mut TestAppContext)
             .read_with(cx, |workspace, _| workspace.skipped_version())
             .unwrap()
             .as_deref(),
-        Some("0.2.0")
+        Some("99.0.0")
     );
     window
         .update(cx, |workspace, window, cx| {
@@ -384,7 +384,7 @@ fn every_action_of_the_chrome_leaves_the_workspace_free(cx: &mut TestAppContext)
                 workspace.notification_serial() > serial
                     && workspace
                         .last_notification()
-                        .is_some_and(|(title, _)| title.contains("Arro 0.2.0 is available"))
+                        .is_some_and(|(title, _)| title.contains("Arro 99.0.0 is available"))
             })
             .unwrap()
     });

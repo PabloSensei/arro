@@ -200,12 +200,13 @@ fn introduced_name_place(
 /// The place of the name a server writes straight into the edits of an extract action,
 /// without a rename command. The edit that replaces the selected expression or statement
 /// with the new name or a call of it gives the name and its place in the text after the
-/// edits. `None` when no such edit is found.
+/// edits. `None` when no such edit is found. Without a known expression the caller applies
+/// the edits at once, so a place is never guessed.
 fn introduced_rename_place(
     entry: &ActionEntry,
     uri: &str,
     text: &str,
-    expression: Option<&Range<usize>>,
+    expression: &Range<usize>,
 ) -> Option<RenamePosition> {
     let code = entry.code.as_deref().unwrap_or_default();
     let extracts = code.starts_with("refactor.extract.function")
@@ -235,13 +236,13 @@ fn introduced_rename_place(
         })
         .collect();
     ranges.sort_by_key(|(start, end, _, index)| (*start, *end, *index));
-    let wanted = expression.map(|range| (range.start, range.end));
     let mut target = None;
     for (position, (start, end, new_text, _)) in ranges.iter().enumerate() {
         if start == end {
             continue;
         }
-        if wanted.is_none_or(|(from, to)| *start < to && from < *end)
+        if *start < expression.end
+            && expression.start < *end
             && let Some(name) = new_text.trim_start().split(|c: char| !is_word(c)).next()
             && !name.is_empty()
         {
@@ -1999,7 +2000,7 @@ impl EditorView {
                     })
                     .flatten()
             })
-            .or_else(|| introduced_rename_place(&entry, &lsp.uri, &text, expression.as_ref()));
+            .or_else(|| introduced_rename_place(&entry, &lsp.uri, &text, expression.as_ref()?));
         let Some(rename) = placed else {
             apply(self, cx);
             return;

@@ -174,16 +174,17 @@ fn answer(mut stream: TcpStream, body: &str) {
     stream.flush().ok();
 }
 
-/// The archive of release 0.2.0 for the system the test runs on.
+/// The archive of release 99.0.0 for the system the test runs on. The number is far above
+/// the version of this build, so the release is always a new one.
 pub(crate) fn release_archive() -> String {
-    let version = updater::parse_version("0.2.0").expect("a version");
+    let version = updater::parse_version("99.0.0").expect("a version");
     updater::archive_name(&version).expect("a release platform of this build")
 }
 
 fn release_body() -> String {
     let archive = release_archive();
     format!(
-        r#"{{"tag_name":"v0.2.0","name":"Arro 0.2.0","body":"Faster startup.","html_url":"https://example.test/release","prerelease":false,"draft":false,"assets":[
+        r#"{{"tag_name":"v99.0.0","name":"Arro 99.0.0","body":"Faster startup.","html_url":"https://example.test/release","prerelease":false,"draft":false,"assets":[
         {{"name":"{archive}","browser_download_url":"https://example.test/arro.zip"}},
         {{"name":"{archive}.sha256","browser_download_url":"https://example.test/arro.zip.sha256"}}
     ]}}"#
@@ -209,7 +210,7 @@ fn a_new_version_offers_the_buttons_and_skip_is_remembered(cx: &mut TestAppConte
             .read_with(cx, |workspace, _| {
                 workspace
                     .last_notification()
-                    .is_some_and(|(title, _)| title.contains("Arro 0.2.0 is available"))
+                    .is_some_and(|(title, _)| title.contains("Arro 99.0.0 is available"))
             })
             .unwrap()
     });
@@ -228,7 +229,7 @@ fn a_new_version_offers_the_buttons_and_skip_is_remembered(cx: &mut TestAppConte
             .read_with(cx, |workspace, _| workspace.skipped_version())
             .unwrap()
             .as_deref(),
-        Some("0.2.0")
+        Some("99.0.0")
     );
     unsafe {
         std::env::remove_var("ARRO_UPDATE_URL");
