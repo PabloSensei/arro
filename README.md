@@ -59,23 +59,23 @@ Java IDEs usually need a Java process of their own to understand your code. Arro
   <img src=".github/readme/quick-fix.png" alt="Alt+Enter on an unhandled FileNotFoundException in Arro: add it to the throws clause or surround the statement with try/catch" width="80%">
 </p>
 
-- **Ready at once.** One executable of about 5 MB and no JVM to start. Unpack Arro and edit Java without installing a JDK.
+- **Ready at once.** One executable of about 9 MB and no JVM to start. Unpack Arro and edit Java without installing a JDK.
 - **Light.** About 50 MB for a project of 100,000 lines, where Eclipse JDT LS, the server Arro used before, takes about 890 MB.
-- **Answers while you type.** Errors follow an edit within milliseconds, and completion works inside unfinished statements, lambdas and long call chains.
-- **Checked against javac.** On Spring PetClinic, DGS Framework, Apollo, Guava and all 15,066 source files of JDK 25 it marks no correct code as an error.
+- **Answers while you type.** After an edit only the changed method is analysed again, and completion works inside unfinished statements, lambdas and long call chains.
+- **Checked against javac.** On Spring PetClinic, DGS Framework, Apollo, Guava and all 15,066 source files of JDK 25 it marks no correct code as an error, and of 2,000 typical mistakes put into the code of those four projects it reports 92%.
 - **Knows real projects.** Maven and Gradle, Java up to 25 with records, sealed types and pattern matching, Lombok without an agent, and classes written in Kotlin, Groovy and Scala next to your Java.
-- **Debugs too.** Breakpoints with conditions and log messages, stepping, expressions, returning to an earlier frame and hot swap, for programs on Java 8 to 25.
+- **Debugs too.** Breakpoints with conditions and log messages, stepping, expressions with lambdas such as `pets.stream().filter(p -> p.getAge() > 3).toList()`, returning to an earlier frame and hot swap, for programs on Java 8 to 25.
 - **Safe.** The engine itself never runs a build script or an annotation processor and never goes online.
 
-| Project of 100,000 lines | arro-jls 0.2.0 | Eclipse JDT LS 1.63 |
+| Project of 100,000 lines | arro-jls 0.3.0 | Eclipse JDT LS 1.63 |
 |---|---:|---:|
-| Memory | **54 MB** | 890 MB |
-| Completion | **3.4 ms** | 17 ms |
-| Find usages | **4.7 ms** | 165 ms |
-| Open a file to its errors | **16 ms** | 1,747 ms |
-| Edit to fresh errors | **0.8 ms** | 460 ms |
+| Memory | **51 MB** | 890 MB |
+| Completion | **3.6 ms** | 17 ms |
+| Find usages | **3.4 ms** | 165 ms |
+| Open a file to its errors | **20 ms** | 1,747 ms |
+| Edit to fresh errors | **0.5 ms** | 460 ms |
 
-Medians on a generated project on a Windows 11 desktop; [how it was measured](https://github.com/PabloSensei/arro-jls#benchmarks). Real code is harder: in Guava, completion right after an edit takes about 20 ms and memory grows to about 190 MB. The two are not equal in features: Eclipse JDT LS contains a full Java compiler, while arro-jls finds most of the errors `javac` reports and stays silent when it is not sure. Keep running your build. arro-jls also works in Neovim, Helix and other editors with LSP.
+Medians on a generated project on a Windows 11 desktop; [how it was measured](https://github.com/PabloSensei/arro-jls#benchmarks). Real code is harder: while typing in a file of more than 4,000 lines in Guava, completion takes about 40 ms and up to 160 ms at worst places, with about 140 MB of memory. The two are not equal in features: Eclipse JDT LS contains a full Java compiler, while arro-jls finds most of the errors `javac` reports and stays silent when it is not sure. Keep running your build. arro-jls also works in Neovim, Helix and other editors with LSP.
 
 ## Why Arro
 

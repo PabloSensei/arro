@@ -875,7 +875,7 @@ mod tests {
         let first = text.find("  a 1").unwrap();
         let second = text.find("  b 2").unwrap();
         assert!(first < second);
-        assert!(text.contains("arro-jls 0.2.0"));
+        assert!(text.contains(&format!("arro-jls {}", crate::java_server::VERSION)));
         assert!(text.contains("GPL-3.0-or-later"));
         assert!(text.contains("arro-jls-LICENSE.txt"));
     }
@@ -887,7 +887,10 @@ mod tests {
         fs::write(&license, "GNU GENERAL PUBLIC LICENSE\nVersion 3\n").unwrap();
         let tools = JavaTools { license };
         let text = java_notice(&tools);
-        assert!(text.contains("arro-jls 0.2.0"), "{text}");
+        assert!(
+            text.contains(&format!("arro-jls {}", crate::java_server::VERSION)),
+            "{text}"
+        );
         assert!(text.contains("GPL-3.0-or-later"), "{text}");
         assert!(text.contains("GNU GENERAL PUBLIC LICENSE"), "{text}");
         assert!(text.contains("tools\\coverage"), "{text}");
