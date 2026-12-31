@@ -6,19 +6,19 @@
 use crate::Result;
 
 /// The arro-jls release this distribution ships.
-pub(crate) const VERSION: &str = "0.2.0";
+pub(crate) const VERSION: &str = "0.3.0";
 pub(crate) const SOURCE: &str = "https://github.com/PabloSensei/arro-jls";
 const DOWNLOAD_BASE: &str = "https://github.com/PabloSensei/arro-jls/releases/download";
 
 // The SHA-256 of each archive, from the `.sha256` files of the release.
 const WINDOWS_X86_64_SHA256: &str =
-    "6bb5bffc92a7fa442aece199bb744df174372b8481b90770fcdf1fffaf5aa8eb";
+    "671aa48697c780865f3de1b288476beac084114e9aaff33ce10ddc9fdcd9fb82";
 const LINUX_X86_64_SHA256: &str =
-    "6d5e4b593e25b838b6791557b9e2fbfd020f8525ae652ca2ef89705b101b7079";
+    "708a2c639b0c5e732da8645bf90f7f4ef637093a3cc9cbf6b502f7a64723edf3";
 const MACOS_AARCH64_SHA256: &str =
-    "8dd4eeb47c45315c3c00524a5cf8f9bfd1662df845f2d9bc96472512fe71c281";
+    "8d14d41434ae55bcbbddecdeb943f6b4d508682426c3881a60c582dd42a6e524";
 const MACOS_X86_64_SHA256: &str =
-    "6fa9ab4178d0c9846499a36dd16aa1f9dafcf9a8a8aa67eef4eb498f6228a3d0";
+    "d8f094872f4a1c96ebfff80854c0907944ca8597c3a947c4d4b08cd565888afe";
 
 /// One archive of arro-jls for a platform.
 #[derive(Clone, Debug)]
@@ -143,7 +143,7 @@ mod tests {
             binary: "arro-jls.exe",
         };
         validate(&asset).unwrap();
-        assert_eq!(asset.archive, "arro-jls-0.2.0-windows-x86_64.zip");
+        assert_eq!(asset.archive, "arro-jls-0.3.0-windows-x86_64.zip");
         assert!(
             asset
                 .download

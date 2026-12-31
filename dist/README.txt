@@ -19,7 +19,7 @@ What is in the folder
   arro.exe         the Arro program; it finds arro-jls and a project JDK itself;
   arro-mcp.exe     the tools of Arro for an agent outside the window, over MCP;
   helpers/         jar files for the project's JVM: maven-ext.jar and ide-test-listener.jar;
-  tools/           arro-jls 0.2.0, the Java language server, and its license;
+  tools/           arro-jls 0.3.0, the Java language server, and its license;
   README.txt       this file;
   THIRD-PARTY.txt  the third-party crates and their licenses;
   NOTICE.txt       notices and license texts of third-party components.
